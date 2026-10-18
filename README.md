@@ -42,7 +42,7 @@ sheets of the Mode B reflow.
 ## Simulator
 
 ```sh
-cargo run --release -p quran-sim -- --pack out/pack            # opens the saved page
+cargo run --release -p quran-sim                                # opens out/pack_all (or out/pack) at the saved page
 cargo run --release -p quran-sim -- --page 3 --screenshot out/p3.png     # headless
 cargo run --release -p quran-sim -- --demo-screens out/screens           # every UI screen as PNG
 ```

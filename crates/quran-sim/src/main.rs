@@ -30,9 +30,10 @@ use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
 #[derive(Parser)]
 #[command(name = "quran-sim")]
 struct Cli {
-    /// Pack directory (mirrors the microSD `/quran` folder).
-    #[arg(long, default_value = "out/pack")]
-    pack: PathBuf,
+    /// Pack directory (mirrors the microSD `/quran` folder). Defaults to
+    /// `out/pack_all` when it exists, else `out/pack`.
+    #[arg(long)]
+    pack: Option<PathBuf>,
     /// State file (last page, bookmarks, settings); defaults to `<pack>/state.txt`.
     #[arg(long)]
     state: Option<PathBuf>,
@@ -48,6 +49,10 @@ struct Cli {
     /// Render every UI screen to PNGs in this directory and exit.
     #[arg(long)]
     demo_screens: Option<PathBuf>,
+    /// Apply these events before `--screenshot` (comma-separated:
+    /// next, prev, menu, up, down, select, back, bookmark, 0-9), for testing.
+    #[arg(long)]
+    events: Option<String>,
 }
 
 /// Loads font files from the pack directory on demand (the device reads the
@@ -122,14 +127,36 @@ impl Sim {
         }
     }
 
+    fn has_page(&self, page: u16) -> bool {
+        PackIndex::parse(&self.idx_bytes).ok().and_then(|i| i.page_loc(page).ok()).map(|l| l.len > 0).unwrap_or(false)
+    }
+
+    /// Development packs hold a subset of pages: after a page turn, continue
+    /// in the same direction to the nearest page that exists.
+    fn skip_missing(&mut self, before: u16) {
+        let now = self.app.page();
+        if now == before || self.has_page(now) {
+            return;
+        }
+        let dir: i32 = if now > before { 1 } else { -1 };
+        let mut p = now as i32;
+        while (1..=quran_pack::PAGE_COUNT as i32).contains(&p) && !self.has_page(p as u16) {
+            p += dir;
+        }
+        self.app.state.page = if (1..=quran_pack::PAGE_COUNT as i32).contains(&p) { p as u16 } else { before };
+    }
+
     fn handle(&mut self, ev: Event) -> bool {
+        let before = self.app.page();
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         // Keypad taps on the go-to-page screen become digit events.
         let ev = match (ev, &self.app.screen) {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
         };
-        match self.app.handle(ev, &idx) {
+        let action = self.app.handle(ev, &idx);
+        self.skip_missing(before);
+        match action {
             Action::None => false,
             Action::Redraw { .. } => true,
             Action::Save => {
@@ -146,12 +173,16 @@ fn save_png(path: &Path, w: usize, h: usize, lum: Vec<u8>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
-    let idx_bytes = fs::read(cli.pack.join("pack.idx")).with_context(|| format!("reading {}/pack.idx", cli.pack.display()))?;
-    let pages_bin = fs::read(cli.pack.join("pages.bin"))?;
+    let mut cli = Cli::parse();
+    let pack_dir = cli.pack.take().unwrap_or_else(|| {
+        let full = PathBuf::from("out/pack_all");
+        if full.join("pack.idx").exists() { full } else { PathBuf::from("out/pack") }
+    });
+    let idx_bytes = fs::read(pack_dir.join("pack.idx")).with_context(|| format!("reading {}/pack.idx", pack_dir.display()))?;
+    let pages_bin = fs::read(pack_dir.join("pages.bin"))?;
     let idx = PackIndex::parse(&idx_bytes)?;
     let paths: Vec<(u16, String)> = idx.fonts().map(|f| (f.id, f.path)).collect();
-    let state_path = cli.state.unwrap_or_else(|| cli.pack.join("state.txt"));
+    let state_path = cli.state.unwrap_or_else(|| pack_dir.join("state.txt"));
     let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
     if let Some(p) = cli.page {
         state.page = p;
@@ -165,7 +196,7 @@ fn main() -> Result<()> {
         idx_bytes,
         pages_bin,
         fonts: FontStore::new(3),
-        loader: DiskLoader { dir: cli.pack.clone(), paths, reads: 0 },
+        loader: DiskLoader { dir: pack_dir.clone(), paths, reads: 0 },
         cache: GlyphCache::new(cli.cache_kib * 1024),
         app: App::new(state),
         state_path,
@@ -197,6 +228,22 @@ fn main() -> Result<()> {
     }
 
     if let Some(path) = cli.screenshot {
+        for name in cli.events.as_deref().unwrap_or("").split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let ev = match name {
+                "next" => Event::Next,
+                "prev" => Event::Prev,
+                "menu" => Event::Menu,
+                "up" => Event::Up,
+                "down" => Event::Down,
+                "select" => Event::Select,
+                "back" => Event::Back,
+                "bookmark" => Event::Bookmark,
+                d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => Event::Digit(d.as_bytes()[0] - b'0'),
+                other => anyhow::bail!("unknown event {other}"),
+            };
+            sim.handle(ev);
+            eprintln!("after {name}: page {} screen {:?}", sim.app.page(), sim.app.screen);
+        }
         let (lum, ms) = sim.render()?;
         save_png(&path, w, h, lum.clone())?;
         eprintln!("page {} rendered in {ms:.2} ms (cache {} glyphs, {} KiB) → {}", sim.app.page(), sim.cache.len(), sim.cache.used_bytes() / 1024, path.display());

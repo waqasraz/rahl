@@ -247,8 +247,12 @@ impl App {
             }
             (View::TopHalf, false) | (View::Full, false) => {
                 if self.state.page > 1 {
+                    let half = self.state.settings.view == View::TopHalf;
                     let a = self.go_to(self.state.page - 1);
-                    self.state.settings.view = View::BottomHalf;
+                    if half {
+                        // Land on the bottom half of the previous page.
+                        self.state.settings.view = View::BottomHalf;
+                    }
                     a
                 } else {
                     Action::None
@@ -895,6 +899,16 @@ mod tests {
         app.state.settings.swap_direction = true;
         app.turn(false); // swapped: acts as forward
         assert_eq!((app.page(), app.state.settings.view), (2, View::TopHalf));
+    }
+
+    #[test]
+    fn full_view_stays_full_when_going_back() {
+        let mut app = App::new(Persisted::default());
+        app.state.page = 4;
+        app.turn(false);
+        assert_eq!((app.page(), app.state.settings.view), (3, View::Full));
+        app.turn(true);
+        assert_eq!((app.page(), app.state.settings.view), (4, View::Full));
     }
 
     #[test]
