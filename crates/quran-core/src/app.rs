@@ -1,0 +1,911 @@
+//! Platform-independent application state: reading position, navigation
+//! screens (go to page / surah / juz, bookmarks), settings and their
+//! persistence. The simulator and the firmware both drive this with
+//! [`Event`]s and call [`App::render`] to draw the current screen.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+use quran_pack::{PackIndex, PageData, NO_AYAH, PAGE_COUNT};
+use ttf_parser::GlyphId;
+
+use crate::cache::GlyphCache;
+use crate::canvas::Canvas;
+use crate::fonts::FontSource;
+use crate::layout::{layout_page, LayoutConfig, LayoutError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Full,
+    TopHalf,
+    BottomHalf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Mushaf,
+    Reflow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub mode: Mode,
+    pub view: View,
+    pub onebit: bool,
+    /// Swap the meaning of the next/previous buttons and tap zones.
+    pub swap_direction: bool,
+    /// Full e-ink refresh every N page turns.
+    pub full_refresh_every: u8,
+    pub brightness: u8,
+    pub warmth: u8,
+    /// Mode B font size in pixels per em.
+    pub reflow_em_px: u8,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            mode: Mode::Mushaf,
+            view: View::Full,
+            onebit: false,
+            swap_direction: false,
+            full_refresh_every: 6,
+            brightness: 0,
+            warmth: 50,
+            reflow_em_px: 34,
+        }
+    }
+}
+
+/// Everything that must survive power loss.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Persisted {
+    pub page: u16,
+    pub bookmarks: Vec<u16>,
+    pub settings: Settings,
+}
+
+impl Default for Persisted {
+    fn default() -> Self {
+        Persisted { page: 1, bookmarks: Vec::new(), settings: Settings::default() }
+    }
+}
+
+impl Persisted {
+    /// Serialize as `key=value` lines (robust, human-readable, no_std).
+    pub fn to_text(&self) -> String {
+        let s = &self.settings;
+        let mut out = String::new();
+        let _ = writeln!(out, "page={}", self.page);
+        let _ = write!(out, "bookmarks=");
+        for (i, b) in self.bookmarks.iter().enumerate() {
+            let _ = write!(out, "{}{}", if i > 0 { "," } else { "" }, b);
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "mode={}", if s.mode == Mode::Reflow { "reflow" } else { "mushaf" });
+        let _ = writeln!(out, "view={}", match s.view { View::Full => "full", View::TopHalf => "top", View::BottomHalf => "bottom" });
+        let _ = writeln!(out, "onebit={}", s.onebit as u8);
+        let _ = writeln!(out, "swap_direction={}", s.swap_direction as u8);
+        let _ = writeln!(out, "full_refresh_every={}", s.full_refresh_every);
+        let _ = writeln!(out, "brightness={}", s.brightness);
+        let _ = writeln!(out, "warmth={}", s.warmth);
+        let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
+        out
+    }
+
+    /// Parse [`to_text`](Self::to_text) output; unknown keys are ignored and
+    /// missing keys keep defaults, so old files stay readable.
+    pub fn from_text(text: &str) -> Self {
+        let mut p = Persisted::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let num = v.parse::<u16>().ok();
+            match k {
+                "page" => p.page = num.filter(|n| (1..=PAGE_COUNT).contains(n)).unwrap_or(1),
+                "bookmarks" => {
+                    p.bookmarks = v.split(',').filter_map(|b| b.trim().parse::<u16>().ok()).filter(|n| (1..=PAGE_COUNT).contains(n)).collect();
+                    p.bookmarks.sort_unstable();
+                    p.bookmarks.dedup();
+                }
+                "mode" => p.settings.mode = if v == "reflow" { Mode::Reflow } else { Mode::Mushaf },
+                "view" => p.settings.view = match v { "top" => View::TopHalf, "bottom" => View::BottomHalf, _ => View::Full },
+                "onebit" => p.settings.onebit = num == Some(1),
+                "swap_direction" => p.settings.swap_direction = num == Some(1),
+                "full_refresh_every" => p.settings.full_refresh_every = num.map(|n| n.clamp(1, 50) as u8).unwrap_or(6),
+                "brightness" => p.settings.brightness = num.map(|n| n.min(100) as u8).unwrap_or(0),
+                "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
+                "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
+                _ => {}
+            }
+        }
+        p
+    }
+}
+
+/// Input events, already mapped from buttons / touch by the platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    /// Physical "next" / "previous" (direction setting applied here).
+    Next,
+    Prev,
+    /// Open / close the menu.
+    Menu,
+    Up,
+    Down,
+    Select,
+    Back,
+    Digit(u8),
+    /// Toggle bookmark on the current page.
+    Bookmark,
+    /// Touch at device coordinates.
+    Tap { x: u16, y: u16 },
+    /// Horizontal swipe: `dx < 0` means leftwards.
+    Swipe { dx: i16 },
+}
+
+/// What the platform must do after an event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    /// Redraw; `full` requests a full e-ink refresh.
+    Redraw { full: bool },
+    /// Persisted state changed: save it (and redraw).
+    Save,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    Reading,
+    Menu { cursor: u8 },
+    GoToPage { digits: String },
+    SurahList { cursor: u16 },
+    JuzList { cursor: u16 },
+    Bookmarks { cursor: u16 },
+    Settings { cursor: u8 },
+}
+
+const MENU_ITEMS: [&str; 6] = ["Go to page", "Surah", "Juz", "Bookmarks", "Settings", "Toggle bookmark"];
+const SETTINGS_ITEMS: [&str; 7] = ["View", "Mode", "Rendering", "Direction", "Full refresh", "Front light", "Warmth"];
+const UI_ZOOM: u32 = 3;
+const ROWS: u16 = 14;
+
+pub struct App {
+    pub state: Persisted,
+    pub screen: Screen,
+    pub turns_since_full: u8,
+    /// Layout config template (margins, frame…); `view` is applied on top.
+    pub cfg: LayoutConfig,
+}
+
+impl App {
+    pub fn new(state: Persisted) -> Self {
+        App { state, screen: Screen::Reading, turns_since_full: 0, cfg: LayoutConfig::x4_full() }
+    }
+
+    pub fn page(&self) -> u16 {
+        self.state.page
+    }
+
+    pub fn layout_config(&self) -> LayoutConfig {
+        let mut c = self.cfg;
+        match self.state.settings.view {
+            View::Full => {}
+            View::TopHalf => {
+                c.first_line = 0;
+                c.line_count = 8;
+            }
+            View::BottomHalf => {
+                c.first_line = 7;
+                c.line_count = 8;
+            }
+        }
+        c
+    }
+
+    pub fn is_bookmarked(&self) -> bool {
+        self.state.bookmarks.binary_search(&self.state.page).is_ok()
+    }
+
+    fn go_to(&mut self, page: u16) -> Action {
+        let page = page.clamp(1, PAGE_COUNT);
+        if page == self.state.page {
+            return Action::Redraw { full: false };
+        }
+        self.state.page = page;
+        self.turns_since_full += 1;
+        let full = self.turns_since_full >= self.state.settings.full_refresh_every;
+        if full {
+            self.turns_since_full = 0;
+        }
+        // The page (and half-page position) must survive power loss.
+        if self.state.settings.view == View::BottomHalf {
+            self.state.settings.view = View::TopHalf;
+        }
+        Action::Save
+    }
+
+    /// Advance by one unit of reading (half page in half views).
+    fn turn(&mut self, forward: bool) -> Action {
+        let forward = forward != self.state.settings.swap_direction;
+        match (self.state.settings.view, forward) {
+            (View::TopHalf, true) => {
+                self.state.settings.view = View::BottomHalf;
+                Action::Save
+            }
+            (View::BottomHalf, false) => {
+                self.state.settings.view = View::TopHalf;
+                Action::Save
+            }
+            (View::BottomHalf, true) | (View::Full, true) => {
+                if self.state.page < PAGE_COUNT {
+                    self.go_to(self.state.page + 1)
+                } else {
+                    Action::None
+                }
+            }
+            (View::TopHalf, false) | (View::Full, false) => {
+                if self.state.page > 1 {
+                    let a = self.go_to(self.state.page - 1);
+                    self.state.settings.view = View::BottomHalf;
+                    a
+                } else {
+                    Action::None
+                }
+            }
+        }
+    }
+
+    fn toggle_bookmark(&mut self) -> Action {
+        match self.state.bookmarks.binary_search(&self.state.page) {
+            Ok(i) => {
+                self.state.bookmarks.remove(i);
+            }
+            Err(i) => self.state.bookmarks.insert(i, self.state.page),
+        }
+        Action::Save
+    }
+
+    pub fn handle(&mut self, ev: Event, idx: &PackIndex<'_>) -> Action {
+        let screen = self.screen.clone();
+        match screen {
+            Screen::Reading => match ev {
+                Event::Next => self.turn(true),
+                Event::Prev => self.turn(false),
+                // Reading is right-to-left: the left third of the screen is
+                // "forward", the right third "back", the middle opens the menu.
+                Event::Tap { x, .. } => {
+                    let w = self.cfg.width as u16;
+                    if x < w / 3 {
+                        self.turn(true)
+                    } else if x > w * 2 / 3 {
+                        self.turn(false)
+                    } else {
+                        self.screen = Screen::Menu { cursor: 0 };
+                        Action::Redraw { full: false }
+                    }
+                }
+                Event::Swipe { dx } => self.turn(dx < 0),
+                Event::Menu | Event::Select => {
+                    self.screen = Screen::Menu { cursor: 0 };
+                    Action::Redraw { full: false }
+                }
+                Event::Bookmark => self.toggle_bookmark(),
+                Event::Digit(d) => {
+                    let mut digits = String::new();
+                    let _ = write!(digits, "{d}");
+                    self.screen = Screen::GoToPage { digits };
+                    Action::Redraw { full: false }
+                }
+                _ => Action::None,
+            },
+            Screen::Menu { cursor } => match ev {
+                Event::Up | Event::Prev => {
+                    self.screen = Screen::Menu { cursor: (cursor + MENU_ITEMS.len() as u8 - 1) % MENU_ITEMS.len() as u8 };
+                    Action::Redraw { full: false }
+                }
+                Event::Down | Event::Next => {
+                    self.screen = Screen::Menu { cursor: (cursor + 1) % MENU_ITEMS.len() as u8 };
+                    Action::Redraw { full: false }
+                }
+                Event::Tap { y, .. } => {
+                    let row = self.row_at(y);
+                    if row < MENU_ITEMS.len() as u16 {
+                        self.screen = Screen::Menu { cursor: row as u8 };
+                        self.activate_menu(row as u8, idx)
+                    } else {
+                        Action::None
+                    }
+                }
+                Event::Select => self.activate_menu(cursor, idx),
+                Event::Back | Event::Menu => {
+                    self.screen = Screen::Reading;
+                    Action::Redraw { full: true }
+                }
+                Event::Digit(d) => {
+                    let mut digits = String::new();
+                    let _ = write!(digits, "{d}");
+                    self.screen = Screen::GoToPage { digits };
+                    Action::Redraw { full: false }
+                }
+                _ => Action::None,
+            },
+            Screen::GoToPage { mut digits } => match ev {
+                Event::Digit(d) if digits.len() < 3 => {
+                    let _ = write!(digits, "{d}");
+                    self.screen = Screen::GoToPage { digits };
+                    Action::Redraw { full: false }
+                }
+                Event::Up | Event::Prev | Event::Down | Event::Next => {
+                    let cur: u16 = digits.parse().unwrap_or(self.state.page);
+                    let n = if matches!(ev, Event::Up | Event::Prev) { cur.saturating_sub(1).max(1) } else { (cur + 1).min(PAGE_COUNT) };
+                    let mut s = String::new();
+                    let _ = write!(s, "{n}");
+                    self.screen = Screen::GoToPage { digits: s };
+                    Action::Redraw { full: false }
+                }
+                Event::Select => {
+                    let page = digits.parse::<u16>().unwrap_or(0);
+                    self.screen = Screen::Reading;
+                    if (1..=PAGE_COUNT).contains(&page) {
+                        let a = self.go_to(page);
+                        if a == Action::Save { a } else { Action::Redraw { full: true } }
+                    } else {
+                        Action::Redraw { full: true }
+                    }
+                }
+                Event::Back | Event::Menu => {
+                    if digits.is_empty() {
+                        self.screen = Screen::Reading;
+                        Action::Redraw { full: true }
+                    } else {
+                        digits.pop();
+                        self.screen = Screen::GoToPage { digits };
+                        Action::Redraw { full: false }
+                    }
+                }
+                _ => Action::None,
+            },
+            Screen::SurahList { cursor } => self.handle_list(ev, cursor, idx.surah_count(), |app, i| {
+                let page = idx.surah(i + 1).map(|s| s.first_page).unwrap_or(1);
+                app.jump(page)
+            }, |c| Screen::SurahList { cursor: c }),
+            Screen::JuzList { cursor } => self.handle_list(ev, cursor, idx.juz_count(), |app, i| {
+                let page = idx.juz(i + 1).map(|j| j.first_page).unwrap_or(0);
+                if page == 0 { Action::None } else { app.jump(page) }
+            }, |c| Screen::JuzList { cursor: c }),
+            Screen::Bookmarks { cursor } => {
+                let n = self.state.bookmarks.len() as u16;
+                self.handle_list(ev, cursor, n, |app, i| {
+                    let page = app.state.bookmarks[i as usize];
+                    app.jump(page)
+                }, |c| Screen::Bookmarks { cursor: c })
+            }
+            Screen::Settings { cursor } => match ev {
+                Event::Up | Event::Prev => {
+                    self.screen = Screen::Settings { cursor: (cursor + SETTINGS_ITEMS.len() as u8 - 1) % SETTINGS_ITEMS.len() as u8 };
+                    Action::Redraw { full: false }
+                }
+                Event::Down | Event::Next => {
+                    self.screen = Screen::Settings { cursor: (cursor + 1) % SETTINGS_ITEMS.len() as u8 };
+                    Action::Redraw { full: false }
+                }
+                Event::Tap { y, .. } => {
+                    let row = self.row_at(y);
+                    if row < SETTINGS_ITEMS.len() as u16 {
+                        self.screen = Screen::Settings { cursor: row as u8 };
+                        self.cycle_setting(row as u8)
+                    } else {
+                        Action::None
+                    }
+                }
+                Event::Select => self.cycle_setting(cursor),
+                Event::Back | Event::Menu => {
+                    self.screen = Screen::Reading;
+                    Action::Redraw { full: true }
+                }
+                _ => Action::None,
+            },
+        }
+    }
+
+    fn jump(&mut self, page: u16) -> Action {
+        self.screen = Screen::Reading;
+        self.state.settings.view = match self.state.settings.view {
+            View::Full => View::Full,
+            _ => View::TopHalf,
+        };
+        let a = self.go_to(page);
+        if a == Action::Save { a } else { Action::Redraw { full: true } }
+    }
+
+    fn handle_list(
+        &mut self,
+        ev: Event,
+        cursor: u16,
+        len: u16,
+        activate: impl Fn(&mut App, u16) -> Action,
+        mk: impl Fn(u16) -> Screen,
+    ) -> Action {
+        if len == 0 {
+            if matches!(ev, Event::Back | Event::Menu | Event::Select) {
+                self.screen = Screen::Reading;
+                return Action::Redraw { full: true };
+            }
+            return Action::None;
+        }
+        match ev {
+            Event::Up | Event::Prev => {
+                self.screen = mk((cursor + len - 1) % len);
+                Action::Redraw { full: false }
+            }
+            Event::Down | Event::Next => {
+                self.screen = mk((cursor + 1) % len);
+                Action::Redraw { full: false }
+            }
+            Event::Swipe { dx } => {
+                // Page through the list.
+                let c = if dx < 0 { (cursor + ROWS).min(len - 1) } else { cursor.saturating_sub(ROWS) };
+                self.screen = mk(c);
+                Action::Redraw { full: false }
+            }
+            Event::Tap { y, .. } => {
+                let first = cursor - cursor % ROWS;
+                let row = self.row_at(y);
+                let i = first + row;
+                if row < ROWS && i < len {
+                    activate(self, i)
+                } else {
+                    Action::None
+                }
+            }
+            Event::Select => activate(self, cursor),
+            Event::Back | Event::Menu => {
+                self.screen = Screen::Reading;
+                Action::Redraw { full: true }
+            }
+            Event::Digit(d) => {
+                let mut digits = String::new();
+                let _ = write!(digits, "{d}");
+                self.screen = Screen::GoToPage { digits };
+                Action::Redraw { full: false }
+            }
+            _ => Action::None,
+        }
+    }
+
+    fn activate_menu(&mut self, item: u8, idx: &PackIndex<'_>) -> Action {
+        match item {
+            0 => self.screen = Screen::GoToPage { digits: String::new() },
+            1 => {
+                // Start the cursor on the surah containing the current page.
+                let cur = (1..=idx.surah_count()).rev().find(|&s| idx.surah(s).map(|r| r.first_page <= self.state.page).unwrap_or(false)).unwrap_or(1);
+                self.screen = Screen::SurahList { cursor: cur - 1 };
+            }
+            2 => {
+                let cur = (1..=idx.juz_count()).rev().find(|&j| idx.juz(j).map(|r| r.first_page != 0 && r.first_page <= self.state.page).unwrap_or(false)).unwrap_or(1);
+                self.screen = Screen::JuzList { cursor: cur - 1 };
+            }
+            3 => self.screen = Screen::Bookmarks { cursor: 0 },
+            4 => self.screen = Screen::Settings { cursor: 0 },
+            5 => {
+                self.screen = Screen::Reading;
+                return self.toggle_bookmark();
+            }
+            _ => {}
+        }
+        Action::Redraw { full: false }
+    }
+
+    fn cycle_setting(&mut self, item: u8) -> Action {
+        let s = &mut self.state.settings;
+        match item {
+            0 => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
+            1 => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
+            2 => s.onebit = !s.onebit,
+            3 => s.swap_direction = !s.swap_direction,
+            4 => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
+            5 => s.brightness = (s.brightness + 20) % 120,
+            6 => s.warmth = (s.warmth + 25) % 125,
+            _ => {}
+        }
+        Action::Save
+    }
+
+    fn row_at(&self, y: u16) -> u16 {
+        let top = self.cfg.margin_top as f32 + self.row_h() * 1.2; // title row
+        let r = (y as f32 - top) / self.row_h();
+        if r < 0.0 { u16::MAX } else { r as u16 }
+    }
+
+    fn row_h(&self) -> f32 {
+        (self.cfg.height - self.cfg.margin_top - self.cfg.margin_bottom) as f32 / (ROWS as f32 + 1.2)
+    }
+
+    // ----------------------------------------------------------------- render
+
+    /// Draw the current screen into `canvas` (coverage).
+    pub fn render(
+        &self,
+        idx: &PackIndex<'_>,
+        page: Option<&PageData<'_>>,
+        fonts: &dyn FontSource,
+        canvas: &mut Canvas,
+        cache: &mut GlyphCache,
+    ) -> Result<(), LayoutError> {
+        canvas.clear();
+        match &self.screen {
+            Screen::Reading => {
+                let cfg = self.layout_config();
+                if let Some(pd) = page {
+                    let layout = layout_page(pd, fonts, &cfg)?;
+                    layout.draw_cached(fonts, canvas, cache);
+                    self.draw_running_header(idx, pd, fonts, canvas, cache, &cfg);
+                }
+                if self.is_bookmarked() {
+                    // Small ribbon at the top-left corner.
+                    let x = self.cfg.margin_left as i32 / 2;
+                    canvas.fill_rect(x, 0, 10, 22, 255);
+                    canvas.fill_rect(x + 3, 14, 4, 6, 0);
+                }
+                // Page number centred in the footer band.
+                let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
+                self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
+            }
+            Screen::Menu { cursor } => {
+                let mut ui = Ui::new(self, fonts, canvas, cache);
+                ui.title("Menu");
+                for (i, label) in MENU_ITEMS.iter().enumerate() {
+                    ui.row(i as u16, i as u8 == *cursor);
+                    let label: String = if i == 5 {
+                        String::from(if self.is_bookmarked() { "Remove bookmark" } else { "Add bookmark" })
+                    } else {
+                        String::from(*label)
+                    };
+                    ui.label_row(i as u16, &label, None);
+                }
+            }
+            Screen::GoToPage { digits } => {
+                {
+                    let mut ui = Ui::new(self, fonts, canvas, cache);
+                    ui.title("Go to page");
+                    ui.keypad();
+                }
+                let n: u32 = digits.parse().unwrap_or(0);
+                let cx = self.cfg.width as f32 / 2.0;
+                let cy = self.cfg.height as f32 * 0.3;
+                canvas.stroke_rect((cx - 100.0) as i32, (cy - 50.0) as i32, 200, 80, 2, 255);
+                if !digits.is_empty() {
+                    self.draw_number(fonts, canvas, cache, n, cx, cy + 12.0, 44.0, 1);
+                }
+            }
+            Screen::SurahList { cursor } => {
+                let mut ui = Ui::new(self, fonts, canvas, cache);
+                ui.title("Surah");
+                let first = cursor - cursor % ROWS;
+                for r in 0..ROWS {
+                    let i = first + r;
+                    if i >= idx.surah_count() {
+                        break;
+                    }
+                    let s = idx.surah(i + 1).map_err(LayoutError::Pack)?;
+                    ui.row(r, i == *cursor);
+                    ui.surah_row(r, s.name_glyph, s.id as u32, s.first_page as u32);
+                }
+            }
+            Screen::JuzList { cursor } => {
+                let mut ui = Ui::new(self, fonts, canvas, cache);
+                ui.title("Juz");
+                let first = cursor - cursor % ROWS;
+                for r in 0..ROWS {
+                    let i = first + r;
+                    if i >= idx.juz_count() {
+                        break;
+                    }
+                    let j = idx.juz(i + 1).map_err(LayoutError::Pack)?;
+                    ui.row(r, i == *cursor);
+                    let mut label = String::new();
+                    let _ = write!(label, "Juz {}", j.id);
+                    let mut value = String::new();
+                    let _ = write!(value, "page {}", j.first_page);
+                    ui.label_row(r, &label, Some(&value));
+                }
+            }
+            Screen::Bookmarks { cursor } => {
+                let mut ui = Ui::new(self, fonts, canvas, cache);
+                ui.title("Bookmarks");
+                if self.state.bookmarks.is_empty() {
+                    ui.label_row(0, "No bookmarks yet", None);
+                }
+                let first = cursor - cursor % ROWS;
+                for r in 0..ROWS {
+                    let i = first + r;
+                    if i as usize >= self.state.bookmarks.len() {
+                        break;
+                    }
+                    let page = self.state.bookmarks[i as usize];
+                    let surah = (1..=idx.surah_count()).rev().find(|&s| idx.surah(s).map(|x| x.first_page <= page).unwrap_or(false)).unwrap_or(1);
+                    let name_glyph = idx.surah(surah).map(|s| s.name_glyph).unwrap_or(0);
+                    ui.row(r, i == *cursor);
+                    ui.surah_row(r, name_glyph, i as u32 + 1, page as u32);
+                }
+            }
+            Screen::Settings { cursor } => {
+                let mut ui = Ui::new(self, fonts, canvas, cache);
+                ui.title("Settings");
+                let s = &self.state.settings;
+                let mut every = String::new();
+                let _ = write!(every, "{} pages", s.full_refresh_every);
+                let mut bright = String::new();
+                let _ = write!(bright, "{}%", s.brightness);
+                let mut warm = String::new();
+                let _ = write!(warm, "{}%", s.warmth);
+                let values: [&str; 7] = [
+                    match s.view { View::Full => "full page", _ => "half page" },
+                    match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
+                    if s.onebit { "1-bit" } else { "grayscale" },
+                    if s.swap_direction { "swapped" } else { "normal" },
+                    &every,
+                    &bright,
+                    &warm,
+                ];
+                for (i, (label, v)) in SETTINGS_ITEMS.iter().zip(values).enumerate() {
+                    ui.row(i as u16, i as u8 == *cursor);
+                    ui.label_row(i as u16, label, Some(v));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Running header like the printed Mushaf's: juz on the left, surah name
+    /// (Latin + calligraphic glyph) on the right, for the page's first ayah.
+    fn draw_running_header(&self, idx: &PackIndex<'_>, page: &PageData<'_>, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache, cfg: &LayoutConfig) {
+        let Some(first_ayah) = (0..page.glyph_count()).filter_map(|i| page.glyph(i).ok()).map(|g| g.ayah).find(|&a| a != NO_AYAH) else {
+            return;
+        };
+        let surah = idx.ayah_idx(first_ayah).map(|a| a.surah as u16).unwrap_or(0);
+        let juz = (1..=idx.juz_count()).rev().find(|&j| idx.juz(j).map(|r| r.first_ayah <= first_ayah).unwrap_or(false)).unwrap_or(1);
+        let zoom = 2;
+        let text_h = 7 * zoom as i32;
+        let band_top = cfg.margin_top as i32;
+        let band_h = cfg.header_h as i32;
+        let ty = band_top + (band_h - text_h) / 2 - 2;
+        let left = cfg.margin_left as i32;
+        let right = (cfg.width - cfg.margin_right) as i32;
+
+        let mut juz_label = String::new();
+        let _ = write!(juz_label, "Juz {juz}");
+        crate::uifont::draw_text(canvas, &juz_label, left, ty, zoom, 255);
+
+        let Ok(s) = idx.surah(surah) else { return };
+        let mut pen = right;
+        if let Some(face) = fonts.face(quran_pack::FONT_ID_SURAH_NAMES) {
+            if s.name_glyph != 0 {
+                let gid = GlyphId(s.name_glyph);
+                let (ink_h, y_mid) = face
+                    .glyph_bounding_box(gid)
+                    .map(|b| ((b.y_max - b.y_min) as f32, (b.y_max + b.y_min) as f32 / 2.0))
+                    .unwrap_or((face.units_per_em() as f32, 0.0));
+                let scale = (band_h as f32 - 8.0) / ink_h;
+                let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+                let y = band_top as f32 + band_h as f32 / 2.0 - 2.0 + y_mid * scale;
+                cache.draw(canvas, face, quran_pack::FONT_ID_SURAH_NAMES, s.name_glyph, scale, pen as f32 - adv, y);
+                pen -= adv as i32 + 10;
+            }
+        }
+        let w = crate::uifont::text_width(&s.name, zoom) as i32;
+        crate::uifont::draw_text(canvas, &s.name, pen - w, ty, zoom, 255);
+    }
+
+    /// Draw a decimal number using the HAFS font's Latin digits. `align`:
+    /// 0 = left edge at x, 1 = centred on x, 2 = right edge at x.
+    fn draw_number(&self, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache, n: u32, x: f32, baseline: f32, em_px: f32, align: u8) {
+        let Some(face) = fonts.face(quran_pack::FONT_ID_HAFS) else { return };
+        let scale = em_px / face.units_per_em() as f32;
+        let mut digits: Vec<u8> = Vec::new();
+        let mut v = n;
+        loop {
+            digits.push((v % 10) as u8);
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        digits.reverse();
+        let glyphs: Vec<(u16, f32)> = digits
+            .iter()
+            .filter_map(|d| face.glyph_index((b'0' + d) as char))
+            .map(|g| (g.0, face.glyph_hor_advance(g).unwrap_or(0) as f32 * scale))
+            .collect();
+        let width: f32 = glyphs.iter().map(|g| g.1).sum();
+        let mut pen = match align { 0 => x, 1 => x - width / 2.0, _ => x - width };
+        for (gid, adv) in glyphs {
+            cache.draw(canvas, face, quran_pack::FONT_ID_HAFS, gid, scale, pen, baseline);
+            pen += adv;
+        }
+    }
+}
+
+/// Small helper for list screens.
+struct Ui<'a> {
+    app: &'a App,
+    fonts: &'a dyn FontSource,
+    canvas: &'a mut Canvas,
+    cache: &'a mut GlyphCache,
+    row_h: f32,
+    top: f32,
+}
+
+impl<'a> Ui<'a> {
+    fn new(app: &'a App, fonts: &'a dyn FontSource, canvas: &'a mut Canvas, cache: &'a mut GlyphCache) -> Self {
+        let row_h = app.row_h();
+        let top = app.cfg.margin_top as f32 + row_h * 1.2;
+        Ui { app, fonts, canvas, cache, row_h, top }
+    }
+
+    fn title(&mut self, text: &str) {
+        let cx = self.app.cfg.width as i32 / 2;
+        let y = (self.top - self.row_h * 0.85) as i32;
+        crate::uifont::draw_text_centered(self.canvas, text, cx, y, UI_ZOOM, 255);
+        self.canvas.fill_rect(self.app.cfg.margin_left as i32, (self.top - 2.0) as i32, (self.app.cfg.width - self.app.cfg.margin_left - self.app.cfg.margin_right) as i32, 2, 255);
+    }
+
+    /// Text label on the left and an optional value on the right.
+    fn label_row(&mut self, r: u16, label: &str, value: Option<&str>) {
+        let (x, y, w, h) = self.row_rect(r);
+        let ty = y + h / 2 - (7 * UI_ZOOM as i32) / 2;
+        crate::uifont::draw_text(self.canvas, label, x + 14, ty, UI_ZOOM, 255);
+        if let Some(v) = value {
+            let vw = crate::uifont::text_width(v, UI_ZOOM) as i32;
+            crate::uifont::draw_text(self.canvas, v, x + w - 14 - vw, ty, UI_ZOOM, 255);
+        }
+    }
+
+    fn row_rect(&self, r: u16) -> (i32, i32, i32, i32) {
+        let y = self.top + r as f32 * self.row_h;
+        (self.app.cfg.margin_left as i32, y as i32 + 2, (self.app.cfg.width - self.app.cfg.margin_left - self.app.cfg.margin_right) as i32, self.row_h as i32 - 4)
+    }
+
+    fn row(&mut self, r: u16, selected: bool) {
+        let (x, y, w, h) = self.row_rect(r);
+        if selected {
+            self.canvas.stroke_rect(x, y, w, h, 3, 255);
+        }
+    }
+
+    fn baseline(&self, r: u16) -> f32 {
+        self.top + r as f32 * self.row_h + self.row_h * 0.7
+    }
+
+    /// Surah name glyph on the right, index number and page on the left.
+    fn surah_row(&mut self, r: u16, name_glyph: u16, number: u32, page: u32) {
+        let base = self.baseline(r);
+        let right = (self.app.cfg.width - self.app.cfg.margin_right) as f32 - 12.0;
+        if let Some(face) = self.fonts.face(quran_pack::FONT_ID_SURAH_NAMES) {
+            if name_glyph != 0 {
+                let gid = GlyphId(name_glyph);
+                let (ink_h, y_mid) = face
+                    .glyph_bounding_box(gid)
+                    .map(|b| ((b.y_max - b.y_min) as f32, (b.y_max + b.y_min) as f32 / 2.0))
+                    .unwrap_or((face.units_per_em() as f32, 0.0));
+                let scale = self.row_h * 0.72 / ink_h;
+                let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+                let y = base - self.row_h * 0.2 + y_mid * scale;
+                self.cache.draw(self.canvas, face, quran_pack::FONT_ID_SURAH_NAMES, name_glyph, scale, right - adv, y);
+            }
+        }
+        let left = (self.app.cfg.margin_left) as f32 + 12.0;
+        self.app.draw_number(self.fonts, self.canvas, self.cache, number, left, base, self.row_h * 0.55, 0);
+        self.app.draw_number(self.fonts, self.canvas, self.cache, page, left + 120.0, base, self.row_h * 0.55, 2);
+    }
+
+    /// Digit keypad for Go-to-page (tap targets 1..9, 0, back, OK).
+    fn keypad(&mut self) {
+        let (kx, ky, kw, kh) = self.app.keypad_rect();
+        let cw = kw / 3;
+        let ch = kh / 4;
+        for r in 0..4 {
+            for c in 0..3 {
+                let x = kx + c * cw;
+                let y = ky + r * ch;
+                self.canvas.stroke_rect(x + 3, y + 3, cw - 6, ch - 6, 1, 255);
+                let label = match (r, c) {
+                    (3, 0) => None,            // back
+                    (3, 1) => Some(0),
+                    (3, 2) => None,            // ok
+                    _ => Some((r * 3 + c + 1) as u32),
+                };
+                let base = (y + ch * 2 / 3) as f32;
+                match label {
+                    Some(n) => self.app.draw_number(self.fonts, self.canvas, self.cache, n, (x + cw / 2) as f32, base, ch as f32 * 0.45, 1),
+                    None => crate::uifont::draw_text_centered(self.canvas, if c == 0 { "<" } else { "OK" }, x + cw / 2, y + ch / 2 - 10, UI_ZOOM, 255),
+                }
+            }
+        }
+    }
+}
+
+impl App {
+    /// Keypad geometry (shared by render and tap handling).
+    pub fn keypad_rect(&self) -> (i32, i32, i32, i32) {
+        let w = self.cfg.width as i32;
+        let h = self.cfg.height as i32;
+        (w / 2 - 150, h / 2, 300, h / 2 - 40)
+    }
+
+    /// Map a tap on the Go-to-page screen to a digit / back / ok event.
+    pub fn keypad_event(&self, x: u16, y: u16) -> Option<Event> {
+        let (kx, ky, kw, kh) = self.keypad_rect();
+        let (x, y) = (x as i32, y as i32);
+        if x < kx || y < ky || x >= kx + kw || y >= ky + kh {
+            return None;
+        }
+        let c = (x - kx) / (kw / 3);
+        let r = (y - ky) / (kh / 4);
+        Some(match (r, c) {
+            (3, 0) => Event::Back,
+            (3, 1) => Event::Digit(0),
+            (3, 2) => Event::Select,
+            _ => Event::Digit((r * 3 + c + 1) as u8),
+        })
+    }
+
+    /// Page whose glyph under (`x`, `y`) was tapped; `None` outside text.
+    pub fn ayah_at(&self, page: &PageData<'_>, fonts: &dyn FontSource, x: u16, y: u16) -> Option<u16> {
+        let cfg = self.layout_config();
+        let layout = layout_page(page, fonts, &cfg).ok()?;
+        layout.ayah_at(x as f32, y as f32, cfg.line_pitch()).filter(|&a| a != NO_AYAH)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_roundtrip() {
+        let mut p = Persisted::default();
+        p.page = 377;
+        p.bookmarks = alloc::vec![3, 50, 604];
+        p.settings.onebit = true;
+        p.settings.view = View::TopHalf;
+        p.settings.swap_direction = true;
+        p.settings.warmth = 75;
+        let t = p.to_text();
+        assert_eq!(Persisted::from_text(&t), p);
+        // Garbage and missing keys fall back to defaults.
+        let q = Persisted::from_text("page=9999\nbookmarks=1,x,700,2\nfoo=bar\n");
+        assert_eq!(q.page, 1);
+        assert_eq!(q.bookmarks, alloc::vec![1, 2]);
+    }
+
+    #[test]
+    fn half_page_turns() {
+        let mut app = App::new(Persisted::default());
+        app.state.settings.view = View::TopHalf;
+        assert_eq!(app.turn(true), Action::Save);
+        assert_eq!(app.state.settings.view, View::BottomHalf);
+        assert_eq!(app.page(), 1);
+        app.turn(true);
+        assert_eq!((app.page(), app.state.settings.view), (2, View::TopHalf));
+        app.turn(false);
+        assert_eq!((app.page(), app.state.settings.view), (1, View::BottomHalf));
+        app.state.settings.swap_direction = true;
+        app.turn(false); // swapped: acts as forward
+        assert_eq!((app.page(), app.state.settings.view), (2, View::TopHalf));
+    }
+
+    #[test]
+    fn bookmarks_sorted() {
+        let mut app = App::new(Persisted::default());
+        app.state.page = 50;
+        app.toggle_bookmark();
+        app.state.page = 3;
+        app.toggle_bookmark();
+        assert_eq!(app.state.bookmarks, alloc::vec![3, 50]);
+        app.toggle_bookmark();
+        assert_eq!(app.state.bookmarks, alloc::vec![50]);
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "quran-pack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Quran render-pack format: types, zero-copy reader, writer (no_std + alloc)"
+
+[features]
+default = []
+std = []
+
+[dependencies]

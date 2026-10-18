@@ -1,0 +1,326 @@
+//! Desktop simulator: drives `quran_core::app::App` in a 480×800 window with
+//! the same pipeline as the device: bounded font store (current page font +
+//! neighbours), glyph bitmap cache, layout → coverage → gray / 1-bit.
+//!
+//! Keys
+//!   ← / →, PageDown / PageUp, Space / Backspace   next / previous (← is forward: RTL)
+//!   ↑ / ↓ / Enter / Esc                            menu navigation
+//!   M                                              open / close menu
+//!   B                                              toggle bookmark
+//!   0–9                                            go to page
+//!   G                                              toggle gray / 1-bit (also in Settings)
+//!   H                                              cycle full / half page
+//!   S                                              save a screenshot to out/sim_shot.png
+//! Mouse: tap zones (left third = forward, right third = back, middle = menu),
+//! list rows, keypad; drag horizontally to swipe.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use clap::Parser;
+use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
+use quran_core::app::{Action, App, Event, Persisted, Screen};
+use quran_core::fontstore::{FontLoader, FontStore};
+use quran_core::output::{to_1bit, to_gray, ToneCurve};
+use quran_core::{Canvas, GlyphCache};
+use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
+
+#[derive(Parser)]
+#[command(name = "quran-sim")]
+struct Cli {
+    /// Pack directory (mirrors the microSD `/quran` folder).
+    #[arg(long, default_value = "out/pack")]
+    pack: PathBuf,
+    /// State file (last page, bookmarks, settings); defaults to `<pack>/state.txt`.
+    #[arg(long)]
+    state: Option<PathBuf>,
+    /// Open this page instead of the saved one.
+    #[arg(long)]
+    page: Option<u16>,
+    /// Render one frame to this PNG and exit (headless check).
+    #[arg(long)]
+    screenshot: Option<PathBuf>,
+    /// Glyph cache budget in KiB (the device uses PSRAM for this).
+    #[arg(long, default_value_t = 2048)]
+    cache_kib: usize,
+    /// Render every UI screen to PNGs in this directory and exit.
+    #[arg(long)]
+    demo_screens: Option<PathBuf>,
+}
+
+/// Loads font files from the pack directory on demand (the device reads the
+/// same paths from the microSD card).
+struct DiskLoader {
+    dir: PathBuf,
+    paths: Vec<(u16, String)>,
+    pub reads: usize,
+}
+
+impl FontLoader for DiskLoader {
+    fn load(&mut self, font_id: u16) -> Option<Vec<u8>> {
+        let path = self.paths.iter().find(|(id, _)| *id == font_id)?.1.clone();
+        self.reads += 1;
+        fs::read(self.dir.join(path)).ok()
+    }
+}
+
+struct Sim {
+    idx_bytes: Vec<u8>,
+    pages_bin: Vec<u8>,
+    fonts: FontStore,
+    loader: DiskLoader,
+    cache: GlyphCache,
+    app: App,
+    state_path: PathBuf,
+    canvas: Canvas,
+    curve: ToneCurve,
+    threshold: u8,
+}
+
+impl Sim {
+    /// Keep the current page font and its neighbours resident, like the device.
+    fn ensure_fonts(&mut self) {
+        let p = self.app.page();
+        self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
+        self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
+        self.fonts.ensure(p, false, &mut self.loader);
+        if p < quran_pack::PAGE_COUNT {
+            self.fonts.ensure(p + 1, false, &mut self.loader);
+        }
+        if p > 1 {
+            self.fonts.ensure(p - 1, false, &mut self.loader);
+        }
+    }
+
+    /// Render the current screen; returns luminance pixels and the time taken.
+    fn render(&mut self) -> Result<(Vec<u8>, f64)> {
+        self.ensure_fonts();
+        let t0 = Instant::now();
+        // Borrow the pack bytes and fonts immutably, canvas/cache mutably.
+        let Sim { idx_bytes, pages_bin, fonts, cache, app, canvas, .. } = self;
+        let idx = PackIndex::parse(idx_bytes)?;
+        let page = idx
+            .page_loc(app.page())
+            .ok()
+            .filter(|l| l.len > 0)
+            .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
+        let faces = fonts.faces();
+        app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
+        let lum = if self.app.state.settings.onebit {
+            to_1bit(&self.canvas, &self.curve, self.threshold)
+        } else {
+            to_gray(&self.canvas, &self.curve, 16)
+        };
+        Ok((lum, t0.elapsed().as_secs_f64() * 1e3))
+    }
+
+    fn save_state(&self) {
+        if let Err(e) = fs::write(&self.state_path, self.app.state.to_text()) {
+            eprintln!("could not save state: {e}");
+        }
+    }
+
+    fn handle(&mut self, ev: Event) -> bool {
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        // Keypad taps on the go-to-page screen become digit events.
+        let ev = match (ev, &self.app.screen) {
+            (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
+            _ => ev,
+        };
+        match self.app.handle(ev, &idx) {
+            Action::None => false,
+            Action::Redraw { .. } => true,
+            Action::Save => {
+                self.save_state();
+                true
+            }
+        }
+    }
+}
+
+fn save_png(path: &Path, w: usize, h: usize, lum: Vec<u8>) -> Result<()> {
+    image::GrayImage::from_raw(w as u32, h as u32, lum).context("image size")?.save(path)?;
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let idx_bytes = fs::read(cli.pack.join("pack.idx")).with_context(|| format!("reading {}/pack.idx", cli.pack.display()))?;
+    let pages_bin = fs::read(cli.pack.join("pages.bin"))?;
+    let idx = PackIndex::parse(&idx_bytes)?;
+    let paths: Vec<(u16, String)> = idx.fonts().map(|f| (f.id, f.path)).collect();
+    let state_path = cli.state.unwrap_or_else(|| cli.pack.join("state.txt"));
+    let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
+    if let Some(p) = cli.page {
+        state.page = p;
+    }
+    // Fall back to the first page that is actually in the pack.
+    if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
+        state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
+    }
+    let (w, h) = (480usize, 800usize);
+    let mut sim = Sim {
+        idx_bytes,
+        pages_bin,
+        fonts: FontStore::new(3),
+        loader: DiskLoader { dir: cli.pack.clone(), paths, reads: 0 },
+        cache: GlyphCache::new(cli.cache_kib * 1024),
+        app: App::new(state),
+        state_path,
+        canvas: Canvas::new(w, h),
+        curve: ToneCurve::default(),
+        threshold: 110,
+    };
+
+    if let Some(dir) = cli.demo_screens {
+        fs::create_dir_all(&dir)?;
+        let page = sim.app.page();
+        sim.app.state.bookmarks = vec![1, page, 604];
+        let screens: Vec<(&str, Screen)> = vec![
+            ("reading", Screen::Reading),
+            ("menu", Screen::Menu { cursor: 1 }),
+            ("goto", Screen::GoToPage { digits: "12".into() }),
+            ("surahs", Screen::SurahList { cursor: 3 }),
+            ("juzs", Screen::JuzList { cursor: 0 }),
+            ("bookmarks", Screen::Bookmarks { cursor: 1 }),
+            ("settings", Screen::Settings { cursor: 2 }),
+        ];
+        for (name, screen) in screens {
+            sim.app.screen = screen;
+            let (lum, ms) = sim.render()?;
+            save_png(&dir.join(format!("{name}.png")), w, h, lum)?;
+            eprintln!("{name}: {ms:.2} ms");
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = cli.screenshot {
+        let (lum, ms) = sim.render()?;
+        save_png(&path, w, h, lum.clone())?;
+        eprintln!("page {} rendered in {ms:.2} ms (cache {} glyphs, {} KiB) → {}", sim.app.page(), sim.cache.len(), sim.cache.used_bytes() / 1024, path.display());
+        // Stage breakdown with a warm cache, to estimate device cost.
+        let (lum2, ms2) = sim.render()?;
+        debug_assert_eq!(lum, lum2);
+        let idx = PackIndex::parse(&sim.idx_bytes)?;
+        if let Some(loc) = idx.page_loc(sim.app.page()).ok().filter(|l| l.len > 0) {
+            let pd = PageData::parse(&sim.pages_bin[loc.offset as usize..(loc.offset + loc.len) as usize])?;
+            let faces = sim.fonts.faces();
+            let cfg = sim.app.layout_config();
+            let t = Instant::now();
+            let layout = quran_core::layout_page(&pd, &faces, &cfg)?;
+            let t_layout = t.elapsed().as_secs_f64() * 1e3;
+            sim.canvas.clear();
+            let t = Instant::now();
+            layout.draw_cached(&faces, &mut sim.canvas, &mut sim.cache);
+            let t_blit = t.elapsed().as_secs_f64() * 1e3;
+            let t = Instant::now();
+            let _ = to_gray(&sim.canvas, &sim.curve, 16);
+            let t_out = t.elapsed().as_secs_f64() * 1e3;
+            eprintln!("warm render {ms2:.2} ms: layout {t_layout:.2} ms, cached blit {t_blit:.2} ms, output stage {t_out:.2} ms, cache hits {} misses {}", sim.cache.hits, sim.cache.misses);
+        }
+        return Ok(());
+    }
+
+    let mut win = Window::new("Midād", w, h, WindowOptions::default())?;
+    win.set_target_fps(60);
+    let mut frame = vec![0u32; w * h];
+    let mut dirty = true;
+    let mut last_ms = 0.0;
+    let mut drag_start: Option<(f32, f32)> = None;
+    let mut shots = 0;
+
+    while win.is_open() {
+        for k in win.get_keys_pressed(KeyRepeat::Yes) {
+            let ev = match k {
+                Key::Left | Key::PageDown | Key::Space => Some(Event::Next),
+                Key::Right | Key::PageUp | Key::Backspace => Some(Event::Prev),
+                Key::Up => Some(Event::Up),
+                Key::Down => Some(Event::Down),
+                Key::Enter => Some(Event::Select),
+                Key::Escape => Some(Event::Back),
+                Key::M => Some(Event::Menu),
+                Key::B => Some(Event::Bookmark),
+                Key::Key0 | Key::NumPad0 => Some(Event::Digit(0)),
+                Key::Key1 | Key::NumPad1 => Some(Event::Digit(1)),
+                Key::Key2 | Key::NumPad2 => Some(Event::Digit(2)),
+                Key::Key3 | Key::NumPad3 => Some(Event::Digit(3)),
+                Key::Key4 | Key::NumPad4 => Some(Event::Digit(4)),
+                Key::Key5 | Key::NumPad5 => Some(Event::Digit(5)),
+                Key::Key6 | Key::NumPad6 => Some(Event::Digit(6)),
+                Key::Key7 | Key::NumPad7 => Some(Event::Digit(7)),
+                Key::Key8 | Key::NumPad8 => Some(Event::Digit(8)),
+                Key::Key9 | Key::NumPad9 => Some(Event::Digit(9)),
+                Key::G => {
+                    sim.app.state.settings.onebit = !sim.app.state.settings.onebit;
+                    sim.save_state();
+                    dirty = true;
+                    None
+                }
+                Key::H => {
+                    use quran_core::app::View;
+                    sim.app.state.settings.view = match sim.app.state.settings.view {
+                        View::Full => View::TopHalf,
+                        View::TopHalf => View::BottomHalf,
+                        View::BottomHalf => View::Full,
+                    };
+                    sim.save_state();
+                    dirty = true;
+                    None
+                }
+                Key::S => {
+                    shots += 1;
+                    let path = PathBuf::from(format!("out/sim_shot{shots}.png"));
+                    let (lum, _) = sim.render()?;
+                    save_png(&path, w, h, lum)?;
+                    eprintln!("saved {}", path.display());
+                    None
+                }
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                dirty |= sim.handle(ev);
+            }
+        }
+
+        // Mouse: press/release → tap or horizontal swipe.
+        let down = win.get_mouse_down(MouseButton::Left);
+        let pos = win.get_mouse_pos(MouseMode::Clamp);
+        match (down, drag_start, pos) {
+            (true, None, Some(p)) => drag_start = Some(p),
+            (false, Some((sx, sy)), Some((x, y))) => {
+                drag_start = None;
+                let dx = x - sx;
+                let ev = if dx.abs() > 60.0 && (y - sy).abs() < 80.0 {
+                    Event::Swipe { dx: dx as i16 }
+                } else {
+                    Event::Tap { x: x as u16, y: y as u16 }
+                };
+                dirty |= sim.handle(ev);
+            }
+            _ => {}
+        }
+
+        if dirty {
+            let (lum, ms) = sim.render()?;
+            last_ms = ms;
+            for (dst, &l) in frame.iter_mut().zip(&lum) {
+                *dst = u32::from_be_bytes([0, l, l, l]);
+            }
+            dirty = false;
+        }
+        win.set_title(&format!(
+            "Midād — page {} — {} — {:.1} ms — cache {} glyphs / {} KiB — fonts {:?}",
+            sim.app.page(),
+            if sim.app.state.settings.onebit { "1-bit" } else { "16 gray" },
+            last_ms,
+            sim.cache.len(),
+            sim.cache.used_bytes() / 1024,
+            sim.fonts.loaded_ids().collect::<Vec<_>>(),
+        ));
+        win.update_with_buffer(&frame, w, h)?;
+    }
+    sim.save_state();
+    Ok(())
+}
