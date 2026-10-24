@@ -11,6 +11,7 @@ crates/quran-core    layout, justification, reflow, rasterizer, output stage (no
 crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pack, verify
 crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
+tools/check_text.py  cross-check our text, letters and harakat, against Tanzil
 docs/pack-format.md  pack format reference
 docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
 ```
@@ -23,18 +24,36 @@ cargo run --release -p quran-build -- build --pages 1-3      # → out/pack (mir
 cargo run --release -p quran-build -- verify                 # → out/verify/*.png, fails on .notdef
 cargo run --release -p quran-build -- dump-shaping --pages 1-3
 uv run --with uharfbuzz tools/verify_hb.py out/shaping.json data
+python3 tools/check_text.py data                             # text vs Tanzil (letters + harakat)
+cargo run --release -p quran-build -- audit --pack out/pack_all   # needs a full pack
 ```
 
 `--pages all` builds all 604 pages (one ~600 KB font per page is downloaded
 and cached; `tools/pipeline_all.sh` runs fetch → build → verify → HarfBuzz
-check for everything).
+check → text check → audit for everything).
 
 Source-data quirks handled by `fetch`/`build`: the `by_page` endpoint lists
 some ayahs under the wrong page around boundaries (words carry the true page
 number, so pages are assembled from P−1..P+1 and filtered per word), words
 with a rub-el-hizb marker contain a space the page fonts cannot render, the
 word objects repeat `line_number`, the `/juzs` list is duplicated, and a
-surah header may sit on the last line of the previous page.
+surah header may sit on the last line of the previous page. A few words
+carry the wrong `line_number` (an ayah-end marker in 84:21 above its own
+ayah, words at the edge of a line, and بَعۡدَ مَا in 13:37, which the API keeps
+as one word although the Mushaf breaks the line inside it); `LINE_FIXES` in
+`crates/quran-build/src/data.rs` corrects them.
+
+`audit` checks a full pack for what the other checks cannot see: every word
+of all 6236 ayahs exactly once and in reading order; 114 surah headers,
+each followed by its basmalah (not 1 and 9) and its first word; every line's
+glyphs identical to QUL's "Mushaf Al Madinah V2 (1421H print)" layout
+(fetched into `data/qul_v2/`); Mode B complete with no dotted circles; surah
+and juz tables; no glyph off screen. It also reports margin overhang, lines
+whose ink touches, and how small marks fare in 4-tone and 1-bit output
+(crops in `out/audit/`). `check_text.py` compares our KFGQPC text with the
+independent Tanzil Uthmani text: letters must match except three reviewed
+spelling conventions, and harakat must match except reviewed encoding
+differences.
 
 `verify` writes, per page, `pNNN_gray.png` (16 gray levels), `pNNN_1bit.png`
 (thresholded) and `pNNN_sheet.png` (both side by side), plus `ayahs_NNN.png`

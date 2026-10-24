@@ -14,7 +14,7 @@ use quran_pack::{AyahData, GlyphRec, PackIndex, PageData, FONT_ID_HAFS};
 use ttf_parser::{Face, GlyphId};
 
 pub struct FontSet<'a> {
-    faces: HashMap<u16, Face<'a>>,
+    pub faces: HashMap<u16, Face<'a>>,
 }
 
 impl FontSource for FontSet<'_> {

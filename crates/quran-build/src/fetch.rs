@@ -138,6 +138,8 @@ pub fn run(data_root: &Path, pages: &[u16]) -> Result<()> {
     n += download_if_missing(&agent, &format!("{}/juzs", data::API_BASE), &dir.juzs_json(), "juzs")? as u32;
     n += download_if_missing(&agent, data::FONT_HAFS_URL, &dir.font(quran_pack::FONT_ID_HAFS), "HAFS font")? as u32;
     n += download_if_missing(&agent, data::FONT_SURAH_NAMES_URL, &dir.font(quran_pack::FONT_ID_SURAH_NAMES), "surah names font")? as u32;
+    // Independent text (Tanzil Uthmani) for tools/check_text.py.
+    n += download_if_missing(&agent, &format!("{}/quran/verses/uthmani", data::API_BASE), &dir.tanzil_json(), "Tanzil text")? as u32;
 
     // A surah header can sit on the last line of the page before the surah's
     // first page, so `build` needs the next page's word data in that case.
@@ -149,6 +151,11 @@ pub fn run(data_root: &Path, pages: &[u16]) -> Result<()> {
             if p >= 1 && p != page {
                 fetch_page_json(&agent, &dir, p)?;
             }
+        }
+        // QUL's V2 layout page: the reference `audit` checks line numbers against.
+        let qul = format!("{}?page_number={page}", data::QUL_LAYOUT_URL);
+        if download_if_missing(&agent, &qul, &dir.qul_html(page), &format!("QUL layout page {page}"))? {
+            std::thread::sleep(Duration::from_millis(300)); // be polite to QUL
         }
         let url = data::FONT_PAGE_URL.replace("{N}", &page.to_string());
         let b = download_if_missing(&agent, &url, &dir.font(page), &format!("page font {page}"))?;
