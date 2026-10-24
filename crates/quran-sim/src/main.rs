@@ -11,6 +11,11 @@
 //!   G                                              toggle gray / 1-bit (also in Settings)
 //!   H                                              cycle full / half page
 //!   S                                              save a screenshot to out/sim_shot.png
+//!   T                                              cycle preview: 16 gray / X4 4-tone / X4 base pass
+//!   [ / ]                                          X4: where gray starts (ink edge −/+ 8)
+//!   Minus / Equal                                  X4: tone-curve gamma −/+ 0.05
+//!   , / .                                          X4: tone-curve contrast −/+ 0.05
+//!   F                                              X4: flash the B/W base before the gray pass
 //! Mouse: tap zones (left third = forward, right third = back, middle = menu),
 //! list rows, keypad; drag horizontally to swipe.
 
@@ -23,7 +28,7 @@ use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use quran_core::app::{Action, App, Event, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
-use quran_core::output::{to_1bit, to_gray, ToneCurve};
+use quran_core::output::{to_1bit, to_gray, to_planes, tones_to_lum, ToneBands, ToneCurve};
 use quran_core::{Canvas, GlyphCache};
 use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
 
@@ -53,6 +58,44 @@ struct Cli {
     /// next, prev, menu, up, down, select, back, bookmark, 0-9), for testing.
     #[arg(long)]
     events: Option<String>,
+    /// Gray-mode preview: `ideal` (16 gray), `x4` (4 tones as the panel
+    /// shows them), `x4-base` (the B/W pass alone).
+    #[arg(long, value_enum, default_value_t = Preview::X4)]
+    preview: Preview,
+    /// X4: ink amount where gray starts (0–255); dark and black split the rest.
+    #[arg(long, default_value_t = 64)]
+    gray_start: u8,
+    /// X4: tone-curve gamma (CrossPoint uses no curve, i.e. 1.0).
+    #[arg(long, default_value_t = 1.0)]
+    x4_gamma: f32,
+    /// X4: tone-curve contrast.
+    #[arg(long, default_value_t = 1.0)]
+    x4_contrast: f32,
+}
+
+/// How grayscale mode is shown on the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+enum Preview {
+    Ideal,
+    X4,
+    X4Base,
+}
+
+impl Preview {
+    fn next(self) -> Self {
+        match self {
+            Preview::Ideal => Preview::X4,
+            Preview::X4 => Preview::X4Base,
+            Preview::X4Base => Preview::Ideal,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Preview::Ideal => "16 gray",
+            Preview::X4 => "X4 4-tone",
+            Preview::X4Base => "X4 base pass",
+        }
+    }
 }
 
 /// Loads font files from the pack directory on demand (the device reads the
@@ -82,6 +125,12 @@ struct Sim {
     canvas: Canvas,
     curve: ToneCurve,
     threshold: u8,
+    preview: Preview,
+    /// Tone curve and bands for the X4 4-tone path.
+    x4_curve: ToneCurve,
+    bands: ToneBands,
+    /// B/W base of the last X4 render (shown briefly on page turns).
+    last_base: Option<Vec<u8>>,
 }
 
 impl Sim {
@@ -113,10 +162,22 @@ impl Sim {
             .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
         let faces = fonts.faces();
         app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
+        self.last_base = None;
         let lum = if self.app.state.settings.onebit {
             to_1bit(&self.canvas, &self.curve, self.threshold)
-        } else {
+        } else if self.preview == Preview::Ideal {
             to_gray(&self.canvas, &self.curve, 16)
+        } else {
+            // Go through the real panel buffers so the preview shows exactly
+            // what the device would receive.
+            let planes = to_planes(&self.canvas, &self.x4_curve, &self.bands);
+            let base = planes.base_lum();
+            if self.preview == Preview::X4Base {
+                base
+            } else {
+                self.last_base = Some(base);
+                tones_to_lum(&planes.tones())
+            }
         };
         Ok((lum, t0.elapsed().as_secs_f64() * 1e3))
     }
@@ -203,6 +264,10 @@ fn main() -> Result<()> {
         canvas: Canvas::new(w, h),
         curve: ToneCurve::default(),
         threshold: 110,
+        preview: cli.preview,
+        x4_curve: ToneCurve { gamma: cli.x4_gamma, contrast: cli.x4_contrast },
+        bands: ToneBands::from_gray_start(cli.gray_start),
+        last_base: None,
     };
 
     if let Some(dir) = cli.demo_screens {
@@ -265,7 +330,14 @@ fn main() -> Result<()> {
             let t = Instant::now();
             let _ = to_gray(&sim.canvas, &sim.curve, 16);
             let t_out = t.elapsed().as_secs_f64() * 1e3;
-            eprintln!("warm render {ms2:.2} ms: layout {t_layout:.2} ms, cached blit {t_blit:.2} ms, output stage {t_out:.2} ms, cache hits {} misses {}", sim.cache.hits, sim.cache.misses);
+            let t = Instant::now();
+            let planes = to_planes(&sim.canvas, &sim.x4_curve, &sim.bands);
+            let t_planes = t.elapsed().as_secs_f64() * 1e3;
+            let tones = planes.tones();
+            let mut hist = [0usize; 4];
+            tones.iter().for_each(|&t| hist[t as usize] += 1);
+            eprintln!("warm render {ms2:.2} ms: layout {t_layout:.2} ms, cached blit {t_blit:.2} ms, output stage {t_out:.2} ms, X4 planes {t_planes:.2} ms, cache hits {} misses {}", sim.cache.hits, sim.cache.misses);
+            eprintln!("X4 tones (bands {:?}): white {} light {} dark {} black {}", sim.bands.edges, hist[0], hist[1], hist[2], hist[3]);
         }
         return Ok(());
     }
@@ -277,6 +349,9 @@ fn main() -> Result<()> {
     let mut last_ms = 0.0;
     let mut drag_start: Option<(f32, f32)> = None;
     let mut shots = 0;
+    let mut flash_base = true;
+    // Only page turns flash the base (menus and tuning redraw directly).
+    let mut page_turned = false;
 
     while win.is_open() {
         for k in win.get_keys_pressed(KeyRepeat::Yes) {
@@ -316,6 +391,34 @@ fn main() -> Result<()> {
                     dirty = true;
                     None
                 }
+                Key::T => {
+                    sim.preview = sim.preview.next();
+                    dirty = true;
+                    None
+                }
+                Key::LeftBracket | Key::RightBracket => {
+                    let d: i16 = if k == Key::LeftBracket { -8 } else { 8 };
+                    let start = (sim.bands.edges[0] as i16 + d).clamp(8, 248) as u8;
+                    sim.bands = ToneBands::from_gray_start(start);
+                    dirty = true;
+                    None
+                }
+                Key::Minus | Key::Equal => {
+                    let d = if k == Key::Minus { -0.05 } else { 0.05 };
+                    sim.x4_curve.gamma = (sim.x4_curve.gamma + d).clamp(0.3, 2.5);
+                    dirty = true;
+                    None
+                }
+                Key::Comma | Key::Period => {
+                    let d = if k == Key::Comma { -0.05 } else { 0.05 };
+                    sim.x4_curve.contrast = (sim.x4_curve.contrast + d).clamp(0.5, 3.0);
+                    dirty = true;
+                    None
+                }
+                Key::F => {
+                    flash_base = !flash_base;
+                    None
+                }
                 Key::S => {
                     shots += 1;
                     let path = PathBuf::from(format!("out/sim_shot{shots}.png"));
@@ -327,7 +430,9 @@ fn main() -> Result<()> {
                 _ => None,
             };
             if let Some(ev) = ev {
+                let before = sim.app.page();
                 dirty |= sim.handle(ev);
+                page_turned |= sim.app.page() != before;
             }
         }
 
@@ -344,7 +449,9 @@ fn main() -> Result<()> {
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
                 };
+                let before = sim.app.page();
                 dirty |= sim.handle(ev);
+                page_turned |= sim.app.page() != before;
             }
             _ => {}
         }
@@ -352,15 +459,38 @@ fn main() -> Result<()> {
         if dirty {
             let (lum, ms) = sim.render()?;
             last_ms = ms;
+            // Mimic the panel: B/W base first, gray pass a moment later.
+            if let (true, true, Some(base)) = (flash_base, page_turned, sim.last_base.as_ref()) {
+                for (dst, &l) in frame.iter_mut().zip(base) {
+                    *dst = u32::from_be_bytes([0, l, l, l]);
+                }
+                win.update_with_buffer(&frame, w, h)?;
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            page_turned = false;
             for (dst, &l) in frame.iter_mut().zip(&lum) {
                 *dst = u32::from_be_bytes([0, l, l, l]);
             }
             dirty = false;
         }
+        let mode = if sim.app.state.settings.onebit {
+            "1-bit".to_string()
+        } else if sim.preview == Preview::Ideal {
+            sim.preview.label().to_string()
+        } else {
+            format!(
+                "{} (bands {:?}, γ {:.2}, contrast {:.2}{})",
+                sim.preview.label(),
+                sim.bands.edges,
+                sim.x4_curve.gamma,
+                sim.x4_curve.contrast,
+                if flash_base { ", flash" } else { "" }
+            )
+        };
         win.set_title(&format!(
             "Midād — page {} — {} — {:.1} ms — cache {} glyphs / {} KiB — fonts {:?}",
             sim.app.page(),
-            if sim.app.state.settings.onebit { "1-bit" } else { "16 gray" },
+            mode,
             last_ms,
             sim.cache.len(),
             sim.cache.used_bytes() / 1024,

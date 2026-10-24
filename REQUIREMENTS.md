@@ -118,6 +118,10 @@ quran-reader/
   **1-bit**:
   - grayscale → anti-aliased glyphs with tuned gamma;
   - 1-bit → careful threshold + font-weight tuning (no dithering on text); prefer half-page view.
+- **Research (2026-10-24, see `docs/eink-antialiasing.md`):** the panel does **4 tones**
+  via a B/W base refresh plus a gray pass (two mask planes), as CrossPoint ships today.
+  Controller varies by batch (SSD1677 / UC8179 / UC8279); query gray support at runtime.
+  Still to verify on the device: band edges for Uthmani text and the page-turn cost.
 - Fast partial refresh for page turns; full refresh every N pages (default 6).
 
 ### 6.6 `quran-sim` (desktop, Rust)

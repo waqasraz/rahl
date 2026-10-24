@@ -12,6 +12,7 @@ crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pa
 crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
 docs/pack-format.md  pack format reference
+docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
 ```
 
 ## Build a pack and verify it
