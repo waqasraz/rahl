@@ -5,8 +5,10 @@
 //! quran-build build  --pages 1-3 --out out/pack
 //! quran-build verify --pack out/pack --out out/verify
 //! quran-build dump-shaping --pages 1-3 --out out/shaping.json   # for tools/verify_hb.py
+//! quran-build audit  --pack out/pack_all --out out/audit       # completeness + rendering checks
 //! ```
 
+mod audit;
 mod build;
 mod data;
 mod dump;
@@ -58,6 +60,18 @@ enum Cmd {
         #[arg(long)]
         pages: Option<String>,
     },
+    /// Check a full pack: every word in order, surah openings, Mode B,
+    /// indexes, clipping, line contacts and mark survival.
+    Audit {
+        #[arg(long, default_value = "out/pack_all")]
+        pack: PathBuf,
+        /// Crops of flagged marks are written here.
+        #[arg(long, default_value = "out/audit")]
+        out: PathBuf,
+        /// 1-bit threshold to evaluate (ink after the default tone curve).
+        #[arg(long, default_value_t = 110)]
+        onebit_threshold: u8,
+    },
     /// Dump rustybuzz shaping results as JSON for `tools/verify_hb.py`.
     DumpShaping {
         #[arg(long, default_value = "1-3")]
@@ -76,6 +90,7 @@ fn main() -> Result<()> {
             let pages = pages.map(|p| parse_pages(&p)).transpose()?;
             verify::run(&pack, &out, pages.as_deref())
         }
+        Cmd::Audit { pack, out, onebit_threshold } => audit::run(&cli.data, &pack, &out, onebit_threshold),
         Cmd::DumpShaping { pages, out } => dump::run(&cli.data, &parse_pages(&pages)?, &out),
     }
 }
