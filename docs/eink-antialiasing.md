@@ -1,0 +1,135 @@
+# Anti-aliased text on the X4 Pro (research notes, 2026-10-24)
+
+What we know about gray text on e-ink, mostly from reading CrossPoint Reader
+and its FreeInk SDK (both MIT), which already ship anti-aliased text on the X4.
+Checked against `daveallie/crosspoint-reader` @ `f771653` (2026-10-24) with
+`freeink-sdk` @ `37d272d`. Use it to finish REQUIREMENTS.md section 6.5.
+
+## Answer to the 6.5 question: 4 tones, not 16
+
+- The X4 Pro glass is a B/W panel, but the controller can show **4 tones**
+  (black, dark gray, light gray, white) through a second waveform pass. That
+  is 2 bits per pixel. There is no 16-level path.
+- The controller **varies by production batch**: SSD1677 (original units),
+  UC8179 or UC8279. Same glass and pins. The SDK picks the driver at boot from
+  the OEM NVS value `hw_calib/screenType`. All three support 4-tone output.
+- The SDK exposes `grayscaleCapabilities(mode)`. Query it at runtime and fall
+  back to 1-bit when it reports no support (also the case while the display
+  is inverted). Re-query after changing inversion.
+- Native scan is 800×480 landscape; we draw 480×800 portrait and rotate.
+
+Source: `freeink-sdk/docs/grayscale-capabilities.md`,
+`freeink-sdk/docs/xteink-x4pro-support.md`.
+
+## How CrossPoint draws an anti-aliased page
+
+Two modes exist. CrossPoint uses **Overlay** for text and **Absolute** for
+images.
+
+**Overlay (text):**
+1. Draw the page in pure B/W. Every glyph pixel with *any* gray level
+   (≥ 25 % coverage) becomes black. Show it with a fast refresh (or a half
+   refresh every N pages). The page is readable at this point.
+2. Save the B/W buffer, then render the page twice more into two mask planes:
+   - LSB plane: set for **dark gray** pixels.
+   - MSB plane: set for **dark and light gray** pixels.
+   Encoding (LSB, MSB): dark = (1,1), light = (0,1), B/W = (0,0).
+3. Run the gray waveform, which lightens the masked pixels from black to
+   their gray. Restore the B/W buffer.
+
+**Absolute (images):** two full planes describe every pixel:
+black (0,0), dark (1,0), light (0,1), white (1,1). One activation, no B/W
+intermediate.
+
+The cost: the user guide says anti-aliasing "slows down page turns slightly".
+It is a setting, on by default. Code: `src/activities/reader/ReaderUtils.h`
+(`renderAntiAliased`), `lib/GfxRenderer/BitmapHelpers.h` (`grayPlanePixel`).
+
+## How they quantize glyphs
+
+From `lib/EpdFont/TtfEpdFont.cpp` and `scripts/fontconvert.py`:
+
+| Coverage | Level |
+|---|---|
+| < 25 % | white |
+| 25–50 % | light gray |
+| 50–75 % | dark gray |
+| ≥ 75 % | black |
+
+Plain floor thresholds, no gamma. Starting the ink at 25 % (not 50 %) was a
+deliberate choice: at 50 %, strokes printed visibly thinner.
+
+They also turn on FreeType **full auto-hinting plus stem darkening**. Their
+reason: the B/W pass inks at a threshold, so without hinting the same stem
+prints 1 px or 2 px wide depending on where it lands, and letter weights look
+uneven. Stem darkening pushes borderline-thin strokes over the threshold.
+
+## How our output stage compares
+
+`quran-core/src/output.rs` with the default tone curve (gamma 0.8) and
+`to_gray(levels = 4)` gives:
+
+| Coverage | Ours | CrossPoint |
+|---|---|---|
+| white | 0–11 % | 0–25 % |
+| light gray | 11–42 % | 25–50 % |
+| dark gray | 42–80 % | 50–75 % |
+| black | 80–100 % | 75–100 % |
+
+Ours inks faint edge pixels much earlier (from 11 %). On a 4-tone panel that
+may read as a gray halo around Uthmani glyphs rather than sharper edges. That
+needs checking on the panel; don't assume either is right for Arabic.
+
+## What to change
+
+Status 2026-10-24: items 1, 2, 3 and 5 are done (`quran-core/src/output.rs`:
+`ToneBands`, `to_tones`, `to_planes`, `Planes`; simulator `--preview x4`).
+First look at page 2: 4-tone is close to 16-gray and the harakat survive;
+the B/W base pass is visibly bolder and fills in the ayah medallion, but it
+only shows for a moment. Preview gray levels are a guess (`TONE_LUM`) until
+measured on the panel.
+
+1. **Output planes.** Add an output that emits the three buffers the panel
+   wants: a 1 bpp B/W base, plus LSB and MSB masks (Overlay encoding). Keep
+   `to_1bit` for panels or modes without gray.
+2. **Configurable band edges.** Replace round-to-nearest in `to_gray` with
+   explicit thresholds (default 25/50/75 % to match CrossPoint), still after
+   the tone curve, so both can be tuned in the simulator.
+3. **Base-pass threshold.** The B/W pass must ink at the same edge as the
+   lightest gray band, or the gray pass reveals pixels the base never drew.
+4. **No hinting in our pipeline.** `ab_glyph` doesn't hint, and the Quran
+   fonts carry little hinting anyway. Watch for uneven stems in the B/W pass.
+   Our `contrast` multiplier is the stand-in for stem darkening, and it matters
+   most for the thin harakat, which must survive the 25 % cut.
+5. **Simulator.** Add a "X4 4-tone" preview that shows the B/W base first and
+   then the gray pass, with the band edges as live settings.
+6. **HAL API.** Replace `x4_display_write(..., bpp)` in REQUIREMENTS.md 6.7
+   with calls that match the SDK: `x4_display_gray_caps()`, base write +
+   refresh, then `x4_display_write_gray_planes(lsb, msb)` + gray activation.
+7. **Settings.** An anti-aliasing toggle (on by default), because it costs
+   page-turn time against our 400 ms budget. Measure on device.
+8. **Sunlight fading.** White X4 units can fade in direct sunlight; CrossPoint
+   has an opt-in software fix (`fadingFix`), which also disables async base
+   refresh. Keep in mind when measuring page turns.
+
+## Other prior art
+
+- **Foulad eInk** (MIT, fork of CrossPoint, X4/X3): Arabic-first firmware
+  with the full Quran in Uthmani script, ayah markers and RTL layout. It
+  reflows with a general Arabic font; it is not a page-exact Mushaf. It needs
+  a `--reposition-marks` font conversion step to place harakat correctly.
+  Worth flashing for a side-by-side comparison.
+  https://github.com/sfoulad/foulad-eink
+- **Kindle / Kobo:** old MobileRead threads show stock Kindles breaking
+  vowel-marked Arabic, and KOReader shaping it correctly. Nothing published on
+  grayscale vs 1-bit for Quran text.
+- **FreeInk SDK also documents the LilyGO T5 S3**
+  (`freeink-sdk/docs/lilygo-t5s3-support.md`), our second ESP32 target.
+
+## Sources
+
+- CrossPoint Reader: https://github.com/daveallie/crosspoint-reader
+- CrossInk fork: https://github.com/uxjulia/crossink
+- Foulad eInk: https://github.com/sfoulad/foulad-eink
+- MobileRead, Kindle Arabic diacritics (2015): https://www.mobileread.com/forums/showthread.php?p=3064773
+- MobileRead, KOReader Arabic (2022): https://www.mobileread.com/forums/showthread.php?p=4214796
