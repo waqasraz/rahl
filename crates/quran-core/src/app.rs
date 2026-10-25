@@ -14,6 +14,7 @@ use crate::cache::GlyphCache;
 use crate::canvas::Canvas;
 use crate::fonts::FontSource;
 use crate::layout::{layout_page, LayoutConfig, LayoutError};
+use crate::ornament::Frame;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -41,6 +42,8 @@ pub struct Settings {
     pub warmth: u8,
     /// Mode B font size in pixels per em.
     pub reflow_em_px: u8,
+    /// Decorative page frame like a printed mushaf's.
+    pub frame: Frame,
 }
 
 impl Default for Settings {
@@ -54,6 +57,7 @@ impl Default for Settings {
             brightness: 0,
             warmth: 50,
             reflow_em_px: 34,
+            frame: Frame::Ornate,
         }
     }
 }
@@ -91,6 +95,7 @@ impl Persisted {
         let _ = writeln!(out, "brightness={}", s.brightness);
         let _ = writeln!(out, "warmth={}", s.warmth);
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
+        let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
         out
     }
 
@@ -117,6 +122,7 @@ impl Persisted {
                 "brightness" => p.settings.brightness = num.map(|n| n.min(100) as u8).unwrap_or(0),
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
+                "frame" => p.settings.frame = match v { "off" => Frame::Off, "plain" => Frame::Plain, _ => Frame::Ornate },
                 _ => {}
             }
         }
@@ -169,7 +175,7 @@ pub enum Screen {
 }
 
 const MENU_ITEMS: [&str; 6] = ["Go to page", "Surah", "Juz", "Bookmarks", "Settings", "Toggle bookmark"];
-const SETTINGS_ITEMS: [&str; 7] = ["View", "Mode", "Rendering", "Direction", "Full refresh", "Front light", "Warmth"];
+const SETTINGS_ITEMS: [&str; 8] = ["View", "Mode", "Rendering", "Direction", "Full refresh", "Front light", "Warmth", "Frame"];
 const UI_ZOOM: u32 = 3;
 const ROWS: u16 = 14;
 
@@ -192,6 +198,13 @@ impl App {
 
     pub fn layout_config(&self) -> LayoutConfig {
         let mut c = self.cfg;
+        // The decorative frame needs room outside the text and the header /
+        // footer bands.
+        let m = self.state.settings.frame.metrics(c.width);
+        c.margin_left = c.margin_left.max(m.side);
+        c.margin_right = c.margin_right.max(m.side);
+        c.margin_top = c.margin_top.max(m.top);
+        c.margin_bottom = c.margin_bottom.max(m.bottom);
         match self.state.settings.view {
             View::Full => {}
             View::TopHalf => {
@@ -529,6 +542,7 @@ impl App {
             4 => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
             5 => s.brightness = (s.brightness + 20) % 120,
             6 => s.warmth = (s.warmth + 25) % 125,
+            7 => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
             _ => {}
         }
         Action::Save
@@ -560,6 +574,8 @@ impl App {
         match &self.screen {
             Screen::Reading => {
                 let cfg = self.layout_config();
+                let frame = self.state.settings.frame;
+                frame.draw(canvas, cfg.width, cfg.height);
                 if let Some(pd) = page {
                     let layout = layout_page(pd, fonts, &cfg)?;
                     layout.draw_cached(fonts, canvas, cache);
@@ -571,9 +587,14 @@ impl App {
                     canvas.fill_rect(x, 0, 10, 22, 255);
                     canvas.fill_rect(x + 3, 14, 4, 6, 0);
                 }
-                // Page number centred in the footer band.
+                // Page number centred in the footer band, in a cartouche when
+                // the page is framed.
                 let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
                 self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
+                if frame == Frame::Ornate {
+                    let (cw, ch) = (64, (cfg.footer_h as i32 - 4).max(16));
+                    canvas.stroke_rounded_rect(cfg.width as i32 / 2 - cw / 2, footer_mid as i32 - ch / 2, cw, ch, ch / 2, 2, 255);
+                }
             }
             Screen::Menu { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -666,7 +687,7 @@ impl App {
                 let _ = write!(bright, "{}%", s.brightness);
                 let mut warm = String::new();
                 let _ = write!(warm, "{}%", s.warmth);
-                let values: [&str; 7] = [
+                let values: [&str; 8] = [
                     match s.view { View::Full => "full page", _ => "half page" },
                     match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
                     if s.onebit { "1-bit" } else { "grayscale" },
@@ -674,6 +695,7 @@ impl App {
                     &every,
                     &bright,
                     &warm,
+                    match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
                 ];
                 for (i, (label, v)) in SETTINGS_ITEMS.iter().zip(values).enumerate() {
                     ui.row(i as u16, i as u8 == *cursor);
@@ -700,9 +722,14 @@ impl App {
         let left = cfg.margin_left as i32;
         let right = (cfg.width - cfg.margin_right) as i32;
 
+        let ornate = self.state.settings.frame == Frame::Ornate;
         let mut juz_label = String::new();
         let _ = write!(juz_label, "Juz {juz}");
         crate::uifont::draw_text(canvas, &juz_label, left, ty, zoom, 255);
+        if ornate {
+            let w = crate::uifont::text_width(&juz_label, zoom) as i32;
+            canvas.stroke_rounded_rect(left - 8, band_top + 1, w + 16, band_h - 2, (band_h - 2) / 2, 2, 255);
+        }
 
         let Ok(s) = idx.surah(surah) else { return };
         let mut pen = right;
@@ -722,6 +749,10 @@ impl App {
         }
         let w = crate::uifont::text_width(&s.name, zoom) as i32;
         crate::uifont::draw_text(canvas, &s.name, pen - w, ty, zoom, 255);
+        if ornate {
+            let x0 = pen - w - 8;
+            canvas.stroke_rounded_rect(x0, band_top + 1, right + 8 - x0, band_h - 2, (band_h - 2) / 2, 2, 255);
+        }
     }
 
     /// Draw a decimal number using the HAFS font's Latin digits. `align`:

@@ -35,6 +35,33 @@ impl Canvas {
         *p = p.saturating_add(cov);
     }
 
+    /// Outline of a rectangle with rounded corners (radius `r`), `thickness`
+    /// pixels wide; used for the cartouches of the decorative frame.
+    pub fn stroke_rounded_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32, r: i32, thickness: i32, cov: u8) {
+        fn inside(px: f32, py: f32, x0: i32, y0: i32, w: i32, h: i32, r: f32) -> bool {
+            if w <= 0 || h <= 0 {
+                return false;
+            }
+            let (l, t, rt, bt) = (x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32);
+            if px < l || py < t || px >= rt || py >= bt {
+                return false;
+            }
+            let dx = (l + r - px).max(px - (rt - r)).max(0.0);
+            let dy = (t + r - py).max(py - (bt - r)).max(0.0);
+            dx * dx + dy * dy <= r * r
+        }
+        let r = r.max(0) as f32;
+        let ri = (r - thickness as f32).max(0.0);
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                if inside(px, py, x0, y0, w, h, r) && !inside(px, py, x0 + thickness, y0 + thickness, w - 2 * thickness, h - 2 * thickness, ri) {
+                    self.blend(x, y, cov);
+                }
+            }
+        }
+    }
+
     /// Fill an axis-aligned rectangle (clipped) with full coverage.
     pub fn fill_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32, cov: u8) {
         let xa = x0.max(0);
