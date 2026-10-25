@@ -52,13 +52,25 @@ if [ -e "$BASE/probe" ]; then
 	"$BIN" --base "$BASE" probe 2>/dev/null
 fi
 
-# 11 = restart requested (after a USB storage session); anything else
-# falls back to the stock reader.
+# 11 = restart requested (after a USB storage session), 12 = reboot the
+# device (an update was dropped; done here, after the reader has released
+# the panel and input devices, because rebooting from inside it hung the
+# kernel); anything else falls back to the stock reader.
 while :; do
 	"$BIN" --base "$BASE" 2>/dev/null
 	RC=$?
 	echo "midad exited with $RC" >> "$BASE/midad.log"
-	[ "$RC" = 11 ] || break
+	if [ "$RC" = 12 ]; then
+		sync
+		sleep 1
+		reboot
+		sleep 20
+		echo "reboot did not happen in 20 s: forcing" >> "$BASE/midad.log"
+		sync
+		reboot -f
+		sleep 30
+	fi
+	[ "$RC" = 11 ] || [ "$RC" = 12 ] || break
 done
 sync
 stock

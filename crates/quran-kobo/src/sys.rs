@@ -139,7 +139,7 @@ pub fn suspend_enter(log: &Log) -> io::Result<()> {
 pub fn suspend_finish() {
     let _ = fs::write("/sys/power/state-extended", "0\n");
     std::thread::sleep(Duration::from_millis(100));
-    for p in ["/sys/devices/virtual/input/input1/neocmd", "/sys/devices/platform/ntx_touch/neocmd"] {
+    for p in ["/sys/devices/virtual/input/input1/neocmd", "/sys/devices/platform/imx-i2c.0/i2c-0/0-0050/neocmd", "/sys/devices/platform/ntx_touch/neocmd"] {
         if Path::new(p).exists() {
             let _ = fs::write(p, "a\n");
         }

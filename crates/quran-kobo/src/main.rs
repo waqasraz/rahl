@@ -9,8 +9,8 @@
 //!   midad [--base DIR] probe  panel / touch diagnostics for 30 s, logged to DIR/midad.log
 //!
 //! Exit codes: 0 normal, 11 = restart me (after a USB session the pack and
-//! state are re-read), anything else = failure (the boot wrapper then starts
-//! the stock reader).
+//! state are re-read), 12 = reboot the device (an update was dropped),
+//! anything else = failure (the boot wrapper then starts the stock reader).
 //!
 //! Config (`DIR/midad.cfg`, key=value, all optional):
 //!   fb=/dev/fb0  touch_dev=/dev/input/event1  keys_dev=auto
@@ -48,6 +48,10 @@ use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_POWER};
 use sys::{Config, Log, StatusFifo};
 
 const EXIT_RESTART: i32 = 11;
+/// Ask the launcher to reboot the device once we have exited and released
+/// the panel and input devices (rebooting from inside the reader hung the
+/// kernel on the Mini).
+const EXIT_REBOOT: i32 = 12;
 const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
 const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 
@@ -416,11 +420,11 @@ fn end_storage(fb: &mut Framebuffer, log: &Log, script: &str, base: &Path) -> ! 
     log.line("usb session ended");
     if Path::new(UPDATE_TARBALL).exists() || base.join("reboot").exists() {
         let _ = fs::remove_file(base.join("reboot"));
-        log.line("update tarball or reboot marker found: rebooting");
+        log.line("update tarball or reboot marker found: asking the launcher to reboot");
         log.sync_if_dirty();
         show_message(fb, &["UPDATE FOUND", "REBOOTING"], false);
-        let _ = Command::new("reboot").status();
-        std::thread::sleep(Duration::from_secs(30));
+        fb.wait_previous();
+        process::exit(EXIT_REBOOT);
     }
     log.sync_if_dirty();
     process::exit(EXIT_RESTART)
