@@ -53,6 +53,9 @@ struct Cli {
     /// next, prev, menu, up, down, select, back, bookmark, 0-9), for testing.
     #[arg(long)]
     events: Option<String>,
+    /// Simulate the Kobo Mini panel (600×800) with its layout preset.
+    #[arg(long)]
+    kobo: bool,
 }
 
 /// Loads font files from the pack directory on demand (the device reads the
@@ -191,7 +194,7 @@ fn main() -> Result<()> {
     if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
         state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
     }
-    let (w, h) = (480usize, 800usize);
+    let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
     let mut sim = Sim {
         idx_bytes,
         pages_bin,
@@ -204,6 +207,9 @@ fn main() -> Result<()> {
         curve: ToneCurve::default(),
         threshold: 110,
     };
+    if cli.kobo {
+        sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
+    }
 
     if let Some(dir) = cli.demo_screens {
         fs::create_dir_all(&dir)?;
@@ -331,7 +337,7 @@ fn main() -> Result<()> {
             }
         }
 
-        // Mouse: press/release → tap or horizontal swipe.
+        // Mouse: press/release → tap, horizontal swipe or vertical scroll.
         let down = win.get_mouse_down(MouseButton::Left);
         let pos = win.get_mouse_pos(MouseMode::Clamp);
         match (down, drag_start, pos) {
@@ -339,8 +345,11 @@ fn main() -> Result<()> {
             (false, Some((sx, sy)), Some((x, y))) => {
                 drag_start = None;
                 let dx = x - sx;
-                let ev = if dx.abs() > 60.0 && (y - sy).abs() < 80.0 {
+                let dy = y - sy;
+                let ev = if dx.abs() > 60.0 && dy.abs() < dx.abs() {
                     Event::Swipe { dx: dx as i16 }
+                } else if dy.abs() > 60.0 && dx.abs() < dy.abs() {
+                    Event::Scroll { forward: dy < 0.0 }
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
                 };

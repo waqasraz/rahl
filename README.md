@@ -1,4 +1,4 @@
-# Midād — Quran reader for the Xteink X4 Pro
+# Midād — Quran reader for the Xteink X4 Pro (and Kobo)
 
 Offline Quran reader firmware (Rust app, C drivers) whose only job is correct,
 crisp, fast rendering of the Madinah Mushaf. See `REQUIREMENTS.md`.
@@ -10,8 +10,11 @@ crates/quran-pack    render-pack format: records, zero-copy reader, writer (no_s
 crates/quran-core    layout, justification, reflow, rasterizer, output stage (no_std + alloc)
 crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pack, verify
 crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
+crates/quran-kobo    Kobo kiosk frontend (framebuffer, e-ink refresh, touch); see docs/kobo.md
+deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
 docs/pack-format.md  pack format reference
+docs/kobo.md         building, installing and restoring the Kobo kiosk
 ```
 
 ## Build a pack and verify it
@@ -20,6 +23,7 @@ docs/pack-format.md  pack format reference
 cargo run --release -p quran-build -- fetch --pages 1-3      # cached under data/
 cargo run --release -p quran-build -- build --pages 1-3      # → out/pack (mirrors the microSD /quran dir)
 cargo run --release -p quran-build -- verify                 # → out/verify/*.png, fails on .notdef
+cargo run --release -p quran-build -- hadith --out out/pack --previews out/hadith   # Kobo sleep-screen cards (Sahih al-Bukhari)
 cargo run --release -p quran-build -- dump-shaping --pages 1-3
 uv run --with uharfbuzz tools/verify_hb.py out/shaping.json data
 ```
