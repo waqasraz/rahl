@@ -103,9 +103,13 @@ impl SleepCards {
                 return None;
             }
         };
-        // The header is untrusted input: never allocate more than the file holds.
-        if n as u64 > size {
-            log.line(&format!("bad hadith.bin: index of {n} B in a {size} B file"));
+        // The header is untrusted input (the USB recovery path lets anyone
+        // drop a file here): never allocate more than the file holds, nor
+        // more than a sane index for this device (604 pages' worth of cards
+        // is well under this; 256 MB of RAM).
+        const MAX_INDEX: u64 = 8 << 20;
+        if n as u64 > size || n as u64 > MAX_INDEX {
+            log.line(&format!("bad hadith.bin: index of {n} B (file {size} B, cap {MAX_INDEX})"));
             return None;
         }
         let mut prefix = vec![0u8; n];
@@ -135,8 +139,11 @@ impl SleepCards {
         let _ = fs::write(&self.seq_path, format!("{}\n", seq.wrapping_add(1)));
         let cards = Cards::parse(&self.prefix).ok()?;
         let (off, len) = cards.card_span(idx).ok()?;
+        // One card is a screenful of positioned glyphs; cap the allocation
+        // well above that so a corrupt span can never ask for megabytes.
+        const MAX_CARD: usize = 1 << 20;
         let mut f = File::open(&self.path).ok()?;
-        if (off as u64).saturating_add(len as u64) > f.metadata().ok()?.len() {
+        if len > MAX_CARD || (off as u64).saturating_add(len as u64) > f.metadata().ok()?.len() {
             return None;
         }
         f.seek(SeekFrom::Start(off as u64)).ok()?;
