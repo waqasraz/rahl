@@ -19,8 +19,9 @@ port must do. The core (`quran-core`) already handles the items marked
   (width/8); the simulator and the Kobo frontend use the same thresholds.
 - **Every screen needs a touch route back.** *core.* The settings screen
   trapped the user on the first build. Tapping the title band (`< BACK`),
-  swiping, or tapping outside the keypad now goes back everywhere. On the X4
-  the physical Back button exists, but keep the touch routes.
+  swiping, or tapping outside the keypad now goes back everywhere. The older
+  X4 has a physical Back button; the X4 Pro uses a touch Back gesture, so
+  keep the touch routes on both.
 - **Power button: act on release, with a press fallback.** The stock
   readers and KOReader sleep on the slider's release; sleeping on the
   press means the release arrives while the device is already going down
