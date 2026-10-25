@@ -256,11 +256,18 @@ impl App {
         let mut c = self.cfg;
         // The decorative frame needs room outside the text and the header /
         // footer bands.
-        let m = self.state.settings.frame.metrics(c.width);
+        let frame = self.state.settings.frame;
+        let m = frame.metrics(c.width);
         c.margin_left = c.margin_left.max(m.side);
         c.margin_right = c.margin_right.max(m.side);
         c.margin_top = c.margin_top.max(m.top);
         c.margin_bottom = c.margin_bottom.max(m.bottom);
+        if frame.band(c.width).is_some() {
+            // The running header and the page number sit in the ornament
+            // band, as in the printed mushaf, so the text gets their rows.
+            c.header_h = 0;
+            c.footer_h = 0;
+        }
         match self.state.settings.view {
             View::Full => {}
             View::TopHalf => {
@@ -645,13 +652,18 @@ impl App {
                     canvas.fill_rect(x, 0, 10, 22, 255);
                     canvas.fill_rect(x + 3, 14, 4, 6, 0);
                 }
-                // Page number centred in the footer band, in a cartouche when
-                // the page is framed.
-                let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
-                self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
-                if frame == Frame::Ornate {
-                    let (cw, ch) = (64, (cfg.footer_h as i32 - 4).max(16));
-                    canvas.stroke_rounded_rect(cfg.width as i32 / 2 - cw / 2, footer_mid as i32 - ch / 2, cw, ch, ch / 2, 2, 255);
+                // Page number: centred in the footer band, or in a cartouche
+                // cut into the bottom ornament band when the page is framed.
+                if let Some((gap, band)) = frame.band(cfg.width) {
+                    let (cw, ch) = (band * 3, band + 6);
+                    let cx = cfg.width as i32 / 2;
+                    let cy = cfg.height as i32 - gap - band / 2;
+                    canvas.fill_rect(cx - cw / 2, cy - ch / 2, cw, ch, 0);
+                    canvas.stroke_rounded_rect(cx - cw / 2, cy - ch / 2, cw, ch, ch / 2, 2, 255);
+                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cx as f32, cy as f32 + 6.0, 16.0, 1);
+                } else {
+                    let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
+                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
                 }
             }
             Screen::Menu { cursor } => {
@@ -776,42 +788,62 @@ impl App {
         let juz = (1..=idx.juz_count()).rev().find(|&j| idx.juz(j).map(|r| r.first_ayah <= first_ayah).unwrap_or(false)).unwrap_or(1);
         let zoom = 2;
         let text_h = 7 * zoom as i32;
-        let band_top = cfg.margin_top as i32;
-        let band_h = cfg.header_h as i32;
+        let frame = self.state.settings.frame;
+        // In the ornate frame the header sits in the top ornament band (surah
+        // on the left, juz on the right, each in a cartouche that interrupts
+        // the ornament); otherwise in the header band above the text.
+        let band = frame.band(cfg.width);
+        let (band_top, band_h) = match band {
+            Some((gap, b)) => (gap - 3, b + 6),
+            None => (cfg.margin_top as i32, cfg.header_h as i32),
+        };
         let ty = band_top + (band_h - text_h) / 2 - 2;
         let left = cfg.margin_left as i32;
         let right = (cfg.width - cfg.margin_right) as i32;
-
-        let ornate = self.state.settings.frame == Frame::Ornate;
-        let mut juz_label = String::new();
-        let _ = write!(juz_label, "Juz {juz}");
-        crate::uifont::draw_text(canvas, &juz_label, left, ty, zoom, 255);
-        if ornate {
-            let w = crate::uifont::text_width(&juz_label, zoom) as i32;
-            canvas.stroke_rounded_rect(left - 8, band_top + 1, w + 16, band_h - 2, (band_h - 2) / 2, 2, 255);
-        }
+        let cartouche = |canvas: &mut Canvas, x0: i32, x1: i32| {
+            canvas.fill_rect(x0 - 10, band_top, x1 - x0 + 20, band_h, 0);
+            canvas.stroke_rounded_rect(x0 - 10, band_top, x1 - x0 + 20, band_h, band_h / 2, 2, 255);
+        };
 
         let Ok(s) = idx.surah(surah) else { return };
-        let mut pen = right;
-        if let Some(face) = fonts.face(quran_pack::FONT_ID_SURAH_NAMES) {
-            if s.name_glyph != 0 {
-                let gid = GlyphId(s.name_glyph);
-                let (ink_h, y_mid) = face
-                    .glyph_bounding_box(gid)
-                    .map(|b| ((b.y_max - b.y_min) as f32, (b.y_max + b.y_min) as f32 / 2.0))
-                    .unwrap_or((face.units_per_em() as f32, 0.0));
-                let scale = (band_h as f32 - 8.0) / ink_h;
-                let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
-                let y = band_top as f32 + band_h as f32 / 2.0 - 2.0 + y_mid * scale;
+        let mut juz_label = String::new();
+        let _ = write!(juz_label, "Juz {juz}");
+        let juz_w = crate::uifont::text_width(&juz_label, zoom) as i32;
+        let name_w = crate::uifont::text_width(&s.name, zoom) as i32;
+        // Calligraphic surah name glyph: size, advance and vertical placement.
+        let glyph = fonts.face(quran_pack::FONT_ID_SURAH_NAMES).filter(|_| s.name_glyph != 0).map(|face| {
+            let gid = GlyphId(s.name_glyph);
+            let (ink_h, y_mid) = face
+                .glyph_bounding_box(gid)
+                .map(|b| ((b.y_max - b.y_min) as f32, (b.y_max + b.y_min) as f32 / 2.0))
+                .unwrap_or((face.units_per_em() as f32, 0.0));
+            let scale = (band_h as f32 - 10.0) / ink_h;
+            let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+            let y = band_top as f32 + band_h as f32 / 2.0 - 2.0 + y_mid * scale;
+            (face, scale, adv, y)
+        });
+        let glyph_w = glyph.as_ref().map(|g| g.2 as i32 + 10).unwrap_or(0);
+
+        if band.is_some() {
+            // Surah (Latin name, then the glyph) on the left; juz on the right.
+            let x0 = left + 6;
+            let x1 = x0 + name_w + glyph_w;
+            cartouche(canvas, x0, x1);
+            crate::uifont::draw_text(canvas, &s.name, x0, ty, zoom, 255);
+            if let Some((face, scale, _adv, y)) = glyph {
+                cache.draw(canvas, face, quran_pack::FONT_ID_SURAH_NAMES, s.name_glyph, scale, (x0 + name_w + 10) as f32, y);
+            }
+            let jx = right - 6 - juz_w;
+            cartouche(canvas, jx, jx + juz_w);
+            crate::uifont::draw_text(canvas, &juz_label, jx, ty, zoom, 255);
+        } else {
+            crate::uifont::draw_text(canvas, &juz_label, left, ty, zoom, 255);
+            let mut pen = right;
+            if let Some((face, scale, adv, y)) = glyph {
                 cache.draw(canvas, face, quran_pack::FONT_ID_SURAH_NAMES, s.name_glyph, scale, pen as f32 - adv, y);
                 pen -= adv as i32 + 10;
             }
-        }
-        let w = crate::uifont::text_width(&s.name, zoom) as i32;
-        crate::uifont::draw_text(canvas, &s.name, pen - w, ty, zoom, 255);
-        if ornate {
-            let x0 = pen - w - 8;
-            canvas.stroke_rounded_rect(x0, band_top + 1, right + 8 - x0, band_h - 2, (band_h - 2) / 2, 2, 255);
+            crate::uifont::draw_text(canvas, &s.name, pen - name_w, ty, zoom, 255);
         }
     }
 
