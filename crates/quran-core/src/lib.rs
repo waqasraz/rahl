@@ -16,6 +16,7 @@ pub mod cache;
 pub mod canvas;
 pub mod fonts;
 pub mod fontstore;
+pub mod hadith;
 pub mod layout;
 pub mod output;
 pub mod raster;

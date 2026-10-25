@@ -72,6 +72,29 @@ impl LayoutConfig {
         }
     }
 
+    /// Full-page view for the Kobo Mini / Touch class panel (600×800, 16 gray
+    /// levels, 200 ppi). The bezel hides ~2 px at the top and the outer
+    /// columns, so the margins are a little wider than on the X4.
+    pub const fn kobo_mini() -> Self {
+        LayoutConfig {
+            width: 600,
+            height: 800,
+            margin_left: 14,
+            margin_right: 14,
+            margin_top: 10,
+            margin_bottom: 8,
+            header_h: 32,
+            footer_h: 26,
+            first_line: 0,
+            line_count: 15,
+            frame_px: 2,
+            header_fill: 0.78,
+            max_em_px: 75.0,
+            gap_frac: 0.14,
+            min_gap_em: 0.3,
+        }
+    }
+
     /// Half-page view: `top == true` shows lines 1–8, else lines 8–15.
     pub const fn x4_half(top: bool) -> Self {
         let mut c = Self::x4_full();

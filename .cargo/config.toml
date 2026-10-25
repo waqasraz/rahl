@@ -1,0 +1,10 @@
+# Cross-compile the Kobo frontend as a fully static ARMv7 binary using the
+# linker bundled with the Rust toolchain (no external cross toolchain).
+#   cargo build --profile kiosk --target armv7-unknown-linux-musleabihf -p quran-kobo
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+rustflags = [
+    "-C", "link-self-contained=yes",
+    "-C", "target-feature=+crt-static",
+    "-C", "target-cpu=cortex-a8",   # i.MX507 in the Kobo Mini / Touch
+]

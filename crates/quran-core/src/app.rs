@@ -143,6 +143,8 @@ pub enum Event {
     Tap { x: u16, y: u16 },
     /// Horizontal swipe: `dx < 0` means leftwards.
     Swipe { dx: i16 },
+    /// Vertical swipe; `forward` = the finger moved up (reveal what follows).
+    Scroll { forward: bool },
 }
 
 /// What the platform must do after an event.
@@ -319,14 +321,12 @@ impl App {
                         self.screen = Screen::Menu { cursor: row as u8 };
                         self.activate_menu(row as u8, idx)
                     } else {
-                        Action::None
+                        // Title band or empty space: back to the page.
+                        self.back_to_reading()
                     }
                 }
                 Event::Select => self.activate_menu(cursor, idx),
-                Event::Back | Event::Menu => {
-                    self.screen = Screen::Reading;
-                    Action::Redraw { full: true }
-                }
+                Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
                 Event::Digit(d) => {
                     let mut digits = String::new();
                     let _ = write!(digits, "{d}");
@@ -369,6 +369,9 @@ impl App {
                         Action::Redraw { full: false }
                     }
                 }
+                // A tap outside the keypad (the platform maps keypad taps to
+                // digits / select / back first) or a swipe leaves the screen.
+                Event::Tap { .. } | Event::Swipe { .. } => self.back_to_reading(),
                 _ => Action::None,
             },
             Screen::SurahList { cursor } => self.handle_list(ev, cursor, idx.surah_count(), |app, i| {
@@ -401,17 +404,20 @@ impl App {
                         self.screen = Screen::Settings { cursor: row as u8 };
                         self.cycle_setting(row as u8)
                     } else {
-                        Action::None
+                        self.back_to_reading()
                     }
                 }
                 Event::Select => self.cycle_setting(cursor),
-                Event::Back | Event::Menu => {
-                    self.screen = Screen::Reading;
-                    Action::Redraw { full: true }
-                }
+                Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
                 _ => Action::None,
             },
         }
+    }
+
+    /// Leave any navigation screen for the page with a clean full refresh.
+    fn back_to_reading(&mut self) -> Action {
+        self.screen = Screen::Reading;
+        Action::Redraw { full: true }
     }
 
     fn jump(&mut self, page: u16) -> Action {
@@ -433,9 +439,8 @@ impl App {
         mk: impl Fn(u16) -> Screen,
     ) -> Action {
         if len == 0 {
-            if matches!(ev, Event::Back | Event::Menu | Event::Select) {
-                self.screen = Screen::Reading;
-                return Action::Redraw { full: true };
+            if matches!(ev, Event::Back | Event::Menu | Event::Select | Event::Tap { .. } | Event::Swipe { .. }) {
+                return self.back_to_reading();
             }
             return Action::None;
         }
@@ -448,27 +453,39 @@ impl App {
                 self.screen = mk((cursor + 1) % len);
                 Action::Redraw { full: false }
             }
+            // Page through the list: horizontal or vertical swipe, or the
+            // footer band (left half = previous page, right half = next).
             Event::Swipe { dx } => {
-                // Page through the list.
-                let c = if dx < 0 { (cursor + ROWS).min(len - 1) } else { cursor.saturating_sub(ROWS) };
-                self.screen = mk(c);
+                self.screen = mk(list_page(cursor, len, dx < 0));
                 Action::Redraw { full: false }
             }
-            Event::Tap { y, .. } => {
+            Event::Scroll { forward } => {
+                self.screen = mk(list_page(cursor, len, forward));
+                Action::Redraw { full: false }
+            }
+            Event::Tap { x, y } => {
                 let first = cursor - cursor % ROWS;
                 let row = self.row_at(y);
-                let i = first + row;
-                if row < ROWS && i < len {
+                if row == u16::MAX {
+                    // Title band.
+                    return self.back_to_reading();
+                }
+                if row >= ROWS {
+                    if len <= ROWS {
+                        return Action::None;
+                    }
+                    self.screen = mk(list_page(cursor, len, x >= self.cfg.width as u16 / 2));
+                    return Action::Redraw { full: false };
+                }
+                let i = first.saturating_add(row);
+                if i < len {
                     activate(self, i)
                 } else {
                     Action::None
                 }
             }
             Event::Select => activate(self, cursor),
-            Event::Back | Event::Menu => {
-                self.screen = Screen::Reading;
-                Action::Redraw { full: true }
-            }
+            Event::Back | Event::Menu => self.back_to_reading(),
             Event::Digit(d) => {
                 let mut digits = String::new();
                 let _ = write!(digits, "{d}");
@@ -523,8 +540,9 @@ impl App {
         if r < 0.0 { u16::MAX } else { r as u16 }
     }
 
+    /// Title band (1.2 rows), ROWS rows, and a footer row for list paging.
     fn row_h(&self) -> f32 {
-        (self.cfg.height - self.cfg.margin_top - self.cfg.margin_bottom) as f32 / (ROWS as f32 + 1.2)
+        (self.cfg.height - self.cfg.margin_top - self.cfg.margin_bottom) as f32 / (ROWS as f32 + 2.2)
     }
 
     // ----------------------------------------------------------------- render
@@ -597,6 +615,7 @@ impl App {
                     ui.row(r, i == *cursor);
                     ui.surah_row(r, s.name_glyph, s.id as u32, s.first_page as u32);
                 }
+                ui.footer(first, idx.surah_count());
             }
             Screen::JuzList { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -615,6 +634,7 @@ impl App {
                     let _ = write!(value, "page {}", j.first_page);
                     ui.label_row(r, &label, Some(&value));
                 }
+                ui.footer(first, idx.juz_count());
             }
             Screen::Bookmarks { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -634,6 +654,7 @@ impl App {
                     ui.row(r, i == *cursor);
                     ui.surah_row(r, name_glyph, i as u32 + 1, page as u32);
                 }
+                ui.footer(first, self.state.bookmarks.len() as u16);
             }
             Screen::Settings { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -732,6 +753,18 @@ impl App {
     }
 }
 
+/// First index of the previous / next page of a list, wrapping around.
+fn list_page(cursor: u16, len: u16, forward: bool) -> u16 {
+    let first = cursor - cursor % ROWS;
+    if forward {
+        if first + ROWS < len { first + ROWS } else { 0 }
+    } else if first == 0 {
+        (len - 1) - (len - 1) % ROWS
+    } else {
+        first - ROWS
+    }
+}
+
 /// Small helper for list screens.
 struct Ui<'a> {
     app: &'a App,
@@ -753,6 +786,9 @@ impl<'a> Ui<'a> {
         let cx = self.app.cfg.width as i32 / 2;
         let y = (self.top - self.row_h * 0.85) as i32;
         crate::uifont::draw_text_centered(self.canvas, text, cx, y, UI_ZOOM, 255);
+        // Tapping anywhere in this band goes back (touch-only devices).
+        let small = UI_ZOOM - 1;
+        crate::uifont::draw_text(self.canvas, "< BACK", self.app.cfg.margin_left as i32 + 14, y + (7 * (UI_ZOOM - small)) as i32 / 2, small, 200);
         self.canvas.fill_rect(self.app.cfg.margin_left as i32, (self.top - 2.0) as i32, (self.app.cfg.width - self.app.cfg.margin_left - self.app.cfg.margin_right) as i32, 2, 255);
     }
 
@@ -765,6 +801,25 @@ impl<'a> Ui<'a> {
             let vw = crate::uifont::text_width(v, UI_ZOOM) as i32;
             crate::uifont::draw_text(self.canvas, v, x + w - 14 - vw, ty, UI_ZOOM, 255);
         }
+    }
+
+    /// Paging controls under the rows, only when the list has more than one page.
+    fn footer(&mut self, first: u16, len: u16) {
+        if len <= ROWS {
+            return;
+        }
+        let (x, y, w, h) = self.row_rect(ROWS);
+        let small = UI_ZOOM - 1;
+        let ty = y + h / 2 - (7 * small as i32) / 2;
+        self.canvas.fill_rect(x, y - 2, w, 1, 255);
+        crate::uifont::draw_text(self.canvas, "< PREV", x + 14, ty, small, 255);
+        let next = "NEXT >";
+        let nw = crate::uifont::text_width(next, small) as i32;
+        crate::uifont::draw_text(self.canvas, next, x + w - 14 - nw, ty, small, 255);
+        let pages = len.div_ceil(ROWS);
+        let mut mid = String::new();
+        let _ = write!(mid, "{} OF {}", first / ROWS + 1, pages);
+        crate::uifont::draw_text_centered(self.canvas, &mid, x + w / 2, ty, small, 200);
     }
 
     fn row_rect(&self, r: u16) -> (i32, i32, i32, i32) {
