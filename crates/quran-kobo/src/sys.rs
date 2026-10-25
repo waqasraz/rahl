@@ -102,16 +102,19 @@ impl Config {
     }
 }
 
-/// Suspend to RAM the way the stock software does on these kernels. Returns
-/// after wake-up, or with the error when the kernel refused every attempt.
-pub fn suspend(log: &Log) -> io::Result<()> {
-    // NTX kernels: 1 = user-initiated sleep (keeps the panel contents).
+/// Step 1 of suspend: tell the NTX kernel a user-initiated sleep is coming
+/// (1 = keep the panel contents, power down USB/touch). The kernel starts
+/// shutting things down asynchronously; the stock software waits about 2 s
+/// before step 2, and a too early "mem" fails with EBUSY.
+pub fn suspend_prepare(log: &Log) {
     if let Err(e) = fs::write("/sys/power/state-extended", "1\n") {
         log.line(&format!("state-extended unavailable: {e}"));
     }
-    // The write above starts an asynchronous shutdown of USB/touch; a too
-    // early "mem" fails with EBUSY (the stock software waits ~2 s).
-    std::thread::sleep(Duration::from_millis(1500));
+}
+
+/// Step 2: enter suspend. Returns after wake-up, or with the error when the
+/// kernel refused every attempt.
+pub fn suspend_enter(log: &Log) -> io::Result<()> {
     unsafe { libc::sync() };
     let mut result = Err(io::Error::other("suspend not attempted"));
     for attempt in 1..=3 {
@@ -127,12 +130,32 @@ pub fn suspend(log: &Log) -> io::Result<()> {
             }
         }
     }
-    let _ = fs::write("/sys/power/state-extended", "0\n");
-    // zForce / Neonode infrared panels (Touch, Mini, Glo, Aura HD) stay
-    // asleep after resume unless re-armed; same workaround as KOReader.
-    std::thread::sleep(Duration::from_millis(100));
-    let _ = fs::write("/sys/devices/virtual/input/input1/neocmd", "a\n");
     result
+}
+
+/// Step 3 (after wake-up or an abandoned sleep): back to normal mode and
+/// re-arm the infrared touch panel where the kernel has the knob (zForce /
+/// Neonode panels stay asleep after resume otherwise; same as KOReader).
+pub fn suspend_finish() {
+    let _ = fs::write("/sys/power/state-extended", "0\n");
+    std::thread::sleep(Duration::from_millis(100));
+    for p in ["/sys/devices/virtual/input/input1/neocmd", "/sys/devices/platform/ntx_touch/neocmd"] {
+        if Path::new(p).exists() {
+            let _ = fs::write(p, "a\n");
+        }
+    }
+}
+
+/// Last lines of the kernel log (what woke the device up is printed there
+/// on these kernels).
+pub fn dmesg_tail(n: usize) -> Vec<String> {
+    let out = match std::process::Command::new("dmesg").output() {
+        Ok(o) => o.stdout,
+        Err(_) => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
 }
 
 /// Write "mem" to /sys/power/state from a helper thread that has used the
@@ -211,7 +234,8 @@ pub fn usb_powered() -> Option<bool> {
     for e in dir.flatten() {
         if let Some(v) = read_trimmed(&e.path().join("online")) {
             seen = true;
-            powered |= v == "1";
+            // The mc13892 charger reports 3 on a USB connection, not 1.
+            powered |= v != "0";
         }
         if let Some(v) = read_trimmed(&e.path().join("status")) {
             seen = true;
@@ -263,8 +287,13 @@ pub fn diagnostics() -> Vec<String> {
     for (path, name) in input_devices() {
         out.push(format!("input {path}: {name}"));
     }
-    for f in ["/sys/power/state", "/sys/power/state-extended", "/sys/devices/virtual/input/input1/neocmd", "/tmp/nickel-hardware-status"] {
+    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status"] {
         out.push(format!("{f}: {}", if Path::new(f).exists() { "present" } else { "missing" }));
+    }
+    // Where (if anywhere) this kernel exposes the touch-panel command knob.
+    if let Ok(o) = std::process::Command::new("find").args(["/sys/devices", "-maxdepth", "7", "-name", "neocmd"]).output() {
+        let found = String::from_utf8_lossy(&o.stdout).trim().replace('\n', ", ");
+        out.push(format!("neocmd: {}", if found.is_empty() { "none".to_string() } else { found }));
     }
     if let Ok(m) = fs::read_to_string("/proc/mounts") {
         for l in m.lines().filter(|l| l.contains("/mnt/onboard") || l.contains("mmcblk0p3")) {
