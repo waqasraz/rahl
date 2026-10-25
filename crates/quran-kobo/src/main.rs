@@ -430,27 +430,60 @@ fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
 }
 
-/// Block until a power-switch event arrives on any key device or the timeout
-/// passes. Returns whether the switch was used.
-fn wait_power_key(keys: &mut [Device], timeout_ms: i32) -> bool {
+/// Why the device should be awake.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wake {
+    None,
+    /// Power-switch event.
+    Switch,
+    /// A line from udev (USB plug/unplug) is waiting in `status_lines`.
+    Status,
+    /// External power appeared or went away.
+    Power,
+}
+
+/// Wait up to `timeout_ms` for a reason to be awake: a power-switch event,
+/// a hardware-status line (left in `status_lines` for the main loop), or a
+/// change of external power against `powered_before` (polled every 2 s and
+/// once more at the end). Used for every wait inside the sleep loop so a
+/// cable plugged in while the device dozes still gets the USB prompt.
+fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>, timeout_ms: i32) -> Wake {
     let end = Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut raw = Vec::new();
+    let mut last_power = Instant::now();
     loop {
         let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
         if left <= 0 {
-            return false;
+            return if sys::usb_powered() != powered_before { Wake::Power } else { Wake::None };
         }
         let mut fds: Vec<libc::pollfd> = keys.iter().map(|k| libc::pollfd { fd: k.fd(), events: libc::POLLIN, revents: 0 }).collect();
-        if poll(&mut fds, left) <= 0 {
-            return false;
+        let fifo_i = fds.len();
+        if let Some(f) = fifo.as_ref() {
+            fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
         }
-        for (i, k) in keys.iter_mut().enumerate() {
-            if fds[i].revents != 0 {
-                raw.clear();
-                k.read_events(&mut raw);
-                if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER) {
-                    return true;
+        if poll(&mut fds, left.min(2000)) > 0 {
+            for (i, k) in keys.iter_mut().enumerate() {
+                if fds[i].revents != 0 {
+                    raw.clear();
+                    k.read_events(&mut raw);
+                    if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER) {
+                        return Wake::Switch;
+                    }
                 }
+            }
+            if let Some(f) = fifo.as_mut() {
+                if fds[fifo_i].revents != 0 {
+                    f.read_lines(status_lines);
+                    if !status_lines.is_empty() {
+                        return Wake::Status;
+                    }
+                }
+            }
+        }
+        if last_power.elapsed() >= Duration::from_secs(2) {
+            last_power = Instant::now();
+            if sys::usb_powered() != powered_before {
+                return Wake::Power;
             }
         }
     }
@@ -507,13 +540,15 @@ fn sleep_cycle(
     let powered_before = sys::usb_powered();
     let mut unexplained: u32 = 0;
     loop {
-        // The switch is honoured at every stage: while the kernel winds
-        // down, right after a resume, and while dozing between retries.
+        // The switch, a USB cable and external power are honoured at every
+        // stage: while the kernel winds down, right after a resume, and
+        // while dozing between retries.
         log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
         log.sync_if_dirty();
         sys::suspend_prepare(log);
-        if wait_power_key(keys, 1500) {
-            log.line("switch used while preparing to sleep: staying awake");
+        let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500);
+        if reason != Wake::None {
+            log.line(&format!("{reason:?} while preparing to sleep: staying awake"));
             sys::suspend_finish();
             break;
         }
@@ -527,13 +562,9 @@ fn sleep_cycle(
                 // A real wake-up shows a power-switch event, a status line
                 // from udev or a change of external power within a moment.
                 let slept = t.elapsed().as_secs();
-                let key = wait_power_key(keys, 1500);
-                if let Some(f) = fifo {
-                    f.read_lines(status_lines);
-                }
-                let power_changed = sys::usb_powered() != powered_before;
-                if key || !status_lines.is_empty() || power_changed {
-                    log.line(&format!("woke up after {slept} s (switch {key}, status {}, power changed {power_changed})", status_lines.len()));
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500);
+                if reason != Wake::None {
+                    log.line(&format!("woke up after {slept} s: {reason:?} ({} status lines)", status_lines.len()));
                     log.sync_if_dirty();
                     break;
                 }
@@ -555,15 +586,18 @@ fn sleep_cycle(
                     4..=6 => 15,
                     _ => 60,
                 };
-                if wait_power_key(keys, delay_s * 1000) {
-                    log.line("woke up: switch used while dozing");
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, delay_s * 1000);
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
                     break;
                 }
             }
             Err(e) => {
-                log.line(&format!("suspend refused: {e}; dozing (retry in 30 s, power switch wakes)"));
+                log.line(&format!("suspend refused: {e}; dozing (retry in 30 s; switch, cable or charger wakes)"));
                 log.sync_if_dirty();
-                if wait_power_key(keys, 30_000) {
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, 30_000);
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
                     break;
                 }
             }
