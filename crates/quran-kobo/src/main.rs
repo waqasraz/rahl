@@ -460,8 +460,9 @@ enum Wake {
 /// change of external power against `powered_before` (polled every 2 s and
 /// once more at the end). Used for every wait inside the sleep loop so a
 /// cable plugged in while the device dozes still gets the USB prompt.
-fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>, timeout_ms: i32) -> Wake {
-    let end = Instant::now() + Duration::from_millis(timeout_ms as u64);
+fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>, timeout_ms: i32, log: Option<&Log>) -> Wake {
+    let started = Instant::now();
+    let end = started + Duration::from_millis(timeout_ms as u64);
     let mut raw = Vec::new();
     let mut last_power = Instant::now();
     loop {
@@ -479,6 +480,11 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
                 if fds[i].revents != 0 {
                     raw.clear();
                     k.read_events(&mut raw);
+                    if let Some(log) = log {
+                        for e in raw.iter().filter(|e| e.kind == 1) {
+                            log.line(&format!("  key code={} value={} at +{} ms", e.code, e.value, started.elapsed().as_millis()));
+                        }
+                    }
                     // Presses only: the release of the slide that put the
                     // device to sleep can arrive late and must not abort it.
                     if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
@@ -561,7 +567,9 @@ fn sleep_cycle(
         log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
         log.sync_if_dirty();
         sys::suspend_prepare(log);
-        let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500);
+        // The stock software waits 2 s here; less and the kernel's own
+        // wind-down (touch, USB) is still running when "mem" arrives.
+        let reason = wait_wake(keys, fifo, status_lines, powered_before, 2500, None);
         if reason != Wake::None {
             log.line(&format!("{reason:?} while preparing to sleep: staying awake"));
             sys::suspend_finish();
@@ -576,17 +584,25 @@ fn sleep_cycle(
                 // nothing having happened (KOReader guards against the same).
                 // A real wake-up shows a power-switch event, a status line
                 // from udev or a change of external power within a moment.
-                let slept = t.elapsed().as_secs();
-                let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500);
-                if reason != Wake::None {
-                    log.line(&format!("woke up after {slept} s: {reason:?} ({} status lines)", status_lines.len()));
+                let slept_ms = t.elapsed().as_millis();
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500, Some(log));
+                // NTX kernels report a power-key press after every resume,
+                // whatever woke the device, so a key within seconds of
+                // going down proves nothing. A cable or a power change does.
+                let genuine = match reason {
+                    Wake::None => false,
+                    Wake::Switch => slept_ms >= 5000,
+                    Wake::Status | Wake::Power => true,
+                };
+                if genuine {
+                    log.line(&format!("woke up after {} s: {reason:?} ({} status lines)", slept_ms / 1000, status_lines.len()));
                     log.sync_if_dirty();
                     break;
                 }
                 unexplained += 1;
-                log.line(&format!("unexplained wake-up after {slept} s ({unexplained})"));
-                if unexplained == 1 {
-                    for l in sys::dmesg_tail(40) {
+                log.line(&format!("unexplained wake-up after {slept_ms} ms ({unexplained}, saw {reason:?})"));
+                if unexplained <= 3 {
+                    for l in sys::dmesg_tail(60) {
                         log.line(&format!("dmesg: {l}"));
                     }
                 }
@@ -601,7 +617,7 @@ fn sleep_cycle(
                     4..=6 => 15,
                     _ => 60,
                 };
-                let reason = wait_wake(keys, fifo, status_lines, powered_before, delay_s * 1000);
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, delay_s * 1000, Some(log));
                 if reason != Wake::None {
                     log.line(&format!("woke up while dozing: {reason:?}"));
                     break;
@@ -610,7 +626,7 @@ fn sleep_cycle(
             Err(e) => {
                 log.line(&format!("suspend refused: {e}; dozing (retry in 30 s; switch, cable or charger wakes)"));
                 log.sync_if_dirty();
-                let reason = wait_wake(keys, fifo, status_lines, powered_before, 30_000);
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, 30_000, Some(log));
                 if reason != Wake::None {
                     log.line(&format!("woke up while dozing: {reason:?}"));
                     break;
