@@ -94,8 +94,9 @@ What the Midād part of the tarball contains:
   now, the bottom half to keep reading; after `usb_auto_s` seconds (default
   20) it connects by itself. Connected means Kobo's own export script runs,
   so the computer sees the usual `KOBOeReader` drive. On unplug the reader
-  re-mounts, and restarts itself (or reboots when a new `KoboRoot.tgz` or an
-  empty `.adds/midad/reboot` was dropped).
+  re-mounts, and restarts itself (or exits so the launcher reboots the
+  device when a new `KoboRoot.tgz` or an empty `.adds/midad/reboot` was
+  dropped).
 - Every page turn is logged to `.adds/midad/midad.log` with render and blit
   times, and each start logs the kernel, power supplies, input devices and
   mounts. Expected on this CPU: render well under the 150 ms budget, panel
