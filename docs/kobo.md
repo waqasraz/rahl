@@ -82,6 +82,10 @@ What the Midād part of the tarball contains:
   page; on the go-to-page keypad tap outside the keypad. Long lists (surahs,
   juz, bookmarks) page with a vertical or horizontal swipe, or the
   `< PREV` / `NEXT >` footer.
+- Settings → Frame: `ornate` (default) draws a mushaf-style border, a
+  lozenge band with a heavy and a thin rule, and puts the juz, surah name and
+  page number in cartouches; `plain` is a double rule; `off` gives the text
+  the whole panel.
 - Power switch: slide once to sleep. The screen shows a hadith (Arabic with
   the English translation and its reference) and stays on it, drawing no
   power. Slide again to wake; the page comes back. Automatic sleep after

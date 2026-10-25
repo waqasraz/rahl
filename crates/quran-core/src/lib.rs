@@ -18,6 +18,7 @@ pub mod fonts;
 pub mod fontstore;
 pub mod hadith;
 pub mod layout;
+pub mod ornament;
 pub mod output;
 pub mod raster;
 pub mod reflow;
