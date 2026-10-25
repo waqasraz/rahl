@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! header   32 B  "HDTH", u16 version=1, u16 n_fonts, u32 count, u16 width,
-//!                u16 height, u32 fonts_off, u32 index_off, 12 B zero
+//!                u16 height, u32 fonts_off, u32 index_off, 8 B zero
 //! fonts    n_fonts × 40 B   u16 id, u16 units_per_em, u8[36] path (NUL padded)
 //! index    count × 8 B      u32 offset, u32 len (of a card, from file start)
 //! card     8 B + lines      u32 number, u16 n_lines, u16 zero
@@ -102,7 +102,8 @@ impl<'a> Cards<'a> {
         if fonts_off.checked_add(n_fonts * FONT_SIZE).map(|e| e > bytes.len()).unwrap_or(true) {
             return Err(CardError::Corrupt("font table"));
         }
-        if index_off.checked_add(count as usize * INDEX_SIZE).map(|e| e > bytes.len()).unwrap_or(true) {
+        let index_end = (count as usize).checked_mul(INDEX_SIZE).and_then(|n| index_off.checked_add(n));
+        if index_end.map(|e| e > bytes.len()).unwrap_or(true) {
             return Err(CardError::Corrupt("index"));
         }
         Ok(Cards { bytes, n_fonts, count, width, height, fonts_off, index_off })
@@ -144,7 +145,7 @@ impl<'a> Cards<'a> {
         }
         let count = u32_at(header, 8) as usize;
         let index_off = u32_at(header, 20) as usize;
-        index_off.checked_add(count * INDEX_SIZE).ok_or(CardError::Corrupt("index"))
+        count.checked_mul(INDEX_SIZE).and_then(|n| index_off.checked_add(n)).ok_or(CardError::Corrupt("index"))
     }
 
     /// (offset, length) of card `i` in the file.
@@ -262,14 +263,14 @@ impl<'a> Card<'a> {
     pub fn draw(&self, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         for line in self.lines() {
             if line.is_rule() {
-                let w = (line.x1 - line.x0) as i32;
+                let w = line.x1 as i32 - line.x0 as i32;
                 canvas.fill_rect(line.x0 as i32, line.y as i32, w, line.em_px.max(1.0) as i32, 255);
                 continue;
             }
             let Some(face) = fonts.face(line.font_id) else { continue };
             let scale = line.em_px / face.units_per_em() as f32;
             for g in line.glyphs() {
-                cache.draw(canvas, face, line.font_id, g.glyph_id, scale, g.x_q as f32 / 4.0, (line.y + g.dy) as f32);
+                cache.draw(canvas, face, line.font_id, g.glyph_id, scale, g.x_q as f32 / 4.0, (line.y as i32 + g.dy as i32) as f32);
             }
         }
     }
@@ -322,7 +323,7 @@ impl Writer {
         Self::line_header(buf, font_id, (em_px * 16.0 + 0.5) as u16, y, x0, x1, glyphs.len() as u16);
         for &(gid, x, dy) in glyphs {
             buf.extend_from_slice(&gid.to_le_bytes());
-            let xq = (x * 4.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let xq = libm::roundf(x * 4.0).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
             buf.extend_from_slice(&xq.to_le_bytes());
             buf.extend_from_slice(&dy.to_le_bytes());
         }
