@@ -40,6 +40,13 @@ impl Frame {
         }
     }
 
+    /// Outer gap and width of the ornament band (where the ornate frame
+    /// puts the running header and the page number), if there is one.
+    pub fn band(self, width: u32) -> Option<(i32, i32)> {
+        let (gap, band, ..) = self.parts(width);
+        (band > 0).then_some((gap, band))
+    }
+
     pub fn metrics(self, width: u32) -> FrameMetrics {
         let (gap, band, heavy, tint, thin, inner) = self.parts(width);
         let band_gap = if band > 0 { 2 } else { 0 };
