@@ -209,6 +209,7 @@ fn main() -> Result<()> {
     };
     if cli.kobo {
         sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
+        sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false };
     }
 
     if let Some(dir) = cli.demo_screens {

@@ -82,6 +82,9 @@ What the Midād part of the tarball contains:
   page; on the go-to-page keypad tap outside the keypad. Long lists (surahs,
   juz, bookmarks) page with a vertical or horizontal swipe, or the
   `< PREV` / `NEXT >` footer.
+- Settings on this device: View (full / half page), Rendering (grayscale /
+  1-bit), Direction (swap the tap zones), Full refresh (every N turns) and
+  Frame. Front light and warmth are not offered: the Mini has no light.
 - Settings → Frame: `ornate` (default) draws a mushaf-style border, a
   lozenge band with a heavy and a thin rule, and puts the juz, surah name and
   page number in cartouches; `plain` is a double rule; `off` gives the text
