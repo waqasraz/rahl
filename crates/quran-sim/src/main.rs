@@ -23,7 +23,7 @@ use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use quran_core::app::{Action, App, Event, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
-use quran_core::output::{to_1bit, to_gray, ToneCurve};
+use quran_core::output::{finish, to_gray, ToneCurve};
 use quran_core::{Canvas, GlyphCache};
 use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
 
@@ -116,11 +116,7 @@ impl Sim {
             .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
         let faces = fonts.faces();
         app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
-        let lum = if self.app.state.settings.onebit {
-            to_1bit(&self.canvas, &self.curve, self.threshold)
-        } else {
-            to_gray(&self.canvas, &self.curve, 16)
-        };
+        let lum = finish(&mut self.canvas, &self.curve, self.app.state.settings.ink, self.app.state.settings.onebit, self.threshold);
         Ok((lum, t0.elapsed().as_secs_f64() * 1e3))
     }
 

@@ -83,8 +83,15 @@ What the Midād part of the tarball contains:
   juz, bookmarks) page with a vertical or horizontal swipe, or the
   `< PREV` / `NEXT >` footer.
 - Settings on this device: View (full / half page), Rendering (grayscale /
-  1-bit), Direction (swap the tap zones), Full refresh (every N turns) and
-  Frame. Front light and warmth are not offered: the Mini has no light.
+  1-bit), Direction (swap the tap zones), Full refresh (every N turns),
+  Frame and Ink. Front light and warmth are not offered: the Mini has no
+  light.
+- Settings → Ink: `normal`, `dark` (default: steeper tone curve, the gray
+  edge pixels of every stroke go darker) or `bold` (dark plus a half-pixel
+  dilation of every stroke). The Pearl panel's black is a dark gray and its
+  white a light gray, so `dark` is the honest default there; `bold` is for
+  reading at arm's length. The base curve (`gamma`, `contrast` in
+  `midad.cfg`) sits under both.
 - Settings → Frame: `ornate` (default) draws a mushaf-style border, a
   lozenge band with a heavy and a thin rule, and puts the juz, surah name and
   page number in cartouches; `plain` is a double rule; `off` gives the text

@@ -118,6 +118,12 @@ port must do. The core (`quran-core`) already handles the items marked
 - **Rotation is the driver's business first.** Probe the driver's rotate
   values before rotating in software; the Kobo reports 608×1792 virtual at
   rotate=3 and gives a clean 600×800 logical panel.
+- **Anti-aliased text reads thin on e-ink.** *core.* The Pearl panel's black
+  is a dark gray and its white a light gray, so the gray edge pixels of a
+  stroke make the page look lighter than the same render on an LCD. The
+  `Ink` setting (normal / dark / bold) steepens the tone curve and, for
+  bold, dilates strokes by half a pixel. Default `dark` on the Kobo; judge
+  the X4's Carta-class panel on the device, not in the simulator.
 - **Decorative frame is procedural.** *core.* `Frame::Ornate` draws the
   lozenge band, rules and cartouches from the page size and puts surah,
   juz and page number into the band like the print. It scales to 480×800
