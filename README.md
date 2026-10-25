@@ -15,6 +15,7 @@ deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
 docs/pack-format.md  pack format reference
 docs/kobo.md         building, installing and restoring the Kobo kiosk
+docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
 ```
 
 ## Build a pack and verify it
