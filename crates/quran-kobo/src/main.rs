@@ -505,31 +505,64 @@ fn sleep_cycle(
     }
     log.sync_if_dirty();
     let powered_before = sys::usb_powered();
-    let mut unexplained = 0;
+    let mut unexplained: u32 = 0;
     loop {
+        // The switch is honoured at every stage: while the kernel winds
+        // down, right after a resume, and while dozing between retries.
+        log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
+        log.sync_if_dirty();
+        sys::suspend_prepare(log);
+        if wait_power_key(keys, 1500) {
+            log.line("switch used while preparing to sleep: staying awake");
+            sys::suspend_finish();
+            break;
+        }
         let t = Instant::now();
-        match sys::suspend(log) {
+        let entered = sys::suspend_enter(log);
+        sys::suspend_finish();
+        match entered {
             Ok(()) => {
                 // This kernel sometimes comes straight back from suspend with
                 // nothing having happened (KOReader guards against the same).
                 // A real wake-up shows a power-switch event, a status line
-                // from udev or a change of external power within a moment;
-                // otherwise go back to sleep.
+                // from udev or a change of external power within a moment.
                 let slept = t.elapsed().as_secs();
                 let key = wait_power_key(keys, 1500);
                 if let Some(f) = fifo {
                     f.read_lines(status_lines);
                 }
                 let power_changed = sys::usb_powered() != powered_before;
-                if key || !status_lines.is_empty() || power_changed || unexplained >= 20 {
+                if key || !status_lines.is_empty() || power_changed {
                     log.line(&format!("woke up after {slept} s (switch {key}, status {}, power changed {power_changed})", status_lines.len()));
+                    log.sync_if_dirty();
                     break;
                 }
                 unexplained += 1;
-                log.line(&format!("unexplained wake-up after {slept} s ({unexplained}): suspending again"));
+                log.line(&format!("unexplained wake-up after {slept} s ({unexplained})"));
+                if unexplained == 1 {
+                    for l in sys::dmesg_tail(40) {
+                        log.line(&format!("dmesg: {l}"));
+                    }
+                }
+                // Keep the evidence even if the next attempt never returns.
+                log.sync_if_dirty();
+                // Back off before trying again; the card stays on screen,
+                // so the device looks asleep and the switch still wakes it.
+                let delay_s = match unexplained {
+                    1 => 2,
+                    2 => 4,
+                    3 => 8,
+                    4..=6 => 15,
+                    _ => 60,
+                };
+                if wait_power_key(keys, delay_s * 1000) {
+                    log.line("woke up: switch used while dozing");
+                    break;
+                }
             }
             Err(e) => {
                 log.line(&format!("suspend refused: {e}; dozing (retry in 30 s, power switch wakes)"));
+                log.sync_if_dirty();
                 if wait_power_key(keys, 30_000) {
                     break;
                 }
