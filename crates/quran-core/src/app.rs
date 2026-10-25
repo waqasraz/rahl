@@ -175,7 +175,45 @@ pub enum Screen {
 }
 
 const MENU_ITEMS: [&str; 6] = ["Go to page", "Surah", "Juz", "Bookmarks", "Settings", "Toggle bookmark"];
-const SETTINGS_ITEMS: [&str; 8] = ["View", "Mode", "Rendering", "Direction", "Full refresh", "Front light", "Warmth", "Frame"];
+/// What the device can do; settings that need a missing capability are not
+/// shown (a setting that does nothing is worse than no setting).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Caps {
+    /// Front light with brightness / warmth control.
+    pub frontlight: bool,
+    /// Mode B (reflowed ayah runs) is rendered by this build.
+    pub reflow: bool,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        // The X4 has a front light; reflow rendering is not wired up yet.
+        Caps { frontlight: true, reflow: false }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingId {
+    View,
+    Mode,
+    Rendering,
+    Direction,
+    FullRefresh,
+    FrontLight,
+    Warmth,
+    Frame,
+}
+
+const SETTINGS_ALL: [(SettingId, &str); 8] = [
+    (SettingId::View, "View"),
+    (SettingId::Mode, "Mode"),
+    (SettingId::Rendering, "Rendering"),
+    (SettingId::Direction, "Direction"),
+    (SettingId::FullRefresh, "Full refresh"),
+    (SettingId::FrontLight, "Front light"),
+    (SettingId::Warmth, "Warmth"),
+    (SettingId::Frame, "Frame"),
+];
 const UI_ZOOM: u32 = 3;
 const ROWS: u16 = 14;
 
@@ -185,11 +223,29 @@ pub struct App {
     pub turns_since_full: u8,
     /// Layout config template (margins, frame…); `view` is applied on top.
     pub cfg: LayoutConfig,
+    pub caps: Caps,
 }
 
 impl App {
     pub fn new(state: Persisted) -> Self {
-        App { state, screen: Screen::Reading, turns_since_full: 0, cfg: LayoutConfig::x4_full() }
+        App { state, screen: Screen::Reading, turns_since_full: 0, cfg: LayoutConfig::x4_full(), caps: Caps::default() }
+    }
+
+    /// The settings this device shows, in order.
+    fn settings(&self) -> Vec<(SettingId, &'static str)> {
+        SETTINGS_ALL
+            .iter()
+            .copied()
+            .filter(|(id, _)| match id {
+                SettingId::FrontLight | SettingId::Warmth => self.caps.frontlight,
+                SettingId::Mode => self.caps.reflow,
+                _ => true,
+            })
+            .collect()
+    }
+
+    fn settings_len(&self) -> u8 {
+        self.settings().len() as u8
     }
 
     pub fn page(&self) -> u16 {
@@ -404,16 +460,18 @@ impl App {
             }
             Screen::Settings { cursor } => match ev {
                 Event::Up | Event::Prev => {
-                    self.screen = Screen::Settings { cursor: (cursor + SETTINGS_ITEMS.len() as u8 - 1) % SETTINGS_ITEMS.len() as u8 };
+                    let n = self.settings_len();
+                    self.screen = Screen::Settings { cursor: (cursor + n - 1) % n };
                     Action::Redraw { full: false }
                 }
                 Event::Down | Event::Next => {
-                    self.screen = Screen::Settings { cursor: (cursor + 1) % SETTINGS_ITEMS.len() as u8 };
+                    let n = self.settings_len();
+                    self.screen = Screen::Settings { cursor: (cursor + 1) % n };
                     Action::Redraw { full: false }
                 }
                 Event::Tap { y, .. } => {
                     let row = self.row_at(y);
-                    if row < SETTINGS_ITEMS.len() as u16 {
+                    if row < self.settings_len() as u16 {
                         self.screen = Screen::Settings { cursor: row as u8 };
                         self.cycle_setting(row as u8)
                     } else {
@@ -533,17 +591,17 @@ impl App {
     }
 
     fn cycle_setting(&mut self, item: u8) -> Action {
+        let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
         let s = &mut self.state.settings;
-        match item {
-            0 => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
-            1 => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
-            2 => s.onebit = !s.onebit,
-            3 => s.swap_direction = !s.swap_direction,
-            4 => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
-            5 => s.brightness = (s.brightness + 20) % 120,
-            6 => s.warmth = (s.warmth + 25) % 125,
-            7 => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
-            _ => {}
+        match id {
+            SettingId::View => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
+            SettingId::Mode => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
+            SettingId::Rendering => s.onebit = !s.onebit,
+            SettingId::Direction => s.swap_direction = !s.swap_direction,
+            SettingId::FullRefresh => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
+            SettingId::FrontLight => s.brightness = (s.brightness + 20) % 120,
+            SettingId::Warmth => s.warmth = (s.warmth + 25) % 125,
+            SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
         }
         Action::Save
     }
@@ -687,19 +745,21 @@ impl App {
                 let _ = write!(bright, "{}%", s.brightness);
                 let mut warm = String::new();
                 let _ = write!(warm, "{}%", s.warmth);
-                let values: [&str; 8] = [
-                    match s.view { View::Full => "full page", _ => "half page" },
-                    match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
-                    if s.onebit { "1-bit" } else { "grayscale" },
-                    if s.swap_direction { "swapped" } else { "normal" },
-                    &every,
-                    &bright,
-                    &warm,
-                    match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
-                ];
-                for (i, (label, v)) in SETTINGS_ITEMS.iter().zip(values).enumerate() {
+                let value = |id: SettingId| -> &str {
+                    match id {
+                        SettingId::View => match s.view { View::Full => "full page", _ => "half page" },
+                        SettingId::Mode => match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
+                        SettingId::Rendering => if s.onebit { "1-bit" } else { "grayscale" },
+                        SettingId::Direction => if s.swap_direction { "swapped" } else { "normal" },
+                        SettingId::FullRefresh => &every,
+                        SettingId::FrontLight => &bright,
+                        SettingId::Warmth => &warm,
+                        SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
+                    }
+                };
+                for (i, (id, label)) in self.settings().into_iter().enumerate() {
                     ui.row(i as u16, i as u8 == *cursor);
-                    ui.label_row(i as u16, label, Some(v));
+                    ui.label_row(i as u16, label, Some(value(id)));
                 }
             }
         }

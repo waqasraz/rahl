@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
-use quran_core::app::{Action, App, Event, Persisted, Screen, View};
+use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
 use quran_core::output::{to_1bit, to_gray, ToneCurve};
@@ -221,7 +221,7 @@ impl Reader {
         if self.app.screen != Screen::Reading {
             return;
         }
-        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg };
+        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         tmp.handle(Event::Next, &idx);
         let key = Self::key(&tmp);
@@ -803,6 +803,8 @@ fn main() {
     layout.width = w as u32;
     layout.height = h as u32;
     app.cfg = layout;
+    // The Mini has no front light; Mode B is not rendered by this build.
+    app.caps = Caps { frontlight: false, reflow: false };
     let mut reader = Reader {
         idx_bytes,
         pages_bin,
