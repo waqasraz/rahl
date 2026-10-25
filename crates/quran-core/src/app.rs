@@ -15,6 +15,7 @@ use crate::canvas::Canvas;
 use crate::fonts::FontSource;
 use crate::layout::{layout_page, LayoutConfig, LayoutError};
 use crate::ornament::Frame;
+use crate::output::Ink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -44,6 +45,8 @@ pub struct Settings {
     pub reflow_em_px: u8,
     /// Decorative page frame like a printed mushaf's.
     pub frame: Frame,
+    /// Stroke weight on the panel.
+    pub ink: Ink,
 }
 
 impl Default for Settings {
@@ -58,6 +61,7 @@ impl Default for Settings {
             warmth: 50,
             reflow_em_px: 34,
             frame: Frame::Ornate,
+            ink: Ink::Dark,
         }
     }
 }
@@ -96,6 +100,7 @@ impl Persisted {
         let _ = writeln!(out, "warmth={}", s.warmth);
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
+        let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
         out
     }
 
@@ -123,6 +128,7 @@ impl Persisted {
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
                 "frame" => p.settings.frame = match v { "off" => Frame::Off, "plain" => Frame::Plain, _ => Frame::Ornate },
+                "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
                 _ => {}
             }
         }
@@ -202,9 +208,10 @@ enum SettingId {
     FrontLight,
     Warmth,
     Frame,
+    Ink,
 }
 
-const SETTINGS_ALL: [(SettingId, &str); 8] = [
+const SETTINGS_ALL: [(SettingId, &str); 9] = [
     (SettingId::View, "View"),
     (SettingId::Mode, "Mode"),
     (SettingId::Rendering, "Rendering"),
@@ -213,6 +220,7 @@ const SETTINGS_ALL: [(SettingId, &str); 8] = [
     (SettingId::FrontLight, "Front light"),
     (SettingId::Warmth, "Warmth"),
     (SettingId::Frame, "Frame"),
+    (SettingId::Ink, "Ink"),
 ];
 const UI_ZOOM: u32 = 3;
 const ROWS: u16 = 14;
@@ -609,6 +617,7 @@ impl App {
             SettingId::FrontLight => s.brightness = (s.brightness + 20) % 120,
             SettingId::Warmth => s.warmth = (s.warmth + 25) % 125,
             SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
+            SettingId::Ink => s.ink = match s.ink { Ink::Normal => Ink::Dark, Ink::Dark => Ink::Bold, Ink::Bold => Ink::Normal },
         }
         Action::Save
     }
@@ -767,6 +776,7 @@ impl App {
                         SettingId::FrontLight => &bright,
                         SettingId::Warmth => &warm,
                         SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
+                        SettingId::Ink => match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" },
                     }
                 };
                 for (i, (id, label)) in self.settings().into_iter().enumerate() {

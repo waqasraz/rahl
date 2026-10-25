@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
-use quran_core::output::{to_1bit, to_gray, ToneCurve};
+use quran_core::output::{finish, to_gray, ToneCurve};
 use quran_core::uifont;
 use quran_core::{Canvas, GlyphCache, LayoutConfig};
 use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_COUNT};
@@ -179,7 +179,7 @@ fn render_screen(
         .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
     let faces = fonts.faces();
     app.render(&idx, page.as_ref(), &faces, canvas, cache).map_err(|e| format!("{e:?}"))?;
-    Ok(if app.state.settings.onebit { to_1bit(canvas, curve, threshold) } else { to_gray(canvas, curve, 16) })
+    Ok(finish(canvas, curve, app.state.settings.ink, app.state.settings.onebit, threshold))
 }
 
 impl Reader {
@@ -247,11 +247,11 @@ impl Reader {
                 return Err(format!("card font {id} missing"));
             }
         }
-        let Reader { fonts, canvas, cache, curve, .. } = self;
+        let Reader { fonts, canvas, cache, curve, app, .. } = self;
         canvas.clear();
         let faces = fonts.faces();
         card.draw(&faces, canvas, cache);
-        Ok(to_gray(canvas, curve, 16))
+        Ok(finish(canvas, curve, app.state.settings.ink, false, 0))
     }
 
     fn save_state(&self, log: &Log) {
