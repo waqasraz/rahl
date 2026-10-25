@@ -346,9 +346,10 @@ fn main() -> Result<()> {
                 drag_start = None;
                 let dx = x - sx;
                 let dy = y - sy;
-                let ev = if dx.abs() > 60.0 && dy.abs() < dx.abs() {
+                // Same thresholds as the Kobo frontend: width/8 and height/10.
+                let ev = if dx.abs() > (w / 8) as f32 && dy.abs() < dx.abs() {
                     Event::Swipe { dx: dx as i16 }
-                } else if dy.abs() > 60.0 && dx.abs() < dy.abs() {
+                } else if dy.abs() > (h / 10) as f32 && dx.abs() < dy.abs() {
                     Event::Scroll { forward: dy < 0.0 }
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
