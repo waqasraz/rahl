@@ -466,7 +466,9 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
                 if fds[i].revents != 0 {
                     raw.clear();
                     k.read_events(&mut raw);
-                    if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER) {
+                    // Presses only: the release of the slide that put the
+                    // device to sleep can arrive late and must not abort it.
+                    if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
                         return Wake::Switch;
                     }
                 }
