@@ -93,6 +93,7 @@ impl SleepCards {
                 return None;
             }
         };
+        let size = f.metadata().ok()?.len();
         let mut header = [0u8; 32];
         f.read_exact(&mut header).ok()?;
         let n = match Cards::prefix_len(&header) {
@@ -102,6 +103,11 @@ impl SleepCards {
                 return None;
             }
         };
+        // The header is untrusted input: never allocate more than the file holds.
+        if n as u64 > size {
+            log.line(&format!("bad hadith.bin: index of {n} B in a {size} B file"));
+            return None;
+        }
         let mut prefix = vec![0u8; n];
         f.seek(SeekFrom::Start(0)).ok()?;
         f.read_exact(&mut prefix).ok()?;
@@ -130,6 +136,9 @@ impl SleepCards {
         let cards = Cards::parse(&self.prefix).ok()?;
         let (off, len) = cards.card_span(idx).ok()?;
         let mut f = File::open(&self.path).ok()?;
+        if (off as u64).saturating_add(len as u64) > f.metadata().ok()?.len() {
+            return None;
+        }
         f.seek(SeekFrom::Start(off as u64)).ok()?;
         let mut buf = vec![0u8; len];
         f.read_exact(&mut buf).ok()?;
@@ -1025,6 +1034,11 @@ fn main() {
             continue;
         }
         last_activity = Instant::now();
+        // Nothing may touch the partition while the host owns it, not even
+        // the first-boot confirmation file.
+        if usb == Usb::Storage {
+            continue;
+        }
         if !confirmed && refresh_ok {
             confirmed = true;
             let _ = fs::write(&ok_path, "panel refresh and touch input confirmed\n");
@@ -1033,9 +1047,6 @@ fn main() {
             log.line("install confirmed (ok file written)");
         }
 
-        if usb == Usb::Storage {
-            continue;
-        }
         if let Usb::Prompt { .. } = usb {
             for ev in &events {
                 if let Event::Tap { y, .. } = ev {
