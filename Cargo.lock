@@ -682,6 +682,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quran-kobo"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "quran-core",
+ "quran-pack",
+]
+
+[[package]]
 name = "quran-pack"
 version = "0.1.0"
 

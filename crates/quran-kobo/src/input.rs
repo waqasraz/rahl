@@ -1,0 +1,264 @@
+//! evdev input: the touch panel (taps and horizontal swipes) and the key
+//! device (power button). Raw touch coordinates are scaled from the
+//! device-reported ranges and mapped with configurable swap/mirror flags, so
+//! a panel wired differently is a config change, not a rebuild.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::io::AsRawFd;
+use std::time::Instant;
+
+const EV_SYN: u16 = 0;
+const EV_KEY: u16 = 1;
+const EV_ABS: u16 = 3;
+const ABS_X: u16 = 0;
+const ABS_Y: u16 = 1;
+const ABS_PRESSURE: u16 = 0x18;
+const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const ABS_MT_PRESSURE: u16 = 0x3a;
+const BTN_TOUCH: u16 = 0x14a;
+pub const KEY_POWER: u16 = 116;
+
+/// `struct input_event` on 32-bit ARM with a 32-bit `timeval`.
+const EVENT_SIZE: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RawEvent {
+    pub kind: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+pub struct Device {
+    file: File,
+    buf: Vec<u8>,
+    fill: usize,
+}
+
+impl Device {
+    pub fn open(path: &str) -> io::Result<Self> {
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+        Ok(Device { file, buf: vec![0u8; EVENT_SIZE * 64], fill: 0 })
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.file.as_raw_fd()
+    }
+
+    /// Drain everything currently readable.
+    pub fn read_events(&mut self, out: &mut Vec<RawEvent>) {
+        loop {
+            match self.file.read(&mut self.buf[self.fill..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.fill += n;
+                    let whole = self.fill / EVENT_SIZE * EVENT_SIZE;
+                    for rec in self.buf[..whole].chunks_exact(EVENT_SIZE) {
+                        out.push(RawEvent {
+                            kind: u16::from_le_bytes([rec[8], rec[9]]),
+                            code: u16::from_le_bytes([rec[10], rec[11]]),
+                            value: i32::from_le_bytes([rec[12], rec[13], rec[14], rec[15]]),
+                        });
+                    }
+                    let rest = self.fill - whole;
+                    self.buf.copy_within(whole..self.fill, 0);
+                    self.fill = rest;
+                    if whole == 0 {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// (min, max) of an absolute axis via EVIOCGABS, if the device reports it.
+    pub fn abs_range(&self, axis: u16) -> Option<(i32, i32)> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct AbsInfo {
+            value: i32,
+            minimum: i32,
+            maximum: i32,
+            fuzz: i32,
+            flat: i32,
+            resolution: i32,
+        }
+        let mut info = AbsInfo::default();
+        let req: u32 = (2 << 30) | ((core::mem::size_of::<AbsInfo>() as u32) << 16) | ((b'E' as u32) << 8) | (0x40 + axis as u32);
+        let r = unsafe { libc::ioctl(self.fd(), req as _, &mut info as *mut AbsInfo) };
+        if r < 0 || info.maximum <= info.minimum {
+            None
+        } else {
+            Some((info.minimum, info.maximum))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TouchMap {
+    pub swap_xy: bool,
+    pub mirror_x: bool,
+    pub mirror_y: bool,
+    /// Scale raw values by the EVIOCGABS ranges. Off by default: Kobo's
+    /// drivers emit screen pixels directly (what KOReader relies on) and
+    /// their declared ranges are not always trustworthy.
+    pub scale: bool,
+}
+
+impl TouchMap {
+    /// Parse "swapxy,mirrorx,mirrory,scale" (any subset, any order).
+    pub fn parse(s: &str) -> Self {
+        let mut m = TouchMap { swap_xy: false, mirror_x: false, mirror_y: false, scale: false };
+        for t in s.split(',').map(str::trim) {
+            match t {
+                "swapxy" => m.swap_xy = true,
+                "mirrorx" => m.mirror_x = true,
+                "mirrory" => m.mirror_y = true,
+                "scale" => m.scale = true,
+                _ => {}
+            }
+        }
+        m
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gesture {
+    Tap { x: u16, y: u16 },
+    Swipe { dx: i16 },
+    /// Vertical swipe; `forward` = finger moved up.
+    Scroll { forward: bool },
+}
+
+pub struct Touch {
+    pub dev: Device,
+    range_x: Option<(i32, i32)>,
+    range_y: Option<(i32, i32)>,
+    pub map: TouchMap,
+    width: i32,
+    height: i32,
+    raw_x: i32,
+    raw_y: i32,
+    have_xy: bool,
+    down: bool,
+    saw_btn_touch: bool,
+    /// Any EV_ABS seen since the last SYN_REPORT (an empty frame while
+    /// down is a protocol-A lift-off).
+    abs_in_frame: bool,
+    start: Option<(i32, i32, Instant)>,
+    pub last_raw: (i32, i32),
+}
+
+impl Touch {
+    pub fn open(path: &str, map: TouchMap, width: usize, height: usize) -> io::Result<Self> {
+        let dev = Device::open(path)?;
+        let range_x = dev.abs_range(ABS_X).or_else(|| dev.abs_range(ABS_MT_POSITION_X));
+        let range_y = dev.abs_range(ABS_Y).or_else(|| dev.abs_range(ABS_MT_POSITION_Y));
+        Ok(Touch {
+            dev,
+            range_x,
+            range_y,
+            map,
+            width: width as i32,
+            height: height as i32,
+            raw_x: 0,
+            raw_y: 0,
+            have_xy: false,
+            down: false,
+            saw_btn_touch: false,
+            abs_in_frame: false,
+            start: None,
+            last_raw: (0, 0),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        format!("touch ranges x={:?} y={:?} map={:?}", self.range_x, self.range_y, self.map)
+    }
+
+    fn scale(v: i32, range: Option<(i32, i32)>, dim: i32) -> i32 {
+        let s = match range {
+            Some((lo, hi)) if hi > lo => ((v - lo) as i64 * (dim - 1) as i64 / (hi - lo) as i64) as i32,
+            _ => v,
+        };
+        s.clamp(0, dim - 1)
+    }
+
+    /// Raw → logical screen coordinates.
+    pub fn map_point(&self, rx: i32, ry: i32) -> (i32, i32) {
+        let (ax, ay, rgx, rgy) = if self.map.swap_xy { (ry, rx, self.range_y, self.range_x) } else { (rx, ry, self.range_x, self.range_y) };
+        let (rgx, rgy) = if self.map.scale { (rgx, rgy) } else { (None, None) };
+        let mut x = Self::scale(ax, rgx, self.width);
+        let mut y = Self::scale(ay, rgy, self.height);
+        if self.map.mirror_x {
+            x = self.width - 1 - x;
+        }
+        if self.map.mirror_y {
+            y = self.height - 1 - y;
+        }
+        (x, y)
+    }
+
+    /// Feed raw events; returns completed gestures.
+    pub fn process(&mut self, events: &[RawEvent], out: &mut Vec<Gesture>) {
+        for ev in events {
+            if ev.kind == EV_ABS {
+                self.abs_in_frame = true;
+            }
+            match (ev.kind, ev.code) {
+                (EV_ABS, ABS_X) | (EV_ABS, ABS_MT_POSITION_X) => {
+                    self.raw_x = ev.value;
+                    self.have_xy = true;
+                }
+                (EV_ABS, ABS_Y) | (EV_ABS, ABS_MT_POSITION_Y) => {
+                    self.raw_y = ev.value;
+                    self.have_xy = true;
+                }
+                (EV_ABS, ABS_PRESSURE) | (EV_ABS, ABS_MT_PRESSURE) | (EV_ABS, ABS_MT_TOUCH_MAJOR) if !self.saw_btn_touch => {
+                    if ev.value > 0 {
+                        self.down = true;
+                    } else {
+                        self.down = false;
+                    }
+                }
+                (EV_ABS, ABS_MT_TRACKING_ID) if !self.saw_btn_touch => self.down = ev.value >= 0,
+                (EV_KEY, BTN_TOUCH) => {
+                    self.saw_btn_touch = true;
+                    self.down = ev.value != 0;
+                }
+                (EV_SYN, _) => {
+                    if self.down && !self.abs_in_frame && !self.saw_btn_touch {
+                        self.down = false;
+                    }
+                    self.abs_in_frame = false;
+                    if self.have_xy {
+                        self.last_raw = (self.raw_x, self.raw_y);
+                    }
+                    let (x, y) = self.map_point(self.raw_x, self.raw_y);
+                    match (self.down, self.start) {
+                        (true, None) if self.have_xy => self.start = Some((x, y, Instant::now())),
+                        (false, Some((sx, sy, _))) => {
+                            self.start = None;
+                            let (dx, dy) = (x - sx, y - sy);
+                            if dx.abs() > self.width / 8 && dy.abs() < dx.abs() {
+                                out.push(Gesture::Swipe { dx: dx.clamp(-32000, 32000) as i16 });
+                            } else if dy.abs() > self.height / 10 && dx.abs() < dy.abs() {
+                                out.push(Gesture::Scroll { forward: dy < 0 });
+                            } else {
+                                out.push(Gesture::Tap { x: sx as u16, y: sy as u16 });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
