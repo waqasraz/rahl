@@ -33,11 +33,20 @@ impl<'a> Shaper<'a> {
     /// Shape `text` right-to-left as Arabic. Output is in visual order
     /// (leftmost glyph first), exactly as HarfBuzz emits it.
     pub fn shape_rtl(&self, text: &str) -> Vec<ShapedGlyph> {
+        self.shape(text, Direction::RightToLeft, rustybuzz::script::ARABIC, "ar")
+    }
+
+    /// Shape `text` left-to-right as Latin (translations, labels).
+    pub fn shape_ltr(&self, text: &str) -> Vec<ShapedGlyph> {
+        self.shape(text, Direction::LeftToRight, rustybuzz::script::LATIN, "en")
+    }
+
+    fn shape(&self, text: &str, dir: Direction, script: rustybuzz::Script, lang: &str) -> Vec<ShapedGlyph> {
         let mut buf = UnicodeBuffer::new();
         buf.push_str(text);
-        buf.set_direction(Direction::RightToLeft);
-        buf.set_script(rustybuzz::script::ARABIC);
-        if let Ok(lang) = "ar".parse::<Language>() {
+        buf.set_direction(dir);
+        buf.set_script(script);
+        if let Ok(lang) = lang.parse::<Language>() {
             buf.set_language(lang);
         }
         let out = rustybuzz::shape(&self.face, &[], buf);

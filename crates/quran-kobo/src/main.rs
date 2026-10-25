@@ -1,0 +1,1128 @@
+//! Kobo kiosk frontend for the Quran reader: boots instead of the stock
+//! reader, draws through the framebuffer with 16-level grayscale e-ink
+//! refreshes, takes taps and swipes from the touch panel, sleeps on the power
+//! switch or after inactivity (showing a hadith card while asleep), and
+//! exports the storage partition over USB (through Kobo's own hotplug script)
+//! when a cable is detected.
+//!
+//!   midad [--base DIR]        run the reader (default DIR: /mnt/onboard/.adds/midad)
+//!   midad [--base DIR] probe  panel / touch diagnostics for 30 s, logged to DIR/midad.log
+//!
+//! Exit codes: 0 normal, 11 = restart me (after a USB session the pack and
+//! state are re-read), 12 = reboot the device (an update was dropped),
+//! anything else = failure (the boot wrapper then starts the stock reader).
+//!
+//! Config (`DIR/midad.cfg`, key=value, all optional):
+//!   fb=/dev/fb0  touch_dev=/dev/input/event1  keys_dev=auto
+//!   touch=swapxy,mirrorx      raw touch → screen mapping (see input.rs)
+//!   rotate=auto|none|cw|ccw   framebuffer orientation handling
+//!   waveform=gc16|auto|gc4|du e-ink waveform for page turns
+//!   idle_sleep_min=10         0 disables automatic sleep
+//!   usb_auto_s=20             seconds until a detected cable connects by itself (0 = ask only)
+//!   sleep_card=1              show a hadith while asleep (needs quran/hadith.bin)
+//!   cache_kib=16384           glyph bitmap cache budget
+//!   gamma=0.8 contrast=1.0    tone curve (see quran_core::output)
+//!   usb_script=/usr/local/Kobo/udev/usb   Kobo's mass-storage export script
+//!   log=1
+
+mod fb;
+mod input;
+mod sys;
+
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+use std::time::{Duration, Instant};
+
+use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View};
+use quran_core::fontstore::{FontLoader, FontStore};
+use quran_core::hadith::{Card, Cards};
+use quran_core::output::{finish, to_gray, ToneCurve};
+use quran_core::uifont;
+use quran_core::{Canvas, GlyphCache, LayoutConfig};
+use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_COUNT};
+
+use fb::Framebuffer;
+use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_POWER};
+use sys::{Config, Log, StatusFifo};
+
+const EXIT_RESTART: i32 = 11;
+/// Ask the launcher to reboot the device once we have exited and released
+/// the panel and input devices (rebooting from inside the reader hung the
+/// kernel on the Mini).
+const EXIT_REBOOT: i32 = 12;
+const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
+const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
+
+struct DiskLoader {
+    dir: PathBuf,
+    paths: Vec<(u16, String)>,
+}
+
+impl FontLoader for DiskLoader {
+    fn load(&mut self, font_id: u16) -> Option<Vec<u8>> {
+        let path = &self.paths.iter().find(|(id, _)| *id == font_id)?.1;
+        fs::read(self.dir.join(path)).ok()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FrameKey {
+    page: u16,
+    view: View,
+    onebit: bool,
+}
+
+/// The hadith card file: only its header/index stays in memory; one card is
+/// read from disk each time the device goes to sleep.
+struct SleepCards {
+    path: PathBuf,
+    prefix: Vec<u8>,
+    count: u32,
+    seq_path: PathBuf,
+}
+
+impl SleepCards {
+    fn open(pack_dir: &Path, base: &Path, log: &Log) -> Option<(Self, Vec<(u16, String)>)> {
+        let path = pack_dir.join("hadith.bin");
+        let mut f = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                log.line(&format!("no sleep cards ({}: {e})", path.display()));
+                return None;
+            }
+        };
+        let size = f.metadata().ok()?.len();
+        let mut header = [0u8; 32];
+        f.read_exact(&mut header).ok()?;
+        let n = match Cards::prefix_len(&header) {
+            Ok(n) => n,
+            Err(e) => {
+                log.line(&format!("bad hadith.bin header: {e:?}"));
+                return None;
+            }
+        };
+        // The header is untrusted input (the USB recovery path lets anyone
+        // drop a file here): never allocate more than the file holds, nor
+        // more than a sane index for this device (604 pages' worth of cards
+        // is well under this; 256 MB of RAM).
+        const MAX_INDEX: u64 = 8 << 20;
+        if n as u64 > size || n as u64 > MAX_INDEX {
+            log.line(&format!("bad hadith.bin: index of {n} B (file {size} B, cap {MAX_INDEX})"));
+            return None;
+        }
+        let mut prefix = vec![0u8; n];
+        f.seek(SeekFrom::Start(0)).ok()?;
+        f.read_exact(&mut prefix).ok()?;
+        let cards = match Cards::parse(&prefix) {
+            Ok(c) => c,
+            Err(e) => {
+                log.line(&format!("bad hadith.bin index: {e:?}"));
+                return None;
+            }
+        };
+        let fonts: Vec<(u16, String)> = cards.fonts().map(|f| (f.id, f.path)).collect();
+        let count = cards.count();
+        log.line(&format!("sleep cards: {count} ({} B index, fonts {:?})", n, fonts.iter().map(|f| f.1.as_str()).collect::<Vec<_>>()));
+        Some((SleepCards { path, prefix, count, seq_path: base.join("sleep.seq") }, fonts))
+    }
+
+    /// The next card in a fixed shuffled order (a prime stride walks every
+    /// card before repeating); the position persists across restarts.
+    fn next(&self) -> Option<Vec<u8>> {
+        if self.count == 0 {
+            return None;
+        }
+        let seq: u32 = fs::read_to_string(&self.seq_path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let idx = ((seq as u64 * 7919) % self.count as u64) as u32;
+        let _ = fs::write(&self.seq_path, format!("{}\n", seq.wrapping_add(1)));
+        let cards = Cards::parse(&self.prefix).ok()?;
+        let (off, len) = cards.card_span(idx).ok()?;
+        // One card is a screenful of positioned glyphs; cap the allocation
+        // well above that so a corrupt span can never ask for megabytes.
+        const MAX_CARD: usize = 1 << 20;
+        let mut f = File::open(&self.path).ok()?;
+        if len > MAX_CARD || (off as u64).saturating_add(len as u64) > f.metadata().ok()?.len() {
+            return None;
+        }
+        f.seek(SeekFrom::Start(off as u64)).ok()?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).ok()?;
+        Some(buf)
+    }
+}
+
+struct Reader {
+    idx_bytes: Vec<u8>,
+    pages_bin: Vec<u8>,
+    fonts: FontStore,
+    loader: DiskLoader,
+    cache: GlyphCache,
+    app: App,
+    state_path: PathBuf,
+    canvas: Canvas,
+    curve: ToneCurve,
+    threshold: u8,
+    /// The frame a forward turn would show, rendered while idle.
+    prefetched: Option<(FrameKey, Vec<u8>)>,
+}
+
+fn render_screen(
+    app: &App,
+    idx_bytes: &[u8],
+    pages_bin: &[u8],
+    fonts: &FontStore,
+    canvas: &mut Canvas,
+    cache: &mut GlyphCache,
+    curve: &ToneCurve,
+    threshold: u8,
+) -> Result<Vec<u8>, String> {
+    let idx = PackIndex::parse(idx_bytes).map_err(|e| format!("{e:?}"))?;
+    let page = idx
+        .page_loc(app.page())
+        .ok()
+        .filter(|l| l.len > 0)
+        .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
+    let faces = fonts.faces();
+    app.render(&idx, page.as_ref(), &faces, canvas, cache).map_err(|e| format!("{e:?}"))?;
+    Ok(finish(canvas, curve, app.state.settings.ink, app.state.settings.onebit, threshold))
+}
+
+impl Reader {
+    fn key(app: &App) -> FrameKey {
+        FrameKey { page: app.page(), view: app.state.settings.view, onebit: app.state.settings.onebit }
+    }
+
+    /// Keep the shared fonts, the page font and its neighbours resident.
+    fn ensure_fonts(&mut self, p: u16) {
+        self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
+        self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
+        self.fonts.ensure(p, false, &mut self.loader);
+        if p < PAGE_COUNT {
+            self.fonts.ensure(p + 1, false, &mut self.loader);
+        }
+        if p > 1 {
+            self.fonts.ensure(p - 1, false, &mut self.loader);
+        }
+    }
+
+    /// Luminance frame for the current screen, using the prefetched one when
+    /// it matches.
+    fn frame(&mut self) -> Result<Vec<u8>, String> {
+        if self.app.screen == Screen::Reading {
+            if let Some((k, _)) = &self.prefetched {
+                if *k == Self::key(&self.app) {
+                    return Ok(self.prefetched.take().unwrap().1);
+                }
+            }
+        }
+        self.prefetched = None;
+        self.ensure_fonts(self.app.page());
+        let Reader { app, idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, .. } = self;
+        render_screen(app, idx_bytes, pages_bin, fonts, canvas, cache, curve, *threshold)
+    }
+
+    /// Render what a forward turn from the current position would show.
+    fn prefetch(&mut self) {
+        if self.app.screen != Screen::Reading {
+            return;
+        }
+        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        tmp.handle(Event::Next, &idx);
+        let key = Self::key(&tmp);
+        if key == Self::key(&self.app) || tmp.screen != Screen::Reading {
+            return;
+        }
+        if matches!(&self.prefetched, Some((k, _)) if *k == key) {
+            return;
+        }
+        self.ensure_fonts(self.app.page());
+        self.ensure_fonts(tmp.page());
+        let Reader { idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, .. } = self;
+        if let Ok(lum) = render_screen(&tmp, idx_bytes, pages_bin, fonts, canvas, cache, curve, *threshold) {
+            self.prefetched = Some((key, lum));
+        }
+    }
+
+    /// Draw one sleep card (see `quran_core::hadith`) as a luminance frame.
+    fn card_frame(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let card = Card::parse(bytes).map_err(|e| format!("{e:?}"))?;
+        for id in card.font_ids() {
+            if !self.fonts.ensure(id, true, &mut self.loader) {
+                return Err(format!("card font {id} missing"));
+            }
+        }
+        let Reader { fonts, canvas, cache, curve, app, .. } = self;
+        canvas.clear();
+        let faces = fonts.faces();
+        card.draw(&faces, canvas, cache);
+        Ok(finish(canvas, curve, app.state.settings.ink, false, 0))
+    }
+
+    fn save_state(&self, log: &Log) {
+        if let Err(e) = fs::write(&self.state_path, self.app.state.to_text()) {
+            log.line(&format!("could not save state: {e}"));
+        }
+        log.mark_dirty();
+    }
+
+    fn has_page(&self, page: u16) -> bool {
+        PackIndex::parse(&self.idx_bytes).ok().and_then(|i| i.page_loc(page).ok()).map(|l| l.len > 0).unwrap_or(false)
+    }
+
+    /// Partial packs: continue in the same direction to the nearest page present.
+    fn skip_missing(&mut self, before: u16) {
+        let now = self.app.page();
+        if now == before || self.has_page(now) {
+            return;
+        }
+        let dir: i32 = if now > before { 1 } else { -1 };
+        let mut p = now as i32;
+        while (1..=PAGE_COUNT as i32).contains(&p) && !self.has_page(p as u16) {
+            p += dir;
+        }
+        self.app.state.page = if (1..=PAGE_COUNT as i32).contains(&p) { p as u16 } else { before };
+    }
+
+    /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
+    fn handle(&mut self, ev: Event, log: &Log) -> Option<bool> {
+        let before = self.app.page();
+        // Leaving a menu/list for the page always deserves a clean flash.
+        let from_menu = self.app.screen != Screen::Reading;
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        let ev = match (ev, &self.app.screen) {
+            (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
+            _ => ev,
+        };
+        let action = self.app.handle(ev, &idx);
+        self.skip_missing(before);
+        let to_reading = from_menu && self.app.screen == Screen::Reading;
+        match action {
+            Action::None => None,
+            Action::Redraw { full } => Some(full || to_reading),
+            Action::Save => {
+                self.save_state(log);
+                // `go_to` resets the counter on the turn that earned a full refresh.
+                Some(to_reading || (self.app.page() != before && self.app.turns_since_full == 0))
+            }
+        }
+    }
+
+    /// Redraw the current screen with a full refresh (after sleep, USB, menus).
+    fn redraw(&mut self, fb: &mut Framebuffer, waveform: u32, log: &Log) {
+        self.prefetched = None;
+        match self.frame() {
+            Ok(lum) => {
+                fb.blit(&lum);
+                if let Err(e) = fb.refresh(true, waveform) {
+                    log.line(&format!("refresh failed: {e}"));
+                }
+            }
+            Err(e) => log.line(&format!("render error: {e}")),
+        }
+    }
+}
+
+fn waveform_from(name: &str) -> u32 {
+    match name {
+        "auto" => fb::WAVEFORM_AUTO,
+        "gc4" => fb::WAVEFORM_GC4,
+        "du" => fb::WAVEFORM_DU,
+        _ => fb::WAVEFORM_GC16,
+    }
+}
+
+/// Draw a few lines of UI text on a blank page and show it.
+fn show_message(fb: &mut Framebuffer, lines: &[&str], divider: bool) {
+    let (w, h) = (fb.width, fb.height);
+    let mut canvas = Canvas::new(w, h);
+    let mut y = (h / 4) as i32;
+    for (i, l) in lines.iter().enumerate() {
+        let zoom = if i == 0 { 5 } else { 3 };
+        uifont::draw_text_centered(&mut canvas, l, (w / 2) as i32, y, zoom, 255);
+        y += 7 * zoom as i32 + 18;
+    }
+    if divider {
+        canvas.fill_rect(24, (h / 2) as i32 - 1, w as i32 - 48, 3, 255);
+    }
+    let lum = to_gray(&canvas, &ToneCurve::default(), 16);
+    fb.blit(&lum);
+    let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+    fb.wait_previous();
+}
+
+fn fail(fb: &mut Option<Framebuffer>, log: &Log, msg: &str, code: i32) -> ! {
+    log.line(&format!("fatal: {msg}"));
+    if let Some(fb) = fb {
+        show_message(fb, &["MIDAD", "COULD NOT START", msg, "STARTING STOCK READER"], false);
+    }
+    process::exit(code)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Usb {
+    Idle,
+    /// Cable detected: asking whether to export storage; connects by itself
+    /// at `deadline` unless the user declines.
+    Prompt { deadline: Option<Instant> },
+    /// Partition exported to the host; waiting for unplug.
+    Storage,
+}
+
+/// Run Kobo's hotplug script with ACTION=add (export /mnt/onboard over USB)
+/// or ACTION=remove (re-mount it). The identity fields mirror what the stock
+/// reader passes so the host sees the same device.
+fn usb_script(script: &str, action: &str, log: &Log) -> bool {
+    let version = fs::read_to_string("/mnt/onboard/.kobo/version").unwrap_or_default();
+    let mut fields = version.trim().split(',');
+    let sn = fields.next().unwrap_or("").to_string();
+    let fw = fields.nth(1).unwrap_or("").to_string();
+    let status = Command::new("/bin/sh")
+        .arg(script)
+        .env("ACTION", action)
+        .env("PRODUCT_ID", "0x4183")
+        .env("VERSION", fw)
+        .env("SN", sn)
+        .status();
+    match status {
+        Ok(st) => {
+            log.line(&format!("usb script {action}: {st}"));
+            st.success()
+        }
+        Err(e) => {
+            log.line(&format!("usb script {action} failed to run: {e}"));
+            false
+        }
+    }
+}
+
+fn show_usb_prompt(fb: &mut Framebuffer, auto_s: u32) {
+    let auto = format!("CONNECTS BY ITSELF IN {auto_s} S");
+    let mut lines = vec!["USB CONNECTED", "TAP HERE TO CONNECT", "TO THE COMPUTER"];
+    lines.push(if auto_s > 0 { auto.as_str() } else { "" });
+    lines.extend(["", "", "", "TAP HERE TO KEEP READING"]);
+    show_message(fb, &lines, true);
+}
+
+/// Hand the partition to the host. While it is exported nothing here may
+/// write to it, so the log is paused until the cable is pulled.
+fn export_storage(reader: &mut Reader, fb: &mut Framebuffer, log: &Log, script: &str) -> bool {
+    log.line("exporting storage over USB");
+    reader.save_state(log);
+    log.sync_if_dirty();
+    show_message(fb, &["CONNECTING", "PLEASE WAIT"], false);
+    log.pause();
+    let ok = usb_script(script, "add", log);
+    if ok {
+        show_message(fb, &["USB STORAGE MODE", "UNPLUG TO RESUME READING"], false);
+    } else {
+        log.resume();
+        log.line("usb export failed; re-mounting and restarting");
+        show_message(fb, &["USB EXPORT FAILED", "RESTARTING"], false);
+        usb_script(script, "remove", log);
+    }
+    ok
+}
+
+/// The cable was pulled during a storage session: re-mount, then restart so
+/// the (possibly updated) pack and state are read fresh. A dropped update
+/// tarball needs a real reboot: rcS installs it at boot.
+fn end_storage(fb: &mut Framebuffer, log: &Log, script: &str, base: &Path) -> ! {
+    show_message(fb, &["USB DISCONNECTED", "RESTARTING"], false);
+    usb_script(script, "remove", log);
+    log.resume();
+    log.line("usb session ended");
+    if Path::new(UPDATE_TARBALL).exists() || base.join("reboot").exists() {
+        let _ = fs::remove_file(base.join("reboot"));
+        log.line("update tarball or reboot marker found: asking the launcher to reboot");
+        log.sync_if_dirty();
+        show_message(fb, &["UPDATE FOUND", "REBOOTING"], false);
+        fb.wait_previous();
+        process::exit(EXIT_REBOOT);
+    }
+    log.sync_if_dirty();
+    process::exit(EXIT_RESTART)
+}
+
+fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
+}
+
+/// Why the device should be awake.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wake {
+    None,
+    /// Power-switch event.
+    Switch,
+    /// A line from udev (USB plug/unplug) is waiting in `status_lines`.
+    Status,
+    /// External power appeared or went away.
+    Power,
+}
+
+/// Wait up to `timeout_ms` for a reason to be awake: a power-switch event,
+/// a hardware-status line (left in `status_lines` for the main loop), or a
+/// change of external power against `powered_before` (polled every 2 s and
+/// once more at the end). Used for every wait inside the sleep loop so a
+/// cable plugged in while the device dozes still gets the USB prompt.
+fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>, timeout_ms: i32, log: Option<&Log>) -> Wake {
+    let started = Instant::now();
+    let end = started + Duration::from_millis(timeout_ms as u64);
+    let mut raw = Vec::new();
+    let mut last_power = Instant::now();
+    loop {
+        let left = end.saturating_duration_since(Instant::now()).as_millis() as i32;
+        if left <= 0 {
+            return if sys::usb_powered() != powered_before { Wake::Power } else { Wake::None };
+        }
+        let mut fds: Vec<libc::pollfd> = keys.iter().map(|k| libc::pollfd { fd: k.fd(), events: libc::POLLIN, revents: 0 }).collect();
+        let fifo_i = fds.len();
+        if let Some(f) = fifo.as_ref() {
+            fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if poll(&mut fds, left.min(2000)) > 0 {
+            for (i, k) in keys.iter_mut().enumerate() {
+                if fds[i].revents != 0 {
+                    raw.clear();
+                    k.read_events(&mut raw);
+                    if let Some(log) = log {
+                        for e in raw.iter().filter(|e| e.kind == 1) {
+                            log.line(&format!("  key code={} value={} at +{} ms", e.code, e.value, started.elapsed().as_millis()));
+                        }
+                    }
+                    // Presses only: the release of the slide that put the
+                    // device to sleep can arrive late and must not abort it.
+                    if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
+                        return Wake::Switch;
+                    }
+                }
+            }
+            if let Some(f) = fifo.as_mut() {
+                if fds[fifo_i].revents != 0 {
+                    f.read_lines(status_lines);
+                    if !status_lines.is_empty() {
+                        return Wake::Status;
+                    }
+                }
+            }
+        }
+        if last_power.elapsed() >= Duration::from_secs(2) {
+            last_power = Instant::now();
+            if sys::usb_powered() != powered_before {
+                return Wake::Power;
+            }
+        }
+    }
+}
+
+fn drain_inputs(keys: &mut [Device], touch: &mut Option<Touch>) {
+    let mut raw = Vec::new();
+    for k in keys.iter_mut() {
+        raw.clear();
+        k.read_events(&mut raw);
+    }
+    if let Some(t) = touch {
+        raw.clear();
+        t.dev.read_events(&mut raw);
+    }
+}
+
+/// Show a card, suspend, and on wake-up put the page back. When the kernel
+/// refuses to suspend the device dozes on the card (touch ignored) and
+/// retries every 30 s until the power switch is used.
+fn sleep_cycle(
+    reader: &mut Reader,
+    fb: &mut Framebuffer,
+    keys: &mut [Device],
+    touch: &mut Option<Touch>,
+    fifo: &mut Option<StatusFifo>,
+    status_lines: &mut Vec<String>,
+    cards: Option<&SleepCards>,
+    log: &Log,
+    waveform: u32,
+    why: &str,
+) {
+    log.line(&format!("{why}: sleeping"));
+    reader.save_state(log);
+    fb.wait_previous();
+    let t = Instant::now();
+    let card = cards.and_then(|c| c.next()).and_then(|bytes| match reader.card_frame(&bytes) {
+        Ok(lum) => Some(lum),
+        Err(e) => {
+            log.line(&format!("sleep card failed: {e}"));
+            None
+        }
+    });
+    match card {
+        Some(lum) => {
+            fb.blit(&lum);
+            let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+            fb.wait_previous();
+            log.line(&format!("sleep card drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
+        }
+        None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
+    }
+    log.sync_if_dirty();
+    let powered_before = sys::usb_powered();
+    let mut unexplained: u32 = 0;
+    loop {
+        // The switch, a USB cable and external power are honoured at every
+        // stage: while the kernel winds down, right after a resume, and
+        // while dozing between retries.
+        log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
+        log.sync_if_dirty();
+        sys::suspend_prepare(log);
+        // The stock software waits 2 s here; less and the kernel's own
+        // wind-down (touch, USB) is still running when "mem" arrives.
+        let reason = wait_wake(keys, fifo, status_lines, powered_before, 2500, None);
+        if reason != Wake::None {
+            log.line(&format!("{reason:?} while preparing to sleep: staying awake"));
+            sys::suspend_finish();
+            break;
+        }
+        let t = Instant::now();
+        let entered = sys::suspend_enter(log);
+        sys::suspend_finish();
+        match entered {
+            Ok(()) => {
+                // This kernel sometimes comes straight back from suspend with
+                // nothing having happened (KOReader guards against the same).
+                // A real wake-up shows a power-switch event, a status line
+                // from udev or a change of external power within a moment.
+                let slept_ms = t.elapsed().as_millis();
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500, Some(log));
+                // NTX kernels report a power-key press after every resume,
+                // whatever woke the device, so a key within seconds of
+                // going down proves nothing. A cable or a power change does.
+                let genuine = match reason {
+                    Wake::None => false,
+                    Wake::Switch => slept_ms >= 5000,
+                    Wake::Status | Wake::Power => true,
+                };
+                if genuine {
+                    log.line(&format!("woke up after {} s: {reason:?} ({} status lines)", slept_ms / 1000, status_lines.len()));
+                    log.sync_if_dirty();
+                    break;
+                }
+                unexplained += 1;
+                log.line(&format!("unexplained wake-up after {slept_ms} ms ({unexplained}, saw {reason:?})"));
+                if unexplained <= 3 {
+                    for l in sys::dmesg_tail(60) {
+                        log.line(&format!("dmesg: {l}"));
+                    }
+                }
+                // Keep the evidence even if the next attempt never returns.
+                log.sync_if_dirty();
+                // Back off before trying again; the card stays on screen,
+                // so the device looks asleep and the switch still wakes it.
+                let delay_s = match unexplained {
+                    1 => 2,
+                    2 => 4,
+                    3 => 8,
+                    4..=6 => 15,
+                    _ => 60,
+                };
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, delay_s * 1000, Some(log));
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
+                    break;
+                }
+            }
+            Err(e) => {
+                log.line(&format!("suspend refused: {e}; dozing (retry in 30 s; switch, cable or charger wakes)"));
+                log.sync_if_dirty();
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, 30_000, Some(log));
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
+                    break;
+                }
+            }
+        }
+    }
+    // Whatever the wake-up press produced is not a page turn.
+    std::thread::sleep(Duration::from_millis(150));
+    drain_inputs(keys, touch);
+    reader.redraw(fb, waveform, log);
+}
+
+/// Diagnostics: show a gray ramp, then mark every tap and log raw/mapped
+/// coordinates and key codes for 30 s.
+fn probe(mut fb: Framebuffer, touch: Option<Touch>, mut keys: Vec<Device>, log: &Log) {
+    let (w, h) = (fb.width, fb.height);
+    let mut canvas = Canvas::new(w, h);
+    for i in 0..16 {
+        canvas.fill_rect((i * w / 16) as i32, 40, (w / 16) as i32 + 1, 60, (i * 17) as u8);
+    }
+    uifont::draw_text_centered(&mut canvas, "MIDAD PROBE", (w / 2) as i32, 130, 4, 255);
+    uifont::draw_text_centered(&mut canvas, "TAP THE CORNERS", (w / 2) as i32, 180, 3, 255);
+    canvas.stroke_rect(0, 0, w as i32, h as i32, 2, 255);
+    let lum = to_gray(&canvas, &ToneCurve::default(), 16);
+    fb.blit(&lum);
+    let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+    log.line(&fb.describe());
+    if let Some(t) = &touch {
+        log.line(&t.describe());
+    }
+    let mut touch = touch;
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut raw = Vec::new();
+    let mut gestures = Vec::new();
+    while Instant::now() < end {
+        let mut fds = Vec::new();
+        if let Some(t) = &touch {
+            fds.push(libc::pollfd { fd: t.dev.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        for k in &keys {
+            fds.push(libc::pollfd { fd: k.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if poll(&mut fds, 500) <= 0 {
+            continue;
+        }
+        if let Some(t) = &mut touch {
+            raw.clear();
+            t.dev.read_events(&mut raw);
+            for e in &raw {
+                log.line(&format!("touch raw type={} code={:#x} value={}", e.kind, e.code, e.value));
+            }
+            gestures.clear();
+            t.process(&raw, &mut gestures);
+            for g in &gestures {
+                log.line(&format!("gesture {g:?} (last raw {:?})", t.last_raw));
+                if let Gesture::Tap { x, y } = g {
+                    canvas.fill_rect(*x as i32 - 8, *y as i32 - 8, 16, 16, 255);
+                    let lum = to_gray(&canvas, &ToneCurve::default(), 16);
+                    fb.blit(&lum);
+                    let _ = fb.refresh(false, fb::WAVEFORM_GC16);
+                }
+            }
+        }
+        for k in keys.iter_mut() {
+            raw.clear();
+            k.read_events(&mut raw);
+            for e in &raw {
+                log.line(&format!("key type={} code={} value={}", e.kind, e.code, e.value));
+            }
+        }
+    }
+    log.line("probe done");
+}
+
+/// Open the key devices: `auto` = every event device except the touch panel.
+fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<Device> {
+    let paths: Vec<String> = if spec == "auto" {
+        sys::input_devices().into_iter().map(|(p, _)| p).filter(|p| p != touch_dev).collect()
+    } else {
+        spec.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    };
+    let mut out = Vec::new();
+    for p in paths {
+        match Device::open(&p) {
+            Ok(d) => {
+                log.line(&format!("keys: {p}"));
+                out.push(d);
+            }
+            Err(e) => log.line(&format!("key device {p} unavailable: {e}")),
+        }
+    }
+    if out.is_empty() {
+        log.line("no key device: the power switch will not be seen");
+    }
+    out
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut base = PathBuf::from(DEFAULT_BASE);
+    let mut do_probe = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" if i + 1 < args.len() => {
+                base = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            "probe" => do_probe = true,
+            other => eprintln!("ignoring argument {other}"),
+        }
+        i += 1;
+    }
+    let cfg = Config::load(&base.join("midad.cfg"));
+    let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1");
+    log.line(&format!("midad start, base {}", base.display()));
+    for l in sys::diagnostics() {
+        log.line(&l);
+    }
+
+    let mut fb = match Framebuffer::open(&cfg.get("fb", "/dev/fb0"), &cfg.get("rotate", "auto")) {
+        Ok(fb) => Some(fb),
+        Err(e) => fail(&mut None, &log, &format!("framebuffer: {e}"), 2),
+    };
+    log.line(&fb.as_ref().unwrap().describe());
+    let (w, h) = {
+        let f = fb.as_ref().unwrap();
+        (f.width, f.height)
+    };
+    let touch_dev = cfg.get("touch_dev", "/dev/input/event1");
+    let touch = match Touch::open(&touch_dev, TouchMap::parse(&cfg.get("touch", "swapxy,mirrorx")), w, h) {
+        Ok(t) => {
+            log.line(&t.describe());
+            Some(t)
+        }
+        Err(e) => {
+            log.line(&format!("touch device unavailable: {e}"));
+            None
+        }
+    };
+    let keys = open_keys(&cfg.get("keys_dev", "auto"), &touch_dev, &log);
+    if do_probe {
+        probe(fb.take().unwrap(), touch, keys, &log);
+        return;
+    }
+    let mut touch = touch;
+    let mut keys = keys;
+    let mut fifo = match StatusFifo::open("/tmp/nickel-hardware-status") {
+        Ok(f) => Some(f),
+        Err(e) => {
+            log.line(&format!("hardware status fifo unavailable: {e}"));
+            None
+        }
+    };
+
+    // Pack and state.
+    let pack_dir = base.join("quran");
+    let idx_bytes = match fs::read(pack_dir.join("pack.idx")) {
+        Ok(b) => b,
+        Err(e) => fail(&mut fb, &log, &format!("NO PACK: {e}"), 3),
+    };
+    let pages_bin = match fs::read(pack_dir.join("pages.bin")) {
+        Ok(b) => b,
+        Err(e) => fail(&mut fb, &log, &format!("NO PAGES: {e}"), 3),
+    };
+    let mut paths: Vec<(u16, String)> = match PackIndex::parse(&idx_bytes) {
+        Ok(idx) => idx.fonts().map(|f| (f.id, f.path)).collect(),
+        Err(e) => fail(&mut fb, &log, &format!("BAD PACK: {e:?}"), 3),
+    };
+    let cards = if cfg.get("sleep_card", "1") == "1" {
+        SleepCards::open(&pack_dir, &base, &log).map(|(c, fonts)| {
+            paths.extend(fonts);
+            c
+        })
+    } else {
+        None
+    };
+    let state_path = base.join("state.txt");
+    let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
+    let mut app = App::new(state.clone());
+    {
+        let idx = PackIndex::parse(&idx_bytes).unwrap();
+        if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
+            state.page = (1..=PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).unwrap_or(1);
+            app = App::new(state.clone());
+        }
+    }
+    let mut layout = LayoutConfig::kobo_mini();
+    layout.width = w as u32;
+    layout.height = h as u32;
+    app.cfg = layout;
+    // The Mini has no front light; Mode B is not rendered by this build.
+    app.caps = Caps { frontlight: false, reflow: false };
+    let mut reader = Reader {
+        idx_bytes,
+        pages_bin,
+        fonts: FontStore::new(3),
+        loader: DiskLoader { dir: pack_dir, paths },
+        cache: GlyphCache::new(cfg.get_u32("cache_kib", 16384) as usize * 1024),
+        app,
+        state_path,
+        canvas: Canvas::new(w, h),
+        curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
+        threshold: cfg.get_u32("threshold", 110).min(255) as u8,
+        prefetched: None,
+    };
+    let waveform = waveform_from(&cfg.get("waveform", "gc16"));
+    let usb_script_path = cfg.get("usb_script", "/usr/local/Kobo/udev/usb");
+    let idle_sleep = Duration::from_secs(cfg.get_u32("idle_sleep_min", 10) as u64 * 60);
+    let usb_auto_s = cfg.get_u32("usb_auto_s", 20);
+    let prompt_deadline = || (usb_auto_s > 0).then(|| Instant::now() + Duration::from_secs(usb_auto_s as u64));
+    let mut fb = fb.take().unwrap();
+
+    // First frame.
+    let t = Instant::now();
+    let mut refresh_ok = false;
+    match reader.frame() {
+        Ok(lum) => {
+            fb.blit(&lum);
+            match fb.refresh(true, waveform) {
+                Ok(()) => refresh_ok = true,
+                Err(e) => log.line(&format!("first refresh failed: {e}")),
+            }
+        }
+        Err(e) => fail(&mut Some(fb), &log, &format!("RENDER: {e}"), 4),
+    }
+    // Until the first boot proves the panel refreshes and touch arrives, the
+    // launcher only allows two unconfirmed boots in a row before it falls back
+    // to the stock reader (where USB works) so a bad config can be fixed.
+    let ok_path = base.join("ok");
+    let mut confirmed = ok_path.exists();
+    log.line(&format!("page {} first frame {:.1} ms", reader.app.page(), t.elapsed().as_secs_f64() * 1e3));
+
+    let mut need_prefetch = true;
+    let mut usb = Usb::Idle;
+    let mut last_activity = Instant::now();
+    let mut last_wake = Instant::now();
+    let mut last_power = Instant::now() - Duration::from_secs(60);
+    let mut power_pressed: Option<Instant> = None;
+    let mut last_usb_poll = Instant::now();
+    let started = Instant::now();
+    let mut last_plug_prompt = Instant::now() - Duration::from_secs(60);
+    let mut usb_online = sys::usb_powered().unwrap_or(false);
+    let mut raw: Vec<RawEvent> = Vec::new();
+    let mut gestures: Vec<Gesture> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+
+    // A cable already present at start (the reset-pinhole recovery path:
+    // plug in, reset, wait) is offered right away.
+    if usb_online {
+        log.line("powered at start: offering USB");
+        last_plug_prompt = Instant::now();
+        usb = Usb::Prompt { deadline: prompt_deadline() };
+        show_usb_prompt(&mut fb, usb_auto_s);
+    }
+
+    loop {
+        let mut fds = Vec::with_capacity(3 + keys.len());
+        let mut touch_i = None;
+        let mut fifo_i = None;
+        if let Some(t) = &touch {
+            touch_i = Some(fds.len());
+            fds.push(libc::pollfd { fd: t.dev.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        let keys_i = fds.len();
+        for k in &keys {
+            fds.push(libc::pollfd { fd: k.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        if let Some(f) = &fifo {
+            fifo_i = Some(fds.len());
+            fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
+        }
+        let mut timeout = match usb {
+            Usb::Idle if need_prefetch => 0,
+            Usb::Prompt { deadline: Some(d) } => d.saturating_duration_since(Instant::now()).as_millis().clamp(50, 2000) as i32,
+            _ => 2000,
+        };
+        if let Some(p) = power_pressed {
+            timeout = timeout.min((Duration::from_secs(1).saturating_sub(p.elapsed()).as_millis() as i32).max(20));
+        }
+        let n = poll(&mut fds, timeout);
+        let mut sleep_now = false;
+        if let Some(p) = power_pressed {
+            if p.elapsed() >= Duration::from_secs(1) {
+                log.line("power switch pressed without release: sleeping");
+                sleep_now = true;
+                last_power = Instant::now();
+                power_pressed = None;
+            }
+        }
+
+        if n == 0 && !sleep_now {
+            if need_prefetch && usb == Usb::Idle {
+                let t = Instant::now();
+                reader.prefetch();
+                need_prefetch = false;
+                log.line(&format!("prefetch {:.1} ms (cache {} glyphs, {} KiB)", t.elapsed().as_secs_f64() * 1e3, reader.cache.len(), reader.cache.used_bytes() / 1024));
+                continue;
+            }
+            if let Usb::Prompt { deadline: Some(d) } = usb {
+                if Instant::now() >= d {
+                    log.line("usb prompt timed out: connecting");
+                    if export_storage(&mut reader, &mut fb, &log, &usb_script_path) {
+                        usb = Usb::Storage;
+                    } else {
+                        process::exit(EXIT_RESTART);
+                    }
+                    continue;
+                }
+            }
+            if last_usb_poll.elapsed() >= Duration::from_secs(2) {
+                last_usb_poll = Instant::now();
+                if let Some(on) = sys::usb_powered() {
+                    if on != usb_online {
+                        usb_online = on;
+                        // The FIFO normally reports first; this only fills in
+                        // a missed event (and the only path without a FIFO).
+                        if on && usb == Usb::Idle && last_plug_prompt.elapsed() > Duration::from_secs(10) {
+                            lines.push("usb plug add (power sensed)".into());
+                        } else if !on && usb != Usb::Idle {
+                            lines.push("usb plug remove (power gone)".into());
+                        }
+                    }
+                }
+            }
+            if usb == Usb::Idle {
+                log.sync_if_dirty();
+            }
+            if !idle_sleep.is_zero() && last_activity.elapsed() >= idle_sleep && usb == Usb::Idle {
+                sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "idle");
+                power_pressed = None;
+                last_wake = Instant::now();
+                last_power = Instant::now();
+                last_activity = Instant::now();
+                need_prefetch = true;
+                continue;
+            }
+            if lines.is_empty() {
+                continue;
+            }
+        }
+
+        // Collect input.
+        let mut events: Vec<Event> = Vec::new();
+        if let (Some(i), Some(t)) = (touch_i, &mut touch) {
+            if fds[i].revents != 0 {
+                raw.clear();
+                t.dev.read_events(&mut raw);
+                gestures.clear();
+                t.process(&raw, &mut gestures);
+                for g in &gestures {
+                    events.push(match *g {
+                        Gesture::Tap { x, y } => Event::Tap { x, y },
+                        Gesture::Swipe { dx } => Event::Swipe { dx },
+                        Gesture::Scroll { forward } => Event::Scroll { forward },
+                    });
+                }
+            }
+        }
+        for (j, k) in keys.iter_mut().enumerate() {
+            if fds[keys_i + j].revents == 0 {
+                continue;
+            }
+            raw.clear();
+            k.read_events(&mut raw);
+            for e in &raw {
+                if e.kind != 1 {
+                    continue;
+                }
+                if e.code == KEY_POWER {
+                    // Sleep when the slider is released (what the stock reader
+                    // does); a press without a release within a second counts
+                    // too. The press that woke us is not a request to sleep.
+                    if last_wake.elapsed() < Duration::from_millis(1500) || last_power.elapsed() < Duration::from_secs(2) {
+                        log.line(&format!("power switch ignored (value {})", e.value));
+                    } else if e.value == 0 {
+                        sleep_now = true;
+                        last_power = Instant::now();
+                    } else {
+                        power_pressed = Some(Instant::now());
+                    }
+                } else {
+                    log.line(&format!("key code={} value={}", e.code, e.value));
+                }
+            }
+        }
+        if let (Some(i), Some(f)) = (fifo_i, &mut fifo) {
+            if fds[i].revents != 0 {
+                f.read_lines(&mut lines);
+            }
+        }
+        for l in lines.drain(..) {
+            log.line(&format!("status: {l}"));
+            // udev may replay the plug rule right after boot; only ignore it
+            // when the power supply definitely sees no cable.
+            let boot_replay = started.elapsed() < Duration::from_secs(8) && sys::usb_powered() == Some(false);
+            if l.starts_with("usb plug add") && usb == Usb::Idle && !boot_replay {
+                last_plug_prompt = Instant::now();
+                usb = Usb::Prompt { deadline: prompt_deadline() };
+                show_usb_prompt(&mut fb, usb_auto_s);
+            } else if l.starts_with("usb plug remove") && usb != Usb::Idle {
+                if usb == Usb::Storage {
+                    end_storage(&mut fb, &log, &usb_script_path, &base);
+                }
+                usb = Usb::Idle;
+                reader.redraw(&mut fb, waveform, &log);
+                need_prefetch = true;
+            }
+        }
+
+        if sleep_now && usb == Usb::Idle {
+            sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "power switch");
+            power_pressed = None;
+            last_wake = Instant::now();
+            last_power = Instant::now();
+            last_activity = Instant::now();
+            need_prefetch = true;
+            continue;
+        }
+
+        if events.is_empty() {
+            continue;
+        }
+        last_activity = Instant::now();
+        // Nothing may touch the partition while the host owns it, not even
+        // the first-boot confirmation file.
+        if usb == Usb::Storage {
+            continue;
+        }
+        if !confirmed && refresh_ok {
+            confirmed = true;
+            let _ = fs::write(&ok_path, "panel refresh and touch input confirmed\n");
+            let _ = fs::remove_file(base.join("attempts"));
+            log.mark_dirty();
+            log.line("install confirmed (ok file written)");
+        }
+
+        if let Usb::Prompt { .. } = usb {
+            for ev in &events {
+                if let Event::Tap { y, .. } = ev {
+                    if (*y as usize) < h / 2 {
+                        if export_storage(&mut reader, &mut fb, &log, &usb_script_path) {
+                            usb = Usb::Storage;
+                        } else {
+                            process::exit(EXIT_RESTART);
+                        }
+                    } else {
+                        log.line("usb declined: keep reading");
+                        usb = Usb::Idle;
+                        reader.redraw(&mut fb, waveform, &log);
+                        need_prefetch = true;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let mut redraw: Option<bool> = None;
+        for ev in events {
+            if let Some(full) = reader.handle(ev, &log) {
+                redraw = Some(redraw.unwrap_or(false) | full);
+            }
+        }
+        if let Some(full) = redraw {
+            let t = Instant::now();
+            let hit = reader.prefetched.as_ref().map(|(k, _)| *k == Reader::key(&reader.app)).unwrap_or(false);
+            match reader.frame() {
+                Ok(lum) => {
+                    let t_render = t.elapsed();
+                    fb.blit(&lum);
+                    let t_blit = t.elapsed() - t_render;
+                    if let Err(e) = fb.refresh(full, waveform) {
+                        log.line(&format!("refresh failed: {e}"));
+                    }
+                    log.line(&format!(
+                        "page {} {:?} render {:.1} ms{} blit {:.1} ms full={}",
+                        reader.app.page(),
+                        reader.app.state.settings.view,
+                        t_render.as_secs_f64() * 1e3,
+                        if hit { " (prefetched)" } else { "" },
+                        t_blit.as_secs_f64() * 1e3,
+                        full
+                    ));
+                }
+                Err(e) => log.line(&format!("render error: {e}")),
+            }
+            need_prefetch = reader.app.screen == Screen::Reading;
+        }
+    }
+}

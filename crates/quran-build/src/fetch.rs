@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::data::{self, DataDir};
 
-fn agent() -> ureq::Agent {
+pub(crate) fn agent() -> ureq::Agent {
     let cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(60)))
         .user_agent("quran-reader-build/0.1 (personal offline reader)")
@@ -33,7 +33,7 @@ fn get_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>> {
     bail!("GET {url} failed: {}", last_err.unwrap())
 }
 
-fn download_if_missing(agent: &ureq::Agent, url: &str, dest: &Path, what: &str) -> Result<bool> {
+pub(crate) fn download_if_missing(agent: &ureq::Agent, url: &str, dest: &Path, what: &str) -> Result<bool> {
     if dest.exists() && fs::metadata(dest)?.len() > 0 {
         return Ok(false);
     }

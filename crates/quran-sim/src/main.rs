@@ -23,7 +23,7 @@ use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use quran_core::app::{Action, App, Event, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
-use quran_core::output::{to_1bit, to_gray, ToneCurve};
+use quran_core::output::{finish, to_gray, ToneCurve};
 use quran_core::{Canvas, GlyphCache};
 use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
 
@@ -53,6 +53,9 @@ struct Cli {
     /// next, prev, menu, up, down, select, back, bookmark, 0-9), for testing.
     #[arg(long)]
     events: Option<String>,
+    /// Simulate the Kobo Mini panel (600×800) with its layout preset.
+    #[arg(long)]
+    kobo: bool,
 }
 
 /// Loads font files from the pack directory on demand (the device reads the
@@ -113,11 +116,7 @@ impl Sim {
             .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
         let faces = fonts.faces();
         app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
-        let lum = if self.app.state.settings.onebit {
-            to_1bit(&self.canvas, &self.curve, self.threshold)
-        } else {
-            to_gray(&self.canvas, &self.curve, 16)
-        };
+        let lum = finish(&mut self.canvas, &self.curve, self.app.state.settings.ink, self.app.state.settings.onebit, self.threshold);
         Ok((lum, t0.elapsed().as_secs_f64() * 1e3))
     }
 
@@ -191,7 +190,7 @@ fn main() -> Result<()> {
     if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
         state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
     }
-    let (w, h) = (480usize, 800usize);
+    let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
     let mut sim = Sim {
         idx_bytes,
         pages_bin,
@@ -204,6 +203,10 @@ fn main() -> Result<()> {
         curve: ToneCurve::default(),
         threshold: 110,
     };
+    if cli.kobo {
+        sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
+        sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false };
+    }
 
     if let Some(dir) = cli.demo_screens {
         fs::create_dir_all(&dir)?;
@@ -331,7 +334,7 @@ fn main() -> Result<()> {
             }
         }
 
-        // Mouse: press/release → tap or horizontal swipe.
+        // Mouse: press/release → tap, horizontal swipe or vertical scroll.
         let down = win.get_mouse_down(MouseButton::Left);
         let pos = win.get_mouse_pos(MouseMode::Clamp);
         match (down, drag_start, pos) {
@@ -339,8 +342,12 @@ fn main() -> Result<()> {
             (false, Some((sx, sy)), Some((x, y))) => {
                 drag_start = None;
                 let dx = x - sx;
-                let ev = if dx.abs() > 60.0 && (y - sy).abs() < 80.0 {
+                let dy = y - sy;
+                // Same thresholds as the Kobo frontend: width/8 and height/10.
+                let ev = if dx.abs() > (w / 8) as f32 && dy.abs() < dx.abs() {
                     Event::Swipe { dx: dx as i16 }
+                } else if dy.abs() > (h / 10) as f32 && dx.abs() < dy.abs() {
+                    Event::Scroll { forward: dy < 0.0 }
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
                 };

@@ -1,0 +1,171 @@
+# Kobo kiosk build
+
+The Kobo Mini (N705, firmware 3.19.5761, kernel 2.6.35, i.MX507 Cortex-A8,
+600×800 Pearl panel with 16 gray levels at 200 ppi) runs Midād as a kiosk:
+the device boots straight into the reader, the stock software never starts
+unless the reader fails or is disabled. Nothing is flashed: the device's own
+update mechanism (`.kobo/KoboRoot.tgz`) installs four files over the root
+file system, and the stock boot script is kept alongside for restore.
+
+Crate: `crates/quran-kobo` (binary `midad`). It drives `quran_core::app::App`
+exactly like the simulator and adds the platform: framebuffer + EPDC refresh
+(`fb.rs`), evdev touch and power switch (`input.rs`), suspend, config, log,
+power-supply sysfs and Kobo's hardware-status FIFO (`sys.rs`). The sleep
+screen shows a hadith from Sahih al-Bukhari, pre-shaped on the PC
+(`quran_core::hadith`, `quran-build hadith`).
+
+## Build
+
+Host prerequisites on Windows without admin rights: the `stable-x86_64-pc-windows-gnu`
+toolchain (`rustup toolchain install stable-x86_64-pc-windows-gnu`) and mingw-w64
+(`scoop install mingw`); the repo pins the GNU toolchain through a rustup
+override. The ARM build uses the linker bundled with Rust, so no cross
+toolchain is needed:
+
+```sh
+rustup target add armv7-unknown-linux-musleabihf
+cargo build --profile kiosk --target armv7-unknown-linux-musleabihf -p quran-kobo
+cargo run --release -p quran-build -- hadith --out out/pack --previews out/hadith
+python deploy/kobo/build_koboroot.py --official path/to/kobo-update-3.19.5761.zip
+```
+
+Outputs in `out/kobo/`:
+
+| File | Use |
+|---|---|
+| `KoboRoot.tgz` | update for a device already on firmware 3.19.5761 (350 KB) |
+| `full/` | official 3.19.5761 update with Midād folded in, plus its `manifest.md5sum` and `upgrade/` kernel folder: for a device on any older firmware, e.g. fresh from a factory reset (which puts the Mini back on 2.1.2) |
+| `restore-KoboRoot.tgz` | stock boot script only (back to the stock reader) |
+
+`.cargo/config.toml` sets `rust-lld`, static musl and `target-cpu=cortex-a8`.
+The `kiosk` profile is fat-LTO, one codegen unit, `panic = "abort"`, stripped:
+about 670 KB, no shared libraries. The official firmware zip comes from
+`download.kobobooks.com/firmwares/kobo3/january2016/kobo-update-3.19.5761.zip`.
+
+`quran-build hadith` downloads the Arabic text and English translation of
+Sahih al-Bukhari (fawazahmed0's hadith-api mirror of sunnah.com) and the
+Amiri typeface (SIL OFL), shapes every hadith with rustybuzz, breaks and
+justifies lines for the 600×800 screen, and writes `out/pack/hadith.bin`
+(about 5100 cards that fit on one screen, 20 MB) and `out/pack/hadith/`
+(font + license). The device reads one card from disk per sleep.
+
+## Install
+
+With the device mounted as a USB drive (volume `KOBOeReader`):
+
+1. Copy the pack: `out/pack/*` → `.adds/midad/quran/` (about 240 MB with the
+   hadith cards).
+2. Copy `deploy/kobo/midad.cfg` → `.adds/midad/midad.cfg` (all defaults
+   commented; keys documented inside).
+3. Device already on 3.19.5761: copy `out/kobo/KoboRoot.tgz` → `.kobo/KoboRoot.tgz`.
+   Any older firmware: copy everything inside `out/kobo/full/` into `.kobo/`
+   (`KoboRoot.tgz`, `manifest.md5sum`, `upgrade/`).
+4. Eject and unplug. The stock reader notices the file and reboots; the boot
+   script extracts it (a few minutes for the full package), reboots again,
+   and the device comes up in the reader. The first screen may take a moment
+   while fonts load.
+
+What the Midād part of the tarball contains:
+
+| Path on device | Purpose |
+|---|---|
+| `/usr/local/midad/midad` | the reader |
+| `/usr/local/midad/start.sh` | launcher: kills the boot animation, runs the reader, restarts it after a USB session, falls back to the stock reader otherwise |
+| `/etc/init.d/rcS` | stock boot script with one line changed: it starts `start.sh` instead of `nickel` |
+| `/etc/init.d/rcS.stock` | untouched original, for reference |
+
+## Using it
+
+- Tap zones and swipes as in the simulator: left third forward (reading is
+  right-to-left), right third back, middle opens the menu. In the menu,
+  settings and lists, tap the title band (marked `< BACK`) to return to the
+  page; on the go-to-page keypad tap outside the keypad. Long lists (surahs,
+  juz, bookmarks) page with a vertical or horizontal swipe, or the
+  `< PREV` / `NEXT >` footer.
+- Settings on this device: View (full / half page), Rendering (grayscale /
+  1-bit), Direction (swap the tap zones), Full refresh (every N turns),
+  Frame and Ink. Front light and warmth are not offered: the Mini has no
+  light.
+- Settings → Ink: `normal`, `dark` (default: steeper tone curve, the gray
+  edge pixels of every stroke go darker) or `bold` (dark plus a half-pixel
+  dilation of every stroke). The Pearl panel's black is a dark gray and its
+  white a light gray, so `dark` is the honest default there; `bold` is for
+  reading at arm's length. The base curve (`gamma`, `contrast` in
+  `midad.cfg`) sits under both.
+- Settings → Frame: `ornate` (default) draws a mushaf-style border, a
+  lozenge band with a heavy and a thin rule, and puts the juz, surah name and
+  page number in cartouches; `plain` is a double rule; `off` gives the text
+  the whole panel.
+- Power switch: slide once to sleep. The screen shows a hadith (Arabic with
+  the English translation and its reference) and stays on it, drawing no
+  power. Slide again to wake; the page comes back. Automatic sleep after
+  `idle_sleep_min` (default 10). Cards come in a fixed shuffled order that
+  continues across restarts (`.adds/midad/sleep.seq`). If the kernel refuses
+  to suspend (logged), the reader dozes on the card, ignores touch, retries
+  every 30 s and wakes on the switch.
+- USB cable: a prompt appears (from Kobo's udev hook, or from the battery
+  reporting a charger when that hook is missed). Tap the top half to connect
+  now, the bottom half to keep reading; after `usb_auto_s` seconds (default
+  20) it connects by itself. Connected means Kobo's own export script runs,
+  so the computer sees the usual `KOBOeReader` drive. On unplug the reader
+  re-mounts, and restarts itself (or exits so the launcher reboots the
+  device when a new `KoboRoot.tgz` or an empty `.adds/midad/reboot` was
+  dropped).
+- Every page turn is logged to `.adds/midad/midad.log` with render and blit
+  times, and each start logs the kernel, power supplies, input devices and
+  mounts. Expected on this CPU: render well under the 150 ms budget, panel
+  refresh (GC16) 400–600 ms.
+
+## Getting the drive back, whatever the reader does
+
+Plug the cable in, press the reset pinhole on the back with a paper clip,
+wait. The reader sees the cable at start-up, shows the USB prompt and
+connects by itself 20 s later, so the drive appears without any touch
+input. From there any file can be fixed or replaced. If the reader cannot
+even start, the launcher falls back to the stock reader, whose USB mode
+works as usual.
+
+While the drive is exported the reader writes nothing to it, and in normal
+use it flushes its writes within a couple of seconds, because a hard reset
+in the middle of a write can leave the FAT partition in a state the stock
+boot script's `dosfsck` cannot repair. That is what shows the factory-reset
+screen: the reset rewrites the root file system from the recovery partition
+(firmware 2.1.2 on this Mini) and wipes the user partition, so after one,
+install again with `out/kobo/full/` and copy the pack back.
+
+## Escape hatches and restore
+
+- Fresh-install safety net: until the reader has refreshed the panel and seen
+  a touch once (it then writes `.adds/midad/ok`), the launcher lets only two
+  unconfirmed boots in a row run the reader; the third boots the stock reader,
+  where USB works, so `midad.cfg` can be fixed or `disabled` created. Reboot
+  again to retry the reader.
+- `.adds/midad/disabled` (empty file): boot into the stock reader instead.
+- `.adds/midad/probe` (empty file): on next boot run a 30 s diagnostic first
+  (gray ramp, tap markers; raw touch/key events in `midad.log`). Use it to
+  verify the `touch=` mapping and `rotate=` setting.
+- If the reader exits for any reason the launcher starts the stock reader, so
+  the device never stays blank.
+- Restore the stock boot: copy `out/kobo/restore-KoboRoot.tgz` to
+  `.kobo/KoboRoot.tgz` (during any USB session) and unplug. The official
+  package restores everything.
+
+## Not done yet
+
+- Over-the-air updates: the reader could fetch `KoboRoot.tgz` and a new pack
+  from a small server (Railway) over Wi-Fi and drop them in place for the
+  next reboot. The device side needs the Wi-Fi module and `wpa_supplicant`
+  from the stock firmware brought up from `start.sh`; parked until the USB
+  path has proven stable.
+
+## Panel specifics handled
+
+- Framebuffer may be 8, 16 (RGB565) or 32 bpp and may report landscape with a
+  `rotate` field; `rotate=auto` tries the driver first and falls back to
+  software rotation (`cw`/`ccw` to force).
+- EPDC `MXCFB_SEND_UPDATE` in both the NTX (68-byte) and mainline (64-byte)
+  layouts; the first `EINVAL` switches to the second. `GC16` waveform, partial
+  for ordinary turns, full flash every `full_refresh_every` turns (app setting).
+- Touch coordinates are scaled from the reported axis ranges, then
+  `swapxy`/`mirrorx`/`mirrory` per `touch=` (default matches the Mini/Touch
+  generation as KOReader maps them).
