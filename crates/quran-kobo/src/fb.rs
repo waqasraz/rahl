@@ -345,6 +345,7 @@ impl Framebuffer {
         let fd = self.file.as_raw_fd();
         let region = Rect { top: 0, left: 0, width: self.var.xres, height: self.var.yres };
         let mode = if full { UPDATE_MODE_FULL } else { UPDATE_MODE_PARTIAL };
+        let mut v1 = UpdateV1 { region, waveform_mode: waveform, update_mode: mode, marker: self.marker, temp: TEMP_USE_AMBIENT, flags: 0, ..Default::default() };
         if self.ntx {
             let mut u = UpdateNtx { region, waveform_mode: waveform, update_mode: mode, marker: self.marker, temp: TEMP_USE_AMBIENT, flags: 0, ..Default::default() };
             match unsafe { ioctl(fd, MXCFB_SEND_UPDATE_NTX, &mut u) } {
@@ -352,12 +353,23 @@ impl Framebuffer {
                     self.pending = Some(self.marker);
                     return Ok(());
                 }
-                Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTTY)) => self.ntx = false,
+                // An unknown request number is ENOTTY on most drivers but
+                // EINVAL on Freescale's EPDC driver, and EINVAL is also what a
+                // bad argument gets. So try the mainline layout, but only
+                // switch to it for good if it actually works; otherwise report
+                // the original error and keep the NTX layout.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOTTY)) => {
+                    if unsafe { ioctl(fd, MXCFB_SEND_UPDATE_V1, &mut v1) }.is_ok() {
+                        self.ntx = false;
+                        self.pending = Some(self.marker);
+                        return Ok(());
+                    }
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
         }
-        let mut u = UpdateV1 { region, waveform_mode: waveform, update_mode: mode, marker: self.marker, temp: TEMP_USE_AMBIENT, flags: 0, ..Default::default() };
-        unsafe { ioctl(fd, MXCFB_SEND_UPDATE_V1, &mut u)? };
+        unsafe { ioctl(fd, MXCFB_SEND_UPDATE_V1, &mut v1)? };
         self.pending = Some(self.marker);
         Ok(())
     }

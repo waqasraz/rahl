@@ -138,6 +138,9 @@ def main():
                 if n == "KoboRoot.tgz" or n.endswith("/"):
                     continue
                 dest = os.path.join(full, *n.split("/"))
+                root = os.path.abspath(full)
+                if os.path.commonpath([root, os.path.abspath(dest)]) != root:
+                    sys.exit(f"{a.official} member escapes the output directory: {n}")
                 os.makedirs(os.path.dirname(dest), exist_ok=True)
                 with z.open(n) as src, open(dest, "wb") as dst:
                     shutil.copyfileobj(src, dst)
