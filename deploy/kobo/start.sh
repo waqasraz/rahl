@@ -35,6 +35,22 @@ panel() {
 	sleep 2
 }
 
+# Run "$@" for at most $1 seconds, then move on. A sync or unmount that
+# stalls on a stuck card must not keep the next reboot step from running;
+# a `wait` would block on such a child, so completion is a marker in tmpfs.
+bounded() {
+	T=$1
+	shift
+	M=/tmp/midad.done.$$
+	rm -f "$M"
+	( "$@" 2>/dev/null; touch "$M" ) &
+	while [ "$T" -gt 0 ] && [ ! -e "$M" ]; do
+		sleep 1
+		T=$((T - 1))
+	done
+	rm -f "$M"
+}
+
 # Reboot in steps. A plain `reboot` goes through init, which kills this
 # script before it does anything, so no fallback can follow it; and on this
 # kernel the device has sat black with the LED on until the switch was held.
@@ -44,10 +60,11 @@ panel() {
 reboot_device() {
 	if [ "$1" = clean ]; then
 		echo "launcher: reboot step 1: sync and unmount" >> "$LOG"
-		sync
+		bounded 15 sync
 		sleep 2
 		panel "REBOOT" "STEP 1: UNMOUNT"
-		umount /mnt/onboard 2>/dev/null || umount -l /mnt/onboard 2>/dev/null
+		bounded 10 umount /mnt/onboard
+		bounded 5 umount -l /mnt/onboard
 	fi
 	panel "REBOOT" "STEP 2: RESET" "IF STUCK: HOLD THE SWITCH"
 	reboot -f
