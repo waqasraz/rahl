@@ -47,7 +47,12 @@ Sahih al-Bukhari (fawazahmed0's hadith-api mirror of sunnah.com) and the
 Amiri typeface (SIL OFL), shapes every hadith with rustybuzz, breaks and
 justifies lines for the 600×800 screen, and writes `out/pack/hadith.bin`
 (about 5100 cards that fit on one screen, 20 MB) and `out/pack/hadith/`
-(font + license). The device reads one card from disk per sleep.
+(font + license). The device reads one card from disk per sleep. The
+mirror's English texts arrive without their final full stop and closing
+quote and without the space after the narrator's name; the build puts
+them back (`repair_english`), so a card that ends mid-sentence means a
+`hadith.bin` from before 2026-10-25: copy `out/pack/hadith.bin` to
+`.adds/midad/quran/` again.
 
 ## Install
 
