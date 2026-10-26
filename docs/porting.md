@@ -86,6 +86,15 @@ port must do. The core (`quran-core`) already handles the items marked
   (card index, card spans) are checked against the file size before any
   buffer is allocated; a corrupt file disables the feature instead of
   aborting the reader.
+- **Proof-read the data on the device, not in the JSON.** Every sleep
+  card's translation ended mid-sentence ("...when he promises") because
+  the hadith-api mirror drops the last full stop and closing quote of
+  each English text and the space after the narrator's colon; the Arabic
+  is intact. Nothing in the pipeline could notice: the words were all
+  there and the layout fitted. The build now repairs the endings, and
+  the previews written by `quran-build hadith` are the check. Any text
+  source for the X4 (translations, tafsir) deserves the same first look
+  at the ends of a few entries before it is baked into a pack.
 - **A freeze is not a crash, and the log must say where.** The Mini froze
   once after a page turn: the launcher logged no exit, so the process was
   alive and blocked, and the log ended on the `page 444` line with the
