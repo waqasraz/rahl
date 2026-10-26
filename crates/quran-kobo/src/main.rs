@@ -757,6 +757,32 @@ fn probe(mut fb: Framebuffer, touch: Option<Touch>, mut keys: Vec<Device>, log: 
     log.line("probe done");
 }
 
+/// Consecutive failures of one input device. A dead descriptor is expected
+/// after some resumes, so a reopen that then works for a minute does not
+/// count against the limit; only a device that keeps dying is given up.
+struct Flaky {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl Flaky {
+    const QUIET: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Flaky { count: 0, last: None }
+    }
+
+    /// Record a failure; returns how many in a row.
+    fn hit(&mut self) -> u32 {
+        if self.last.map(|t| t.elapsed() > Self::QUIET).unwrap_or(true) {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = Some(Instant::now());
+        self.count
+    }
+}
+
 /// Open the key devices: `auto` = every event device except the touch panel.
 fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<(String, Device)> {
     let paths: Vec<String> = if spec == "auto" {
@@ -879,8 +905,8 @@ fn main() {
     }
     let mut touch = touch;
     let mut keys = keys;
-    let mut touch_errors = 0u32;
-    let mut key_errors = 0u32;
+    let mut touch_errors = Flaky::new();
+    let mut key_errors: Vec<Flaky> = keys.iter().map(|_| Flaky::new()).collect();
 
     let mut fifo = match StatusFifo::open("/tmp/nickel-hardware-status") {
         Ok(f) => Some(f),
@@ -1024,9 +1050,9 @@ fn main() {
         if n > 0 {
             if let Some(i) = touch_i {
                 if fds[i].revents & POLL_BAD != 0 {
-                    touch_errors += 1;
-                    log.line(&format!("touch device error (revents {:#x}, {touch_errors}): reopening", fds[i].revents));
-                    touch = if touch_errors <= 5 {
+                    let count = touch_errors.hit();
+                    log.line(&format!("touch device error (revents {:#x}, {count} in a row): reopening", fds[i].revents));
+                    touch = if count <= 5 {
                         Touch::open(&touch_dev, touch_map, w, h).map_err(|e| log.line(&format!("touch device unavailable: {e}"))).ok()
                     } else {
                         log.line("touch device given up");
@@ -1036,23 +1062,29 @@ fn main() {
                     continue;
                 }
             }
-            let mut j = 0;
-            while j < keys.len() {
+            // Highest index first: a removal then leaves the lower indices,
+            // and their slots in `fds`, where they were.
+            let mut recovered = false;
+            for j in (0..keys.len()).rev() {
                 if fds[keys_i + j].revents & POLL_BAD != 0 {
-                    key_errors += 1;
-                    log.line(&format!("key device {} error (revents {:#x}, {key_errors}): reopening", key_paths[j], fds[keys_i + j].revents));
+                    let count = key_errors[j].hit();
+                    log.line(&format!("key device {} error (revents {:#x}, {count} in a row): reopening", key_paths[j], fds[keys_i + j].revents));
                     match Device::open(&key_paths[j]) {
-                        Ok(d) if key_errors <= 5 => keys[j] = d,
+                        Ok(d) if count <= 5 => keys[j] = d,
                         _ => {
                             log.line(&format!("key device {} dropped", key_paths[j]));
                             keys.remove(j);
                             key_paths.remove(j);
-                            continue;
+                            key_errors.remove(j);
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(200));
+                    recovered = true;
                 }
-                j += 1;
+            }
+            if recovered {
+                // The old `fds` no longer match the devices: poll again.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
             }
         }
         let mut sleep_now = false;

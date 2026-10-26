@@ -174,8 +174,10 @@ install again with `out/kobo/full/` and copy the pack back.
 - `.adds/midad/probe` (empty file): on next boot run a 30 s diagnostic first
   (gray ramp, tap markers; raw touch/key events in `midad.log`). Use it to
   verify the `touch=` mapping and `rotate=` setting.
-- If the reader exits for any reason the launcher starts the stock reader, so
-  the device never stays blank.
+- If the reader exits, the launcher restarts it after a USB session or a
+  watchdog restart (exit codes 11 and 13), reboots the device for an update
+  (12), and starts the stock reader for anything else, so the device never
+  stays blank.
 - Restore the stock boot: copy `out/kobo/restore-KoboRoot.tgz` to
   `.kobo/KoboRoot.tgz` (during any USB session) and unplug. The official
   package restores everything.
