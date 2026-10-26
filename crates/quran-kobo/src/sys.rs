@@ -315,7 +315,7 @@ pub fn diagnostics() -> Vec<String> {
     for (path, name) in input_devices() {
         out.push(format!("input {path}: {name}"));
     }
-    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status", "/dev/watchdog"] {
+    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status", "/dev/watchdog", "/proc/sysrq-trigger"] {
         out.push(format!("{f}: {}", if Path::new(f).exists() { "present" } else { "missing" }));
     }
     // Where (if anywhere) this kernel exposes the touch-panel command knob.

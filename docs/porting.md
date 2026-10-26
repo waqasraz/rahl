@@ -60,7 +60,10 @@ port must do. The core (`quran-core`) already handles the items marked
 - **Never reboot from inside the reader.** Rebooting with the framebuffer
   mapped and the input devices open hung the Kobo kernel with a black
   panel until a hard reset. The reader exits with a code and the launcher
-  reboots after it has gone, forcing it if the normal reboot stalls.
+  reboots after it has gone. That hung too (black panel, LED on, until the
+  switch was held), and a `reboot` through init kills the launcher before
+  any fallback runs, so the launcher now reboots in announced steps
+  (unmount, `reboot -f`, SysRq, power off) with each step on the panel.
 - **Show something while asleep.** The hadith card (`quran_core::hadith`)
   is pre-shaped on the PC and read one card at a time, so the sleep screen
   costs one file read and a glyph pass. Any device can use the same
@@ -202,6 +205,9 @@ port must do. The core (`quran-core`) already handles the items marked
 - The cause of the freeze after a page turn (2026-10-25, page 443 → 444,
   about 100 s after a run of aborted suspends): the watchdog build will
   name the step the next time it happens.
+- The reboot after a USB session with an update dropped leaves the Mini
+  black with the LED on until the power switch is held (2026-10-26); the
+  stepwise launcher reboot will show which step hangs.
 - Wi-Fi over-the-air updates (Railway server) for the Kobo; parked.
 - Mode B (reflow) rendering in a frontend.
 - X4 frontend itself: the ESP32-S3 build in its own `firmware/` workspace.

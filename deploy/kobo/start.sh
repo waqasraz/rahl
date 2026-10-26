@@ -29,6 +29,41 @@ uptime_s() {
 	cut -d' ' -f1 /proc/uptime | cut -d. -f1
 }
 
+# Show lines on the panel without waiting: the panel may be what is stuck.
+panel() {
+	"$BIN" message "$@" 2>/dev/null &
+	sleep 2
+}
+
+# Reboot in steps. A plain `reboot` goes through init, which kills this
+# script before it does anything, so no fallback can follow it; and on this
+# kernel the device has sat black with the LED on until the switch was held.
+# Each step is logged while the card is mounted and shown on the panel: the
+# panel keeps its last message through a kernel hang, so it names the step.
+# $1 = clean (unmount the card first) or forced (the card may be the hang).
+reboot_device() {
+	if [ "$1" = clean ]; then
+		echo "launcher: reboot step 1: sync and unmount" >> "$LOG"
+		sync
+		sleep 2
+		panel "REBOOT" "STEP 1: UNMOUNT"
+		umount /mnt/onboard 2>/dev/null || umount -l /mnt/onboard 2>/dev/null
+	fi
+	panel "REBOOT" "STEP 2: RESET" "IF STUCK: HOLD THE SWITCH"
+	reboot -f
+	sleep 15
+	panel "REBOOT" "STEP 2 FAILED" "STEP 3: SYSRQ RESET"
+	echo b > /proc/sysrq-trigger 2>/dev/null
+	sleep 10
+	panel "REBOOT" "STEP 3 FAILED" "STEP 4: POWER OFF" "SLIDE THE SWITCH TO START"
+	poweroff -f
+	sleep 30
+	panel "REBOOT" "ALL STEPS FAILED" "HOLD THE POWER SWITCH"
+	while :; do
+		sleep 3600
+	done
+}
+
 [ -e "$BASE/disabled" ] && stock
 [ -x "$BIN" ] || stock
 mkdir -p "$BASE"
@@ -70,8 +105,7 @@ fi
 # Watch the heartbeat while the reader runs. Two stale readings in a row
 # (10 s apart) are required: right after a resume the first reading can
 # predate the watchdog thread's next tick. The log line and the sync are
-# backgrounded because a card that is stuck would hold them for ever;
-# the forced reboot is the same thing as the reset pinhole, done sooner.
+# backgrounded because a card that is stuck would hold them for ever.
 monitor() {
 	START=$(uptime_s)
 	STALE=0
@@ -88,8 +122,7 @@ monitor() {
 		if [ "$STALE" -ge 2 ]; then
 			(echo "launcher: no heartbeat from midad for $((NOW - LAST)) s: rebooting" >> "$LOG"; sync) &
 			sleep 3
-			reboot -f
-			sleep 30
+			reboot_device forced
 		fi
 	done
 }
@@ -97,8 +130,7 @@ monitor() {
 # Exit codes: 11 = restart requested (after a USB storage session), 13 = the
 # watchdog restarted the reader, 12 = reboot the device (an update was
 # dropped; done here, after the reader has released the panel and input
-# devices, because rebooting from inside it hung the kernel); anything else
-# falls back to the stock reader.
+# devices); anything else falls back to the stock reader.
 QUICK=0
 while :; do
 	rm -f "$HB"
@@ -135,16 +167,9 @@ while :; do
 		RC=12
 	fi
 	if [ "$RC" = 12 ]; then
-		sync
-		sleep 1
-		reboot
-		sleep 20
-		echo "reboot did not happen in 20 s: forcing" >> "$LOG"
-		sync
-		reboot -f
-		sleep 30
+		reboot_device clean
 	fi
-	[ "$RC" = 11 ] || [ "$RC" = 12 ] || [ "$RC" = 13 ] || break
+	[ "$RC" = 11 ] || [ "$RC" = 13 ] || break
 done
 sync
 stock
