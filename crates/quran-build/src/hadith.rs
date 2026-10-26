@@ -220,12 +220,20 @@ fn repair_english(text: &str) -> String {
             }
         }
     }
+    if s.is_empty() {
+        return s;
+    }
     let unbalanced = s.matches('"').count() % 2 == 1;
-    let last = s.chars().last().unwrap_or(' ');
-    if !matches!(last, '.' | '?' | '!' | '"') {
+    // A balanced closing quote with no stop before it is also an ending
+    // the mirror ate; put the stop inside the quotation.
+    let ends_quote = !unbalanced && s.ends_with('"');
+    if ends_quote {
+        s.pop();
+    }
+    if !s.ends_with(['.', '?', '!']) {
         s.push('.');
     }
-    if unbalanced {
+    if unbalanced || ends_quote {
         s.push('"');
     }
     s
@@ -485,5 +493,7 @@ mod tests {
         assert_eq!(repair_english("He asked, \"Is it so?"), "He asked, \"Is it so?\"");
         assert_eq!(repair_english("Complete already."), "Complete already.");
         assert_eq!(repair_english("He said, \"Yes.\""), "He said, \"Yes.\"");
+        assert_eq!(repair_english("He said, \"Yes\""), "He said, \"Yes.\"");
+        assert_eq!(repair_english(""), "");
     }
 }
