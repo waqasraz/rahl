@@ -28,7 +28,7 @@ use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use quran_core::app::{Action, App, Event, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
-use quran_core::output::{to_1bit, to_gray, to_planes, tones_to_lum, ToneBands, ToneCurve};
+use quran_core::output::{to_1bit, to_gray, to_planes, tones_to_lum, Ink, ToneBands, ToneCurve};
 use quran_core::{Canvas, GlyphCache};
 use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
 
@@ -71,6 +71,9 @@ struct Cli {
     /// X4: tone-curve contrast.
     #[arg(long, default_value_t = 1.0)]
     x4_contrast: f32,
+    /// Simulate the Kobo Mini panel (600×800) with its layout preset.
+    #[arg(long)]
+    kobo: bool,
 }
 
 /// How grayscale mode is shown on the desktop.
@@ -162,15 +165,21 @@ impl Sim {
             .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
         let faces = fonts.faces();
         app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
+        // Ink setting (normal / dark / bold), as `output::finish` does on the device.
+        let ink = self.app.state.settings.ink;
+        if ink == Ink::Bold {
+            self.canvas.embolden();
+        }
+        let curve = self.curve.with_ink(ink);
         self.last_base = None;
         let lum = if self.app.state.settings.onebit {
-            to_1bit(&self.canvas, &self.curve, self.threshold)
+            to_1bit(&self.canvas, &curve, self.threshold)
         } else if self.preview == Preview::Ideal {
-            to_gray(&self.canvas, &self.curve, 16)
+            to_gray(&self.canvas, &curve, 16)
         } else {
             // Go through the real panel buffers so the preview shows exactly
             // what the device would receive.
-            let planes = to_planes(&self.canvas, &self.x4_curve, &self.bands);
+            let planes = to_planes(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands);
             let base = planes.base_lum();
             if self.preview == Preview::X4Base {
                 base
@@ -252,7 +261,7 @@ fn main() -> Result<()> {
     if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
         state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
     }
-    let (w, h) = (480usize, 800usize);
+    let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
     let mut sim = Sim {
         idx_bytes,
         pages_bin,
@@ -269,6 +278,10 @@ fn main() -> Result<()> {
         bands: ToneBands::from_gray_start(cli.gray_start),
         last_base: None,
     };
+    if cli.kobo {
+        sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
+        sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false };
+    }
 
     if let Some(dir) = cli.demo_screens {
         fs::create_dir_all(&dir)?;
@@ -436,7 +449,7 @@ fn main() -> Result<()> {
             }
         }
 
-        // Mouse: press/release → tap or horizontal swipe.
+        // Mouse: press/release → tap, horizontal swipe or vertical scroll.
         let down = win.get_mouse_down(MouseButton::Left);
         let pos = win.get_mouse_pos(MouseMode::Clamp);
         match (down, drag_start, pos) {
@@ -444,8 +457,12 @@ fn main() -> Result<()> {
             (false, Some((sx, sy)), Some((x, y))) => {
                 drag_start = None;
                 let dx = x - sx;
-                let ev = if dx.abs() > 60.0 && (y - sy).abs() < 80.0 {
+                let dy = y - sy;
+                // Same thresholds as the Kobo frontend: width/8 and height/10.
+                let ev = if dx.abs() > (w / 8) as f32 && dy.abs() < dx.abs() {
                     Event::Swipe { dx: dx as i16 }
+                } else if dy.abs() > (h / 10) as f32 && dx.abs() < dy.abs() {
+                    Event::Scroll { forward: dy < 0.0 }
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
                 };

@@ -5,6 +5,7 @@ members = [
     "crates/quran-core",
     "crates/quran-build",
     "crates/quran-sim",
+    "crates/quran-kobo",
 ]
 # firmware/ has its own toolchain and workspace.
 exclude = ["firmware"]
@@ -32,3 +33,14 @@ minifb = "0.29"
 [profile.release]
 opt-level = 3
 debug = 1
+
+# Device build: smallest, fastest binary; a panic ends the process and the
+# boot wrapper falls back to the stock reader.
+[profile.kiosk]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true

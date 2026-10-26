@@ -4,6 +4,7 @@
 //! quran-build fetch  --pages 1-3            # download data + fonts into data/
 //! quran-build build  --pages 1-3 --out out/pack
 //! quran-build verify --pack out/pack --out out/verify
+//! quran-build hadith --out out/pack --previews out/hadith     # sleep-screen cards
 //! quran-build dump-shaping --pages 1-3 --out out/shaping.json   # for tools/verify_hb.py
 //! quran-build audit  --pack out/pack_all --out out/audit       # completeness + rendering checks
 //! ```
@@ -13,6 +14,7 @@ mod build;
 mod data;
 mod dump;
 mod fetch;
+mod hadith;
 mod shape;
 mod verify;
 
@@ -72,6 +74,18 @@ enum Cmd {
         #[arg(long, default_value_t = 110)]
         onebit_threshold: u8,
     },
+    /// Build the sleep-screen cards (Sahih al-Bukhari) next to the pack.
+    Hadith {
+        /// Pack directory to write `hadith.bin` and `hadith/` into.
+        #[arg(long, default_value = "out/pack")]
+        out: PathBuf,
+        /// Also render a few cards to PNG in this directory.
+        #[arg(long)]
+        previews: Option<PathBuf>,
+        /// Stop after this many cards (0 = all that fit).
+        #[arg(long, default_value_t = 0)]
+        max: usize,
+    },
     /// Dump rustybuzz shaping results as JSON for `tools/verify_hb.py`.
     DumpShaping {
         #[arg(long, default_value = "1-3")]
@@ -91,6 +105,7 @@ fn main() -> Result<()> {
             verify::run(&pack, &out, pages.as_deref())
         }
         Cmd::Audit { pack, out, onebit_threshold } => audit::run(&cli.data, &pack, &out, onebit_threshold),
+        Cmd::Hadith { out, previews, max } => hadith::run(&cli.data, &out, previews.as_deref(), max),
         Cmd::DumpShaping { pages, out } => dump::run(&cli.data, &parse_pages(&pages)?, &out),
     }
 }
