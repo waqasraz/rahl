@@ -21,7 +21,29 @@ impl Default for ToneCurve {
     }
 }
 
+/// User-facing stroke weight. E-ink panels, Pearl especially, show the
+/// anti-aliased edge of a stroke as a visibly lighter gray, so a page that
+/// is correct on an LCD reads as thin on paper-like contrast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    Normal,
+    /// Steeper tone curve: edge pixels darken, stems stay the same width.
+    Dark,
+    /// Dark plus a half-pixel dilation of every stroke.
+    Bold,
+}
+
 impl ToneCurve {
+    /// The curve to use for a given ink setting, derived from the base
+    /// (device) curve.
+    pub fn with_ink(self, ink: Ink) -> ToneCurve {
+        match ink {
+            Ink::Normal => self,
+            Ink::Dark => ToneCurve { gamma: self.gamma * 0.7, contrast: self.contrast * 1.25 },
+            Ink::Bold => ToneCurve { gamma: self.gamma * 0.6, contrast: self.contrast * 1.4 },
+        }
+    }
+
     /// Build a 256-entry lookup from coverage to ink amount (0..=255).
     pub fn lut(&self) -> [u8; 256] {
         let mut lut = [0u8; 256];
@@ -48,6 +70,20 @@ pub fn to_gray(canvas: &Canvas, curve: &ToneCurve, levels: u16) -> Vec<u8> {
             (q.min(levels - 1) as f32 * step + 0.5) as u8
         })
         .collect()
+}
+
+/// Coverage → luminance for a screen: ink weight, then 16-level gray or a
+/// 1-bit threshold. `Ink::Bold` dilates the canvas in place first.
+pub fn finish(canvas: &mut Canvas, base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> Vec<u8> {
+    if ink == Ink::Bold {
+        canvas.embolden();
+    }
+    let curve = base.with_ink(ink);
+    if onebit {
+        to_1bit(canvas, &curve, threshold)
+    } else {
+        to_gray(canvas, &curve, 16)
+    }
 }
 
 /// 1-bit threshold path (no dithering on text). `threshold` is the minimum

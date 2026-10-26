@@ -14,6 +14,8 @@ use crate::cache::GlyphCache;
 use crate::canvas::Canvas;
 use crate::fonts::FontSource;
 use crate::layout::{layout_page, LayoutConfig, LayoutError};
+use crate::ornament::Frame;
+use crate::output::Ink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -41,6 +43,10 @@ pub struct Settings {
     pub warmth: u8,
     /// Mode B font size in pixels per em.
     pub reflow_em_px: u8,
+    /// Decorative page frame like a printed mushaf's.
+    pub frame: Frame,
+    /// Stroke weight on the panel.
+    pub ink: Ink,
 }
 
 impl Default for Settings {
@@ -54,6 +60,8 @@ impl Default for Settings {
             brightness: 0,
             warmth: 50,
             reflow_em_px: 34,
+            frame: Frame::Ornate,
+            ink: Ink::Dark,
         }
     }
 }
@@ -91,6 +99,8 @@ impl Persisted {
         let _ = writeln!(out, "brightness={}", s.brightness);
         let _ = writeln!(out, "warmth={}", s.warmth);
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
+        let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
+        let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
         out
     }
 
@@ -117,6 +127,8 @@ impl Persisted {
                 "brightness" => p.settings.brightness = num.map(|n| n.min(100) as u8).unwrap_or(0),
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
+                "frame" => p.settings.frame = match v { "off" => Frame::Off, "plain" => Frame::Plain, _ => Frame::Ornate },
+                "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
                 _ => {}
             }
         }
@@ -143,6 +155,8 @@ pub enum Event {
     Tap { x: u16, y: u16 },
     /// Horizontal swipe: `dx < 0` means leftwards.
     Swipe { dx: i16 },
+    /// Vertical swipe; `forward` = the finger moved up (reveal what follows).
+    Scroll { forward: bool },
 }
 
 /// What the platform must do after an event.
@@ -167,7 +181,47 @@ pub enum Screen {
 }
 
 const MENU_ITEMS: [&str; 6] = ["Go to page", "Surah", "Juz", "Bookmarks", "Settings", "Toggle bookmark"];
-const SETTINGS_ITEMS: [&str; 7] = ["View", "Mode", "Rendering", "Direction", "Full refresh", "Front light", "Warmth"];
+/// What the device can do; settings that need a missing capability are not
+/// shown (a setting that does nothing is worse than no setting).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Caps {
+    /// Front light with brightness / warmth control.
+    pub frontlight: bool,
+    /// Mode B (reflowed ayah runs) is rendered by this build.
+    pub reflow: bool,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        // The X4 has a front light; reflow rendering is not wired up yet.
+        Caps { frontlight: true, reflow: false }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SettingId {
+    View,
+    Mode,
+    Rendering,
+    Direction,
+    FullRefresh,
+    FrontLight,
+    Warmth,
+    Frame,
+    Ink,
+}
+
+const SETTINGS_ALL: [(SettingId, &str); 9] = [
+    (SettingId::View, "View"),
+    (SettingId::Mode, "Mode"),
+    (SettingId::Rendering, "Rendering"),
+    (SettingId::Direction, "Direction"),
+    (SettingId::FullRefresh, "Full refresh"),
+    (SettingId::FrontLight, "Front light"),
+    (SettingId::Warmth, "Warmth"),
+    (SettingId::Frame, "Frame"),
+    (SettingId::Ink, "Ink"),
+];
 const UI_ZOOM: u32 = 3;
 const ROWS: u16 = 14;
 
@@ -177,11 +231,29 @@ pub struct App {
     pub turns_since_full: u8,
     /// Layout config template (margins, frame…); `view` is applied on top.
     pub cfg: LayoutConfig,
+    pub caps: Caps,
 }
 
 impl App {
     pub fn new(state: Persisted) -> Self {
-        App { state, screen: Screen::Reading, turns_since_full: 0, cfg: LayoutConfig::x4_full() }
+        App { state, screen: Screen::Reading, turns_since_full: 0, cfg: LayoutConfig::x4_full(), caps: Caps::default() }
+    }
+
+    /// The settings this device shows, in order.
+    fn settings(&self) -> Vec<(SettingId, &'static str)> {
+        SETTINGS_ALL
+            .iter()
+            .copied()
+            .filter(|(id, _)| match id {
+                SettingId::FrontLight | SettingId::Warmth => self.caps.frontlight,
+                SettingId::Mode => self.caps.reflow,
+                _ => true,
+            })
+            .collect()
+    }
+
+    fn settings_len(&self) -> u8 {
+        self.settings().len() as u8
     }
 
     pub fn page(&self) -> u16 {
@@ -190,6 +262,20 @@ impl App {
 
     pub fn layout_config(&self) -> LayoutConfig {
         let mut c = self.cfg;
+        // The decorative frame needs room outside the text and the header /
+        // footer bands.
+        let frame = self.state.settings.frame;
+        let m = frame.metrics(c.width);
+        c.margin_left = c.margin_left.max(m.side);
+        c.margin_right = c.margin_right.max(m.side);
+        c.margin_top = c.margin_top.max(m.top);
+        c.margin_bottom = c.margin_bottom.max(m.bottom);
+        if frame.band(c.width).is_some() {
+            // The running header and the page number sit in the ornament
+            // band, as in the printed mushaf, so the text gets their rows.
+            c.header_h = 0;
+            c.footer_h = 0;
+        }
         match self.state.settings.view {
             View::Full => {}
             View::TopHalf => {
@@ -319,14 +405,12 @@ impl App {
                         self.screen = Screen::Menu { cursor: row as u8 };
                         self.activate_menu(row as u8, idx)
                     } else {
-                        Action::None
+                        // Title band or empty space: back to the page.
+                        self.back_to_reading()
                     }
                 }
                 Event::Select => self.activate_menu(cursor, idx),
-                Event::Back | Event::Menu => {
-                    self.screen = Screen::Reading;
-                    Action::Redraw { full: true }
-                }
+                Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
                 Event::Digit(d) => {
                     let mut digits = String::new();
                     let _ = write!(digits, "{d}");
@@ -369,6 +453,9 @@ impl App {
                         Action::Redraw { full: false }
                     }
                 }
+                // A tap outside the keypad (the platform maps keypad taps to
+                // digits / select / back first) or a swipe leaves the screen.
+                Event::Tap { .. } | Event::Swipe { .. } => self.back_to_reading(),
                 _ => Action::None,
             },
             Screen::SurahList { cursor } => self.handle_list(ev, cursor, idx.surah_count(), |app, i| {
@@ -388,30 +475,35 @@ impl App {
             }
             Screen::Settings { cursor } => match ev {
                 Event::Up | Event::Prev => {
-                    self.screen = Screen::Settings { cursor: (cursor + SETTINGS_ITEMS.len() as u8 - 1) % SETTINGS_ITEMS.len() as u8 };
+                    let n = self.settings_len();
+                    self.screen = Screen::Settings { cursor: (cursor + n - 1) % n };
                     Action::Redraw { full: false }
                 }
                 Event::Down | Event::Next => {
-                    self.screen = Screen::Settings { cursor: (cursor + 1) % SETTINGS_ITEMS.len() as u8 };
+                    let n = self.settings_len();
+                    self.screen = Screen::Settings { cursor: (cursor + 1) % n };
                     Action::Redraw { full: false }
                 }
                 Event::Tap { y, .. } => {
                     let row = self.row_at(y);
-                    if row < SETTINGS_ITEMS.len() as u16 {
+                    if row < self.settings_len() as u16 {
                         self.screen = Screen::Settings { cursor: row as u8 };
                         self.cycle_setting(row as u8)
                     } else {
-                        Action::None
+                        self.back_to_reading()
                     }
                 }
                 Event::Select => self.cycle_setting(cursor),
-                Event::Back | Event::Menu => {
-                    self.screen = Screen::Reading;
-                    Action::Redraw { full: true }
-                }
+                Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
                 _ => Action::None,
             },
         }
+    }
+
+    /// Leave any navigation screen for the page with a clean full refresh.
+    fn back_to_reading(&mut self) -> Action {
+        self.screen = Screen::Reading;
+        Action::Redraw { full: true }
     }
 
     fn jump(&mut self, page: u16) -> Action {
@@ -433,9 +525,8 @@ impl App {
         mk: impl Fn(u16) -> Screen,
     ) -> Action {
         if len == 0 {
-            if matches!(ev, Event::Back | Event::Menu | Event::Select) {
-                self.screen = Screen::Reading;
-                return Action::Redraw { full: true };
+            if matches!(ev, Event::Back | Event::Menu | Event::Select | Event::Tap { .. } | Event::Swipe { .. }) {
+                return self.back_to_reading();
             }
             return Action::None;
         }
@@ -448,27 +539,39 @@ impl App {
                 self.screen = mk((cursor + 1) % len);
                 Action::Redraw { full: false }
             }
+            // Page through the list: horizontal or vertical swipe, or the
+            // footer band (left half = previous page, right half = next).
             Event::Swipe { dx } => {
-                // Page through the list.
-                let c = if dx < 0 { (cursor + ROWS).min(len - 1) } else { cursor.saturating_sub(ROWS) };
-                self.screen = mk(c);
+                self.screen = mk(list_page(cursor, len, dx < 0));
                 Action::Redraw { full: false }
             }
-            Event::Tap { y, .. } => {
+            Event::Scroll { forward } => {
+                self.screen = mk(list_page(cursor, len, forward));
+                Action::Redraw { full: false }
+            }
+            Event::Tap { x, y } => {
                 let first = cursor - cursor % ROWS;
                 let row = self.row_at(y);
-                let i = first + row;
-                if row < ROWS && i < len {
+                if row == u16::MAX {
+                    // Title band.
+                    return self.back_to_reading();
+                }
+                if row >= ROWS {
+                    if len <= ROWS {
+                        return Action::None;
+                    }
+                    self.screen = mk(list_page(cursor, len, x >= self.cfg.width as u16 / 2));
+                    return Action::Redraw { full: false };
+                }
+                let i = first.saturating_add(row);
+                if i < len {
                     activate(self, i)
                 } else {
                     Action::None
                 }
             }
             Event::Select => activate(self, cursor),
-            Event::Back | Event::Menu => {
-                self.screen = Screen::Reading;
-                Action::Redraw { full: true }
-            }
+            Event::Back | Event::Menu => self.back_to_reading(),
             Event::Digit(d) => {
                 let mut digits = String::new();
                 let _ = write!(digits, "{d}");
@@ -503,16 +606,18 @@ impl App {
     }
 
     fn cycle_setting(&mut self, item: u8) -> Action {
+        let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
         let s = &mut self.state.settings;
-        match item {
-            0 => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
-            1 => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
-            2 => s.onebit = !s.onebit,
-            3 => s.swap_direction = !s.swap_direction,
-            4 => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
-            5 => s.brightness = (s.brightness + 20) % 120,
-            6 => s.warmth = (s.warmth + 25) % 125,
-            _ => {}
+        match id {
+            SettingId::View => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
+            SettingId::Mode => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
+            SettingId::Rendering => s.onebit = !s.onebit,
+            SettingId::Direction => s.swap_direction = !s.swap_direction,
+            SettingId::FullRefresh => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
+            SettingId::FrontLight => s.brightness = (s.brightness + 20) % 120,
+            SettingId::Warmth => s.warmth = (s.warmth + 25) % 125,
+            SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
+            SettingId::Ink => s.ink = match s.ink { Ink::Normal => Ink::Dark, Ink::Dark => Ink::Bold, Ink::Bold => Ink::Normal },
         }
         Action::Save
     }
@@ -523,8 +628,9 @@ impl App {
         if r < 0.0 { u16::MAX } else { r as u16 }
     }
 
+    /// Title band (1.2 rows), ROWS rows, and a footer row for list paging.
     fn row_h(&self) -> f32 {
-        (self.cfg.height - self.cfg.margin_top - self.cfg.margin_bottom) as f32 / (ROWS as f32 + 1.2)
+        (self.cfg.height - self.cfg.margin_top - self.cfg.margin_bottom) as f32 / (ROWS as f32 + 2.2)
     }
 
     // ----------------------------------------------------------------- render
@@ -542,6 +648,8 @@ impl App {
         match &self.screen {
             Screen::Reading => {
                 let cfg = self.layout_config();
+                let frame = self.state.settings.frame;
+                frame.draw(canvas, cfg.width, cfg.height);
                 if let Some(pd) = page {
                     let layout = layout_page(pd, fonts, &cfg)?;
                     layout.draw_cached(fonts, canvas, cache);
@@ -553,9 +661,19 @@ impl App {
                     canvas.fill_rect(x, 0, 10, 22, 255);
                     canvas.fill_rect(x + 3, 14, 4, 6, 0);
                 }
-                // Page number centred in the footer band.
-                let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
-                self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
+                // Page number: centred in the footer band, or in a cartouche
+                // cut into the bottom ornament band when the page is framed.
+                if let Some((gap, band)) = frame.band(cfg.width) {
+                    let (cw, ch) = (band * 3, band + 6);
+                    let cx = cfg.width as i32 / 2;
+                    let cy = cfg.height as i32 - gap - band / 2;
+                    canvas.fill_rect(cx - cw / 2, cy - ch / 2, cw, ch, 0);
+                    canvas.stroke_rounded_rect(cx - cw / 2, cy - ch / 2, cw, ch, ch / 2, 2, 255);
+                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cx as f32, cy as f32 + 6.0, 16.0, 1);
+                } else {
+                    let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
+                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
+                }
             }
             Screen::Menu { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -597,6 +715,7 @@ impl App {
                     ui.row(r, i == *cursor);
                     ui.surah_row(r, s.name_glyph, s.id as u32, s.first_page as u32);
                 }
+                ui.footer(first, idx.surah_count());
             }
             Screen::JuzList { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -615,6 +734,7 @@ impl App {
                     let _ = write!(value, "page {}", j.first_page);
                     ui.label_row(r, &label, Some(&value));
                 }
+                ui.footer(first, idx.juz_count());
             }
             Screen::Bookmarks { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -634,6 +754,7 @@ impl App {
                     ui.row(r, i == *cursor);
                     ui.surah_row(r, name_glyph, i as u32 + 1, page as u32);
                 }
+                ui.footer(first, self.state.bookmarks.len() as u16);
             }
             Screen::Settings { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -645,18 +766,22 @@ impl App {
                 let _ = write!(bright, "{}%", s.brightness);
                 let mut warm = String::new();
                 let _ = write!(warm, "{}%", s.warmth);
-                let values: [&str; 7] = [
-                    match s.view { View::Full => "full page", _ => "half page" },
-                    match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
-                    if s.onebit { "1-bit" } else { "grayscale" },
-                    if s.swap_direction { "swapped" } else { "normal" },
-                    &every,
-                    &bright,
-                    &warm,
-                ];
-                for (i, (label, v)) in SETTINGS_ITEMS.iter().zip(values).enumerate() {
+                let value = |id: SettingId| -> &str {
+                    match id {
+                        SettingId::View => match s.view { View::Full => "full page", _ => "half page" },
+                        SettingId::Mode => match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
+                        SettingId::Rendering => if s.onebit { "1-bit" } else { "grayscale" },
+                        SettingId::Direction => if s.swap_direction { "swapped" } else { "normal" },
+                        SettingId::FullRefresh => &every,
+                        SettingId::FrontLight => &bright,
+                        SettingId::Warmth => &warm,
+                        SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
+                        SettingId::Ink => match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" },
+                    }
+                };
+                for (i, (id, label)) in self.settings().into_iter().enumerate() {
                     ui.row(i as u16, i as u8 == *cursor);
-                    ui.label_row(i as u16, label, Some(v));
+                    ui.label_row(i as u16, label, Some(value(id)));
                 }
             }
         }
@@ -673,34 +798,63 @@ impl App {
         let juz = (1..=idx.juz_count()).rev().find(|&j| idx.juz(j).map(|r| r.first_ayah <= first_ayah).unwrap_or(false)).unwrap_or(1);
         let zoom = 2;
         let text_h = 7 * zoom as i32;
-        let band_top = cfg.margin_top as i32;
-        let band_h = cfg.header_h as i32;
+        let frame = self.state.settings.frame;
+        // In the ornate frame the header sits in the top ornament band (surah
+        // on the left, juz on the right, each in a cartouche that interrupts
+        // the ornament); otherwise in the header band above the text.
+        let band = frame.band(cfg.width);
+        let (band_top, band_h) = match band {
+            Some((gap, b)) => (gap - 3, b + 6),
+            None => (cfg.margin_top as i32, cfg.header_h as i32),
+        };
         let ty = band_top + (band_h - text_h) / 2 - 2;
         let left = cfg.margin_left as i32;
         let right = (cfg.width - cfg.margin_right) as i32;
-
-        let mut juz_label = String::new();
-        let _ = write!(juz_label, "Juz {juz}");
-        crate::uifont::draw_text(canvas, &juz_label, left, ty, zoom, 255);
+        let cartouche = |canvas: &mut Canvas, x0: i32, x1: i32| {
+            canvas.fill_rect(x0 - 10, band_top, x1 - x0 + 20, band_h, 0);
+            canvas.stroke_rounded_rect(x0 - 10, band_top, x1 - x0 + 20, band_h, band_h / 2, 2, 255);
+        };
 
         let Ok(s) = idx.surah(surah) else { return };
-        let mut pen = right;
-        if let Some(face) = fonts.face(quran_pack::FONT_ID_SURAH_NAMES) {
-            if s.name_glyph != 0 {
-                let gid = GlyphId(s.name_glyph);
-                let (ink_h, y_mid) = face
-                    .glyph_bounding_box(gid)
-                    .map(|b| ((b.y_max - b.y_min) as f32, (b.y_max + b.y_min) as f32 / 2.0))
-                    .unwrap_or((face.units_per_em() as f32, 0.0));
-                let scale = (band_h as f32 - 8.0) / ink_h;
-                let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
-                let y = band_top as f32 + band_h as f32 / 2.0 - 2.0 + y_mid * scale;
+        let mut juz_label = String::new();
+        let _ = write!(juz_label, "Juz {juz}");
+        let juz_w = crate::uifont::text_width(&juz_label, zoom) as i32;
+        let name_w = crate::uifont::text_width(&s.name, zoom) as i32;
+        // Calligraphic surah name glyph: size, advance and vertical placement.
+        let glyph = fonts.face(quran_pack::FONT_ID_SURAH_NAMES).filter(|_| s.name_glyph != 0).map(|face| {
+            let gid = GlyphId(s.name_glyph);
+            let (ink_h, y_mid) = face
+                .glyph_bounding_box(gid)
+                .map(|b| ((b.y_max - b.y_min) as f32, (b.y_max + b.y_min) as f32 / 2.0))
+                .unwrap_or((face.units_per_em() as f32, 0.0));
+            let scale = (band_h as f32 - 10.0) / ink_h;
+            let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
+            let y = band_top as f32 + band_h as f32 / 2.0 - 2.0 + y_mid * scale;
+            (face, scale, adv, y)
+        });
+        let glyph_w = glyph.as_ref().map(|g| g.2 as i32 + 10).unwrap_or(0);
+
+        if band.is_some() {
+            // Surah (Latin name, then the glyph) on the left; juz on the right.
+            let x0 = left + 6;
+            let x1 = x0 + name_w + glyph_w;
+            cartouche(canvas, x0, x1);
+            crate::uifont::draw_text(canvas, &s.name, x0, ty, zoom, 255);
+            if let Some((face, scale, _adv, y)) = glyph {
+                cache.draw(canvas, face, quran_pack::FONT_ID_SURAH_NAMES, s.name_glyph, scale, (x0 + name_w + 10) as f32, y);
+            }
+            let jx = right - 6 - juz_w;
+            cartouche(canvas, jx, jx + juz_w);
+            crate::uifont::draw_text(canvas, &juz_label, jx, ty, zoom, 255);
+        } else {
+            crate::uifont::draw_text(canvas, &juz_label, left, ty, zoom, 255);
+            let mut pen = right;
+            if let Some((face, scale, adv, y)) = glyph {
                 cache.draw(canvas, face, quran_pack::FONT_ID_SURAH_NAMES, s.name_glyph, scale, pen as f32 - adv, y);
                 pen -= adv as i32 + 10;
             }
+            crate::uifont::draw_text(canvas, &s.name, pen - name_w, ty, zoom, 255);
         }
-        let w = crate::uifont::text_width(&s.name, zoom) as i32;
-        crate::uifont::draw_text(canvas, &s.name, pen - w, ty, zoom, 255);
     }
 
     /// Draw a decimal number using the HAFS font's Latin digits. `align`:
@@ -732,6 +886,18 @@ impl App {
     }
 }
 
+/// First index of the previous / next page of a list, wrapping around.
+fn list_page(cursor: u16, len: u16, forward: bool) -> u16 {
+    let first = cursor - cursor % ROWS;
+    if forward {
+        if first + ROWS < len { first + ROWS } else { 0 }
+    } else if first == 0 {
+        (len - 1) - (len - 1) % ROWS
+    } else {
+        first - ROWS
+    }
+}
+
 /// Small helper for list screens.
 struct Ui<'a> {
     app: &'a App,
@@ -753,6 +919,9 @@ impl<'a> Ui<'a> {
         let cx = self.app.cfg.width as i32 / 2;
         let y = (self.top - self.row_h * 0.85) as i32;
         crate::uifont::draw_text_centered(self.canvas, text, cx, y, UI_ZOOM, 255);
+        // Tapping anywhere in this band goes back (touch-only devices).
+        let small = UI_ZOOM - 1;
+        crate::uifont::draw_text(self.canvas, "< BACK", self.app.cfg.margin_left as i32 + 14, y + (7 * (UI_ZOOM - small)) as i32 / 2, small, 200);
         self.canvas.fill_rect(self.app.cfg.margin_left as i32, (self.top - 2.0) as i32, (self.app.cfg.width - self.app.cfg.margin_left - self.app.cfg.margin_right) as i32, 2, 255);
     }
 
@@ -765,6 +934,25 @@ impl<'a> Ui<'a> {
             let vw = crate::uifont::text_width(v, UI_ZOOM) as i32;
             crate::uifont::draw_text(self.canvas, v, x + w - 14 - vw, ty, UI_ZOOM, 255);
         }
+    }
+
+    /// Paging controls under the rows, only when the list has more than one page.
+    fn footer(&mut self, first: u16, len: u16) {
+        if len <= ROWS {
+            return;
+        }
+        let (x, y, w, h) = self.row_rect(ROWS);
+        let small = UI_ZOOM - 1;
+        let ty = y + h / 2 - (7 * small as i32) / 2;
+        self.canvas.fill_rect(x, y - 2, w, 1, 255);
+        crate::uifont::draw_text(self.canvas, "< PREV", x + 14, ty, small, 255);
+        let next = "NEXT >";
+        let nw = crate::uifont::text_width(next, small) as i32;
+        crate::uifont::draw_text(self.canvas, next, x + w - 14 - nw, ty, small, 255);
+        let pages = len.div_ceil(ROWS);
+        let mut mid = String::new();
+        let _ = write!(mid, "{} OF {}", first / ROWS + 1, pages);
+        crate::uifont::draw_text_centered(self.canvas, &mid, x + w / 2, ty, small, 200);
     }
 
     fn row_rect(&self, r: u16) -> (i32, i32, i32, i32) {
