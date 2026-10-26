@@ -271,6 +271,43 @@ pub fn usb_powered() -> Option<bool> {
     seen.then_some(powered)
 }
 
+/// Interrupt counts from `/proc/interrupts`: (irq and label, total). Taken
+/// before and after a suspend, the difference names the line that woke
+/// the device, which this kernel does not print.
+pub fn interrupts() -> Vec<(String, u64)> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let Ok(text) = fs::read_to_string("/proc/interrupts") else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let Some((irq, rest)) = line.split_once(':') else { continue };
+        let mut total = 0u64;
+        let mut words = rest.split_whitespace().peekable();
+        while let Some(n) = words.peek().and_then(|w| w.parse::<u64>().ok()) {
+            total += n;
+            words.next();
+        }
+        let label = words.collect::<Vec<_>>().join(" ");
+        out.push((format!("{} {label}", irq.trim()), total));
+    }
+    out
+}
+
+/// The interrupts that fired between two snapshots, as `irq label +n`.
+pub fn interrupts_diff(before: &[(String, u64)], after: &[(String, u64)]) -> String {
+    let mut parts = Vec::new();
+    for (label, n) in after {
+        let b = before.iter().find(|(l, _)| l == label).map(|(_, n)| *n).unwrap_or(0);
+        if *n > b {
+            parts.push(format!("{label} +{}", n - b));
+        }
+    }
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// `/dev/input/event*` devices with their kernel names.
 pub fn input_devices() -> Vec<(String, String)> {
     let _phase = watchdog::enter(Phase::Sysfs, 0);

@@ -205,6 +205,13 @@ port must do. The core (`quran-core`) already handles the items marked
 - The cause of the freeze after a page turn (2026-10-25, page 443 → 444,
   about 100 s after a run of aborted suspends): the watchdog build will
   name the step the next time it happens.
+- Suspend never holds on the Mini: every logged attempt resumes by itself
+  about a second after `mem`, with the kernel's synthetic power-key press,
+  and the panel power chip (TPS65185) times out on I2C at each resume.
+  The reader backs off and dozes awake on the card, so a long "sleep" is
+  mostly an awake device cycling suspend once a minute. The `/proc/
+  interrupts` difference now logged on each resume is to name the wake
+  source; the RTC alarm (disabled by rcS) and Wi-Fi (not loaded) are out.
 - The reboot after a USB session with an update dropped leaves the Mini
   black with the LED on until the power switch is held (2026-10-26); the
   stepwise launcher reboot will show which step hangs.

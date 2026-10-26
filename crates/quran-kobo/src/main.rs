@@ -497,8 +497,8 @@ const POLL_BAD: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wake {
     None,
-    /// Power-switch event.
-    Switch,
+    /// Power-switch press, `after_ms` into the wait.
+    Switch { after_ms: u32 },
     /// A line from udev (USB plug/unplug) is waiting in `status_lines`.
     Status,
     /// External power appeared or went away.
@@ -544,7 +544,7 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
                     // Presses only: the release of the slide that put the
                     // device to sleep can arrive late and must not abort it.
                     if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
-                        return Wake::Switch;
+                        return Wake::Switch { after_ms: started.elapsed().as_millis() as u32 };
                     }
                 }
             }
@@ -633,6 +633,7 @@ fn sleep_cycle(
             break;
         }
         let t = Instant::now();
+        let irq_before = sys::interrupts();
         let entered = sys::suspend_enter(log);
         sys::suspend_finish();
         match entered {
@@ -642,13 +643,19 @@ fn sleep_cycle(
                 // A real wake-up shows a power-switch event, a status line
                 // from udev or a change of external power within a moment.
                 let slept_ms = t.elapsed().as_millis();
+                // The lines that fired include the one that woke us; the
+                // kernel itself never says.
+                log.line(&format!("irqs over suspend: {}", sys::interrupts_diff(&irq_before, &sys::interrupts())));
                 let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500, Some(log));
                 // NTX kernels report a power-key press after every resume,
-                // whatever woke the device, so a key within seconds of
-                // going down proves nothing. A cable or a power change does.
+                // whatever woke the device: it is already queued when the
+                // wait starts (logged at +0 ms). A press that arrives later
+                // in the wait is the user's, however short the sleep was;
+                // treating it as noise made the switch look dead. A cable
+                // or a power change is always real.
                 let genuine = match reason {
                     Wake::None => false,
-                    Wake::Switch => slept_ms >= 5000,
+                    Wake::Switch { after_ms } => slept_ms >= 5000 || after_ms > 400,
                     Wake::Status | Wake::Power => true,
                 };
                 if genuine {

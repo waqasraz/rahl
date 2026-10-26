@@ -107,7 +107,10 @@ What the Midād part of the tarball contains:
   `idle_sleep_min` (default 10). Cards come in a fixed shuffled order that
   continues across restarts (`.adds/midad/sleep.seq`). If the kernel refuses
   to suspend (logged), the reader dozes on the card, ignores touch, retries
-  every 30 s and wakes on the switch.
+  every 30 s and wakes on the switch. Every resume logs `irqs over
+  suspend:` with the interrupt lines that fired, because this kernel never
+  says what woke it; on this Mini every suspend so far has come back by
+  itself about a second in, and that line is how the cause gets named.
 - USB cable: a prompt appears (from Kobo's udev hook, or from the battery
   reporting a charger when that hook is missed). Tap the top half to connect
   now, the bottom half to keep reading; after `usb_auto_s` seconds (default
