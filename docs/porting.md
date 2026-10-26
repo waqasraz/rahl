@@ -86,6 +86,25 @@ port must do. The core (`quran-core`) already handles the items marked
   (card index, card spans) are checked against the file size before any
   buffer is allocated; a corrupt file disables the feature instead of
   aborting the reader.
+- **A freeze is not a crash, and the log must say where.** The Mini froze
+  once after a page turn: the launcher logged no exit, so the process was
+  alive and blocked, and the log ended on the `page 444` line with the
+  `prefetch` line that always follows it missing. Everything the reader
+  does after a turn goes through either the card (the next page's font) or
+  the panel controller (the wait for the previous update), and the log
+  could not tell which. The fix is structural: the main thread notes the
+  blocking step it is in, a watchdog thread restarts the reader when one
+  lasts too long and shows the step on the panel (the one channel that
+  does not depend on the card), and the panel wait runs on a helper thread
+  with a budget so a controller that stops answering cannot block the
+  reader. The X4 needs the same: a task watchdog with a named phase, a
+  bounded wait on the EPD driver, and a message on the panel before any
+  reset, because a frozen kiosk gets a hard reset from its user and the
+  hard reset is what corrupts the card.
+- **A dead input descriptor is a busy loop.** `poll` returns at once, for
+  ever, for a descriptor with `POLLERR`/`POLLHUP`, and a loop that reads
+  nothing from it never reaches its idle work (prefetch, log flush, idle
+  sleep) and looks frozen. Check those bits and reopen or drop the device.
 
 ## USB and recovery
 
@@ -157,6 +176,9 @@ port must do. The core (`quran-core`) already handles the items marked
 
 - On-device confirmation that the suspend guard holds sleep until the
   switch, cable or charger ends it (log shows the kernel's wake reason).
+- The cause of the freeze after a page turn (2026-10-25, page 443 → 444,
+  about 100 s after a run of aborted suspends): the watchdog build will
+  name the step the next time it happens.
 - Wi-Fi over-the-air updates (Railway server) for the Kobo; parked.
 - Mode B (reflow) rendering in a frontend.
 - X4 frontend itself: the ESP32-S3 build in its own `firmware/` workspace.

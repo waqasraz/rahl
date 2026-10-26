@@ -384,6 +384,7 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn roundtrip() {

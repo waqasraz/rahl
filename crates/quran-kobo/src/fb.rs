@@ -7,6 +7,13 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::io::AsRawFd;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::watchdog::{self, Phase};
+
+/// How long a panel wait may take before the reader carries on without it.
+const WAIT_BUDGET: Duration = Duration::from_secs(4);
 
 const FBIOGET_VSCREENINFO: u32 = 0x4600;
 const FBIOPUT_VSCREENINFO: u32 = 0x4601;
@@ -165,6 +172,7 @@ pub struct Framebuffer {
     pending: Option<u32>,
     ntx: bool,
     lut16: [u16; 256],
+    warning: Option<String>,
 }
 
 impl Framebuffer {
@@ -230,7 +238,7 @@ impl Framebuffer {
             let g = i as u16;
             *v = ((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3);
         }
-        Ok(Framebuffer { file, mem: mem as *mut u8, len, var, fix, width, height, rotation, marker: 0, pending: None, ntx: true, lut16 })
+        Ok(Framebuffer { file, mem: mem as *mut u8, len, var, fix, width, height, rotation, marker: 0, pending: None, ntx: true, lut16, warning: None })
     }
 
     pub fn describe(&self) -> String {
@@ -331,16 +339,51 @@ impl Framebuffer {
 
     /// Wait for the previous update to finish (collisions make the EPDC
     /// serialize anyway, but waiting first keeps the queue short).
+    ///
+    /// The wait ioctl is done on a helper thread and given `WAIT_BUDGET`:
+    /// a GC16 update takes well under a second, the driver's own timeout
+    /// is 5 s, and a controller that never answers (panel power fault,
+    /// aborted suspend) must not freeze the reader. A wait that gives up
+    /// or fails is reported through [`take_warning`](Self::take_warning).
     pub fn wait_previous(&mut self) {
-        if let Some(mut m) = self.pending.take() {
-            let fd = self.file.as_raw_fd();
-            let _ = unsafe { ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut m) };
+        let Some(m) = self.pending.take() else { return };
+        let _phase = watchdog::enter(Phase::PanelWait, m);
+        let fd = self.file.as_raw_fd();
+        let t = Instant::now();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+            let mut mm = m;
+            let r = unsafe { ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut mm) };
+            let _ = tx.send(r);
+        });
+        let result = match spawned {
+            Ok(_) => match rx.recv_timeout(WAIT_BUDGET) {
+                Ok(r) => r,
+                Err(_) => {
+                    self.warning = Some(format!("panel update {m} not finished after {:.1} s; carrying on", t.elapsed().as_secs_f64()));
+                    return;
+                }
+            },
+            // No thread (out of resources): wait inline as before.
+            Err(_) => {
+                let mut mm = m;
+                unsafe { ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE, &mut mm) }
+            }
+        };
+        if let Err(e) = result {
+            self.warning = Some(format!("panel wait for update {m} failed after {:.1} s: {e}", t.elapsed().as_secs_f64()));
         }
+    }
+
+    /// The last wait that gave up or failed, once.
+    pub fn take_warning(&mut self) -> Option<String> {
+        self.warning.take()
     }
 
     /// Refresh the whole panel. `full` flashes (clears ghosting).
     pub fn refresh(&mut self, full: bool, waveform: u32) -> io::Result<()> {
         self.wait_previous();
+        let _phase = watchdog::enter(Phase::PanelUpdate, self.marker.wrapping_add(1).max(1));
         self.marker = self.marker.wrapping_add(1).max(1);
         let fd = self.file.as_raw_fd();
         let region = Rect { top: 0, left: 0, width: self.var.xres, height: self.var.yres };

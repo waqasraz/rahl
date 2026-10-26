@@ -115,6 +115,18 @@ What the Midād part of the tarball contains:
   times, and each start logs the kernel, power supplies, input devices and
   mounts. Expected on this CPU: render well under the 150 ms budget, panel
   refresh (GC16) 400–600 ms.
+- Hang watchdog: the reader notes which blocking step it is in (font read
+  from the card, render, panel wait, log or state write). If one lasts 20 s
+  the panel shows `MIDAD / STUCK n S IN <step> / RESTARTING`, the log gets a
+  `watchdog:` line naming the step, and the reader exits so the launcher
+  starts it again; no pinhole reset needed. Waiting for input, suspend and
+  the USB export are never counted. Separately, a wait for the panel
+  controller gives up after 4 s and logs `panel update N not finished`, so
+  a controller that stops answering slows the reader instead of freezing it.
+  If the device still freezes with no `watchdog:` line, the main thread was
+  stuck inside the kernel (a card read or the panel wait that never
+  returned) and the panel message is the only evidence: note it before
+  resetting.
 
 ## Getting the drive back, whatever the reader does
 
