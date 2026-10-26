@@ -8,10 +8,25 @@
 #   .adds/midad/probe      run the panel/touch diagnostic once, log to midad.log
 BASE=/mnt/onboard/.adds/midad
 BIN=/usr/local/midad/midad
+LOG=$BASE/midad.log
+# midad's watchdog thread writes the uptime here (tmpfs) every half second
+# while its main thread looks healthy. When the main thread is stuck inside
+# the kernel nothing in the process can end it, and this is how we know.
+HB=/tmp/midad.alive
+HB_STALE_S=60
+# A watchdog restart (exit 13) after a run shorter than this is "quick";
+# three in a row mean the fault survives a restart, so reboot instead, and
+# three such reboots mean it survives a reboot, so fall back to the stock
+# reader where USB works.
+QUICK_S=300
 
 stock() {
 	/usr/local/Kobo/hindenburg &
 	exec /usr/local/Kobo/nickel -platform kobo -skipFontLoad
+}
+
+uptime_s() {
+	cut -d' ' -f1 /proc/uptime | cut -d. -f1
 }
 
 [ -e "$BASE/disabled" ] && stock
@@ -32,7 +47,7 @@ if [ ! -e "$BASE/ok" ]; then
 	case "$N" in ''|*[!0-9]*) N=0;; esac
 	N=$((N + 1))
 	if [ "$N" -gt 2 ]; then
-		echo "unconfirmed boots: $N, starting the stock reader this time" >> "$BASE/midad.log"
+		echo "unconfirmed boots: $N, starting the stock reader this time" >> "$LOG"
 		rm -f "$BASE/attempts"
 		stock
 	fi
@@ -52,25 +67,84 @@ if [ -e "$BASE/probe" ]; then
 	"$BIN" --base "$BASE" probe 2>/dev/null
 fi
 
-# 11 = restart requested (after a USB storage session), 12 = reboot the
-# device (an update was dropped; done here, after the reader has released
-# the panel and input devices, because rebooting from inside it hung the
-# kernel); anything else falls back to the stock reader.
+# Watch the heartbeat while the reader runs. Two stale readings in a row
+# (10 s apart) are required: right after a resume the first reading can
+# predate the watchdog thread's next tick. The log line and the sync are
+# backgrounded because a card that is stuck would hold them for ever;
+# the forced reboot is the same thing as the reset pinhole, done sooner.
+monitor() {
+	START=$(uptime_s)
+	STALE=0
+	while :; do
+		sleep 5
+		NOW=$(uptime_s)
+		LAST=$(cut -d. -f1 "$HB" 2>/dev/null)
+		case "$LAST" in ''|*[!0-9]*) LAST=$START;; esac
+		if [ $((NOW - LAST)) -ge "$HB_STALE_S" ]; then
+			STALE=$((STALE + 1))
+		else
+			STALE=0
+		fi
+		if [ "$STALE" -ge 2 ]; then
+			(echo "launcher: no heartbeat from midad for $((NOW - LAST)) s: rebooting" >> "$LOG"; sync) &
+			sleep 3
+			reboot -f
+			sleep 30
+		fi
+	done
+}
+
+# Exit codes: 11 = restart requested (after a USB storage session), 13 = the
+# watchdog restarted the reader, 12 = reboot the device (an update was
+# dropped; done here, after the reader has released the panel and input
+# devices, because rebooting from inside it hung the kernel); anything else
+# falls back to the stock reader.
+QUICK=0
 while :; do
-	"$BIN" --base "$BASE" 2>/dev/null
+	rm -f "$HB"
+	T0=$(uptime_s)
+	"$BIN" --base "$BASE" 2>/dev/null &
+	PID=$!
+	monitor &
+	MON=$!
+	wait "$PID"
 	RC=$?
-	echo "midad exited with $RC" >> "$BASE/midad.log"
+	kill "$MON" 2>/dev/null
+	T1=$(uptime_s)
+	RAN=$((T1 - T0))
+	echo "midad exited with $RC after $RAN s" >> "$LOG"
+	if [ "$RAN" -ge "$QUICK_S" ]; then
+		rm -f "$BASE/wd_reboots"
+	fi
+	if [ "$RC" = 13 ] && [ "$RAN" -lt "$QUICK_S" ]; then
+		QUICK=$((QUICK + 1))
+	else
+		QUICK=0
+	fi
+	if [ "$QUICK" -ge 3 ]; then
+		N=$(cat "$BASE/wd_reboots" 2>/dev/null)
+		case "$N" in ''|*[!0-9]*) N=0;; esac
+		N=$((N + 1))
+		if [ "$N" -ge 3 ]; then
+			echo "three quick watchdog restarts after each of $N boots: starting the stock reader" >> "$LOG"
+			rm -f "$BASE/wd_reboots"
+			break
+		fi
+		echo "$N" > "$BASE/wd_reboots"
+		echo "three quick watchdog restarts in a row: rebooting ($N)" >> "$LOG"
+		RC=12
+	fi
 	if [ "$RC" = 12 ]; then
 		sync
 		sleep 1
 		reboot
 		sleep 20
-		echo "reboot did not happen in 20 s: forcing" >> "$BASE/midad.log"
+		echo "reboot did not happen in 20 s: forcing" >> "$LOG"
 		sync
 		reboot -f
 		sleep 30
 	fi
-	[ "$RC" = 11 ] || [ "$RC" = 12 ] || break
+	[ "$RC" = 11 ] || [ "$RC" = 12 ] || [ "$RC" = 13 ] || break
 done
 sync
 stock

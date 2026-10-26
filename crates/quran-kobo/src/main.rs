@@ -10,6 +10,7 @@
 //!
 //! Exit codes: 0 normal, 11 = restart me (after a USB session the pack and
 //! state are re-read), 12 = reboot the device (an update was dropped),
+//! 13 = the watchdog restarted me (a step hung or a loop spun),
 //! anything else = failure (the boot wrapper then starts the stock reader).
 //!
 //! Config (`DIR/midad.cfg`, key=value, all optional):
@@ -23,6 +24,7 @@
 //!   cache_kib=16384           glyph bitmap cache budget
 //!   gamma=0.8 contrast=1.0    tone curve (see quran_core::output)
 //!   usb_script=/usr/local/Kobo/udev/usb   Kobo's mass-storage export script
+//!   watchdog_s=20             a blocking step longer than this restarts the reader
 //!   log=1
 
 mod fb;
@@ -54,11 +56,16 @@ const EXIT_RESTART: i32 = 11;
 /// the panel and input devices (rebooting from inside the reader hung the
 /// kernel on the Mini).
 const EXIT_REBOOT: i32 = 12;
+/// The watchdog ended the reader: the launcher restarts it, and reboots
+/// the device after three quick ones in a row.
+const EXIT_WATCHDOG: i32 = 13;
 const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
 /// A blocking step (font read, render, panel wait, log write) that lasts
 /// this long is a hang: the watchdog restarts the reader. Every armed step
 /// normally finishes in under a second; the panel wait gives up after 4 s.
-const WATCHDOG_BUDGET: Duration = Duration::from_secs(20);
+const DEFAULT_WATCHDOG_S: u32 = 20;
+/// Heartbeat for the launcher (tmpfs): see `watchdog`.
+const HEARTBEAT: &str = "/tmp/midad.alive";
 const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 
 struct DiskLoader {
@@ -395,7 +402,10 @@ enum Usb {
 /// or ACTION=remove (re-mount it). The identity fields mirror what the stock
 /// reader passes so the host sees the same device.
 fn usb_script(script: &str, action: &str, log: &Log) -> bool {
-    let version = fs::read_to_string("/mnt/onboard/.kobo/version").unwrap_or_default();
+    let version = {
+        let _phase = watchdog::enter(Phase::Read, 0);
+        fs::read_to_string("/mnt/onboard/.kobo/version").unwrap_or_default()
+    };
     let mut fields = version.trim().split(',');
     let sn = fields.next().unwrap_or("").to_string();
     let fw = fields.nth(1).unwrap_or("").to_string();
@@ -455,8 +465,13 @@ fn end_storage(fb: &mut Framebuffer, log: &Log, script: &str, base: &Path) -> ! 
     usb_script(script, "remove", log);
     log.resume();
     log.line("usb session ended");
-    if Path::new(UPDATE_TARBALL).exists() || base.join("reboot").exists() {
+    let update = {
+        let _phase = watchdog::enter(Phase::State, 0);
+        let u = Path::new(UPDATE_TARBALL).exists() || base.join("reboot").exists();
         let _ = fs::remove_file(base.join("reboot"));
+        u
+    };
+    if update {
         log.line("update tarball or reboot marker found: asking the launcher to reboot");
         log.sync_if_dirty();
         show_message(fb, &["UPDATE FOUND", "REBOOTING"], false);
@@ -765,6 +780,53 @@ fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<(String, Device)> {
     out
 }
 
+/// Arm the hang detector (see `watchdog`). From here on a step that blocks
+/// for too long, or a loop that spins, restarts the reader: the user gets
+/// a message instead of a dead screen and the log says which step it was.
+/// The launcher watches the heartbeat file for the one case this cannot
+/// handle, the main thread stuck inside the kernel.
+fn start_watchdog(cfg: &Config, log: &Log) {
+    let (log_path, t0) = log.path_and_start();
+    let fb_path = cfg.get("fb", "/dev/fb0");
+    let budget = Duration::from_secs(cfg.get_u32("watchdog_s", DEFAULT_WATCHDOG_S).max(5) as u64);
+    let slow_log = log_path.clone();
+    watchdog::start(watchdog::Hooks {
+        budget,
+        heartbeat: Some(PathBuf::from(HEARTBEAT)),
+        on_slow: Box::new(move |f| {
+            // The watchdog thread never touches the card itself.
+            let (p, msg) = (slow_log.clone(), format!("watchdog: slow: {}", f.describe()));
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || sys::append_line(&p, t0, &msg));
+        }),
+        on_fire: Box::new(move |f| {
+            // The log line and the sync run on a thread of their own: if
+            // the card is what is stuck they never return and must not
+            // stop the restart.
+            let msg = format!("watchdog: main thread {}; restarting", f.describe());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+                sys::append_line(&log_path, t0, &msg);
+                unsafe { libc::sync() };
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+            // The panel is the one channel that does not go through the
+            // card; it gets a budget too, in case the controller is the
+            // problem.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let line = f.panel_line();
+            let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                if let Ok(mut fb) = Framebuffer::open(&fb_path, "none") {
+                    show_message(&mut fb, &["MIDAD", &line, "RESTARTING"], false);
+                }
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(6));
+            process::exit(EXIT_WATCHDOG);
+        }),
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut base = PathBuf::from(DEFAULT_BASE);
@@ -784,6 +846,7 @@ fn main() {
     let cfg = Config::load(&base.join("midad.cfg"));
     let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1");
     log.line(&format!("midad start, base {}", base.display()));
+    start_watchdog(&cfg, &log);
     for l in sys::diagnostics() {
         log.line(&l);
     }
@@ -819,35 +882,6 @@ fn main() {
     let mut touch_errors = 0u32;
     let mut key_errors = 0u32;
 
-    // From here on a step that blocks for too long restarts the reader
-    // (see `watchdog`): the user gets a message instead of a dead screen,
-    // and the log says which step it was.
-    {
-        let (log_path, t0) = log.path_and_start();
-        let fb_path = cfg.get("fb", "/dev/fb0");
-        watchdog::start(WATCHDOG_BUDGET, move |phase, detail, for_| {
-            let secs = for_.as_secs();
-            let what = match phase {
-                Phase::Font | Phase::Render | Phase::PanelWait | Phase::PanelUpdate => format!("{} {detail}", phase.name()),
-                _ => phase.name().to_string(),
-            };
-            sys::append_line(&log_path, t0, &format!("watchdog: main thread stuck {secs} s in {what}; restarting"));
-            // Flush that line from a thread of its own: if the card is what
-            // is stuck, the sync never returns and must not stop the restart.
-            let (tx, rx) = std::sync::mpsc::channel();
-            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-                unsafe { libc::sync() };
-                let _ = tx.send(());
-            });
-            let _ = rx.recv_timeout(Duration::from_secs(3));
-            // The panel is the one channel that does not go through the card.
-            if let Ok(mut fb) = Framebuffer::open(&fb_path, "none") {
-                let line = format!("STUCK {secs} S IN {}", what.to_uppercase());
-                show_message(&mut fb, &["MIDAD", &line, "RESTARTING"], false);
-            }
-            process::exit(EXIT_RESTART);
-        });
-    }
     let mut fifo = match StatusFifo::open("/tmp/nickel-hardware-status") {
         Ok(f) => Some(f),
         Err(e) => {
@@ -1171,6 +1205,7 @@ fn main() {
         }
         if !confirmed && refresh_ok {
             confirmed = true;
+            let _phase = watchdog::enter(Phase::State, 0);
             let _ = fs::write(&ok_path, "panel refresh and touch input confirmed\n");
             let _ = fs::remove_file(base.join("attempts"));
             log.mark_dirty();

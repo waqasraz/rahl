@@ -181,6 +181,7 @@ impl Framebuffer {
     /// driver rotation; "cw" / "ccw" force software rotation; "none" trusts
     /// the driver's orientation.
     pub fn open(path: &str, rotate: &str) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let fd = file.as_raw_fd();
         let mut var = VarInfo::default();

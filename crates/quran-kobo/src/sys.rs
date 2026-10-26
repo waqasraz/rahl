@@ -127,6 +127,7 @@ impl Config {
 /// shutting things down asynchronously; the stock software waits about 2 s
 /// before step 2, and a too early "mem" fails with EBUSY.
 pub fn suspend_prepare(log: &Log) {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     if let Err(e) = fs::write("/sys/power/state-extended", "1\n") {
         log.line(&format!("state-extended unavailable: {e}"));
     }
@@ -158,6 +159,7 @@ pub fn suspend_enter(log: &Log) -> io::Result<()> {
 /// re-arm the infrared touch panel where the kernel has the knob (zForce /
 /// Neonode panels stay asleep after resume otherwise; same as KOReader).
 pub fn suspend_finish() {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let _ = fs::write("/sys/power/state-extended", "0\n");
     std::thread::sleep(Duration::from_millis(100));
     for p in ["/sys/devices/virtual/input/input1/neocmd", "/sys/devices/platform/imx-i2c.0/i2c-0/0-0050/neocmd", "/sys/devices/platform/ntx_touch/neocmd"] {
@@ -208,6 +210,7 @@ pub struct StatusFifo {
 
 impl StatusFifo {
     pub fn open(path: &str) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         if !Path::new(path).exists() {
             let c = CString::new(path).map_err(|_| io::Error::other("bad fifo path"))?;
             if unsafe { libc::mkfifo(c.as_ptr(), 0o666) } < 0 {
@@ -250,6 +253,7 @@ fn read_trimmed(p: &Path) -> Option<String> {
 /// `online = 1`, or a battery `status` of Charging/Full. `None` when the
 /// kernel exposes none of these.
 pub fn usb_powered() -> Option<bool> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let dir = fs::read_dir("/sys/class/power_supply").ok()?;
     let mut seen = false;
     let mut powered = false;
@@ -269,6 +273,7 @@ pub fn usb_powered() -> Option<bool> {
 
 /// `/dev/input/event*` devices with their kernel names.
 pub fn input_devices() -> Vec<(String, String)> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let mut out = Vec::new();
     if let Ok(dir) = fs::read_dir("/dev/input") {
         for e in dir.flatten() {
@@ -288,6 +293,7 @@ pub fn input_devices() -> Vec<(String, String)> {
 /// supplies, input devices, mounts. Cheap, and it is what tells us why a
 /// plug or a power press went unnoticed on a device we cannot shell into.
 pub fn diagnostics() -> Vec<String> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let mut out = Vec::new();
     if let Some(v) = read_trimmed(Path::new("/proc/version")) {
         out.push(format!("kernel: {}", v.chars().take(80).collect::<String>()));
@@ -309,11 +315,15 @@ pub fn diagnostics() -> Vec<String> {
     for (path, name) in input_devices() {
         out.push(format!("input {path}: {name}"));
     }
-    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status"] {
+    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status", "/dev/watchdog"] {
         out.push(format!("{f}: {}", if Path::new(f).exists() { "present" } else { "missing" }));
     }
     // Where (if anywhere) this kernel exposes the touch-panel command knob.
-    if let Ok(o) = std::process::Command::new("find").args(["/sys/devices", "-maxdepth", "7", "-name", "neocmd"]).output() {
+    let found = {
+        let _exec = watchdog::enter(Phase::Exec, 0);
+        std::process::Command::new("find").args(["/sys/devices", "-maxdepth", "7", "-name", "neocmd"]).output()
+    };
+    if let Ok(o) = found {
         let found = String::from_utf8_lossy(&o.stdout).trim().replace('\n', ", ");
         out.push(format!("neocmd: {}", if found.is_empty() { "none".to_string() } else { found }));
     }

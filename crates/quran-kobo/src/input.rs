@@ -9,6 +9,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::time::Instant;
 
+use crate::watchdog::{self, Phase};
+
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
@@ -41,6 +43,7 @@ pub struct Device {
 
 impl Device {
     pub fn open(path: &str) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
         Ok(Device { file, buf: vec![0u8; EVENT_SIZE * 64], fill: 0 })
     }
@@ -157,6 +160,7 @@ pub struct Touch {
 
 impl Touch {
     pub fn open(path: &str, map: TouchMap, width: usize, height: usize) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         let dev = Device::open(path)?;
         let range_x = dev.abs_range(ABS_X).or_else(|| dev.abs_range(ABS_MT_POSITION_X));
         let range_y = dev.abs_range(ABS_Y).or_else(|| dev.abs_range(ABS_MT_POSITION_Y));
