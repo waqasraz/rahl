@@ -9,6 +9,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::time::Instant;
 
+use crate::watchdog::{self, Phase};
+
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
@@ -37,12 +39,27 @@ pub struct Device {
     file: File,
     buf: Vec<u8>,
     fill: usize,
+    path: String,
 }
 
 impl Device {
     pub fn open(path: &str) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
-        Ok(Device { file, buf: vec![0u8; EVENT_SIZE * 64], fill: 0 })
+        Ok(Device { file, buf: vec![0u8; EVENT_SIZE * 64], fill: 0, path: path.to_string() })
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Open the node again after `POLLHUP`/`POLLNVAL` (the driver dropped
+    /// and re-registered the device, typically across a resume).
+    pub fn reopen(&mut self) -> io::Result<()> {
+        let _phase = watchdog::enter(Phase::Open, 0);
+        self.file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&self.path)?;
+        self.fill = 0;
+        Ok(())
     }
 
     pub fn fd(&self) -> i32 {
@@ -157,6 +174,7 @@ pub struct Touch {
 
 impl Touch {
     pub fn open(path: &str, map: TouchMap, width: usize, height: usize) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         let dev = Device::open(path)?;
         let range_x = dev.abs_range(ABS_X).or_else(|| dev.abs_range(ABS_MT_POSITION_X));
         let range_y = dev.abs_range(ABS_Y).or_else(|| dev.abs_range(ABS_MT_POSITION_Y));

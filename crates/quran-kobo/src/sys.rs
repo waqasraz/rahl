@@ -12,6 +12,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::watchdog::{self, Phase};
+
 /// Append-only log on the user partition. Writes can be paused while that
 /// partition is exported over USB (the host owns it then), and `sync_if_dirty`
 /// flushes the kernel's buffers so a hard reset loses as little as possible:
@@ -41,6 +43,7 @@ impl Log {
         let t = self.t0.elapsed().as_secs_f64();
         eprintln!("[{t:9.3}] {msg}");
         if self.enabled.get() && !self.paused.get() {
+            let _phase = watchdog::enter(Phase::Log, 0);
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
                 let _ = writeln!(f, "[{t:9.3}] {msg}");
                 self.dirty.set(true);
@@ -65,8 +68,25 @@ impl Log {
     /// Flush filesystem buffers if anything was written since the last flush.
     pub fn sync_if_dirty(&self) {
         if self.dirty.replace(false) {
+            let _phase = watchdog::enter(Phase::Sync, 0);
             unsafe { libc::sync() };
         }
+    }
+
+    /// Where the file is and when this process started: for a line written
+    /// by another thread (the watchdog) in the same format.
+    pub fn path_and_start(&self) -> (PathBuf, Instant) {
+        (self.path.clone(), self.t0)
+    }
+}
+
+/// Append one line in the log's format from any thread. Used by the
+/// watchdog, which must not touch the main thread's phase.
+pub fn append_line(path: &Path, t0: Instant, msg: &str) {
+    let t = t0.elapsed().as_secs_f64();
+    eprintln!("[{t:9.3}] {msg}");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{t:9.3}] {msg}");
     }
 }
 
@@ -107,6 +127,7 @@ impl Config {
 /// shutting things down asynchronously; the stock software waits about 2 s
 /// before step 2, and a too early "mem" fails with EBUSY.
 pub fn suspend_prepare(log: &Log) {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     if let Err(e) = fs::write("/sys/power/state-extended", "1\n") {
         log.line(&format!("state-extended unavailable: {e}"));
     }
@@ -115,6 +136,7 @@ pub fn suspend_prepare(log: &Log) {
 /// Step 2: enter suspend. Returns after wake-up, or with the error when the
 /// kernel refused every attempt.
 pub fn suspend_enter(log: &Log) -> io::Result<()> {
+    let _phase = watchdog::enter(Phase::Suspend, 0);
     unsafe { libc::sync() };
     let mut result = Err(io::Error::other("suspend not attempted"));
     for attempt in 1..=3 {
@@ -137,6 +159,7 @@ pub fn suspend_enter(log: &Log) -> io::Result<()> {
 /// re-arm the infrared touch panel where the kernel has the knob (zForce /
 /// Neonode panels stay asleep after resume otherwise; same as KOReader).
 pub fn suspend_finish() {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let _ = fs::write("/sys/power/state-extended", "0\n");
     std::thread::sleep(Duration::from_millis(100));
     for p in ["/sys/devices/virtual/input/input1/neocmd", "/sys/devices/platform/imx-i2c.0/i2c-0/0-0050/neocmd", "/sys/devices/platform/ntx_touch/neocmd"] {
@@ -149,6 +172,7 @@ pub fn suspend_finish() {
 /// Last lines of the kernel log (what woke the device up is printed there
 /// on these kernels).
 pub fn dmesg_tail(n: usize) -> Vec<String> {
+    let _phase = watchdog::enter(Phase::Exec, 0);
     let out = match std::process::Command::new("dmesg").output() {
         Ok(o) => o.stdout,
         Err(_) => return Vec::new(),
@@ -186,6 +210,7 @@ pub struct StatusFifo {
 
 impl StatusFifo {
     pub fn open(path: &str) -> io::Result<Self> {
+        let _phase = watchdog::enter(Phase::Open, 0);
         if !Path::new(path).exists() {
             let c = CString::new(path).map_err(|_| io::Error::other("bad fifo path"))?;
             if unsafe { libc::mkfifo(c.as_ptr(), 0o666) } < 0 {
@@ -228,6 +253,7 @@ fn read_trimmed(p: &Path) -> Option<String> {
 /// `online = 1`, or a battery `status` of Charging/Full. `None` when the
 /// kernel exposes none of these.
 pub fn usb_powered() -> Option<bool> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let dir = fs::read_dir("/sys/class/power_supply").ok()?;
     let mut seen = false;
     let mut powered = false;
@@ -245,8 +271,46 @@ pub fn usb_powered() -> Option<bool> {
     seen.then_some(powered)
 }
 
+/// Interrupt counts from `/proc/interrupts`: (irq and label, total). Taken
+/// before and after a suspend, the difference names the line that woke
+/// the device, which this kernel does not print.
+pub fn interrupts() -> Vec<(String, u64)> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let Ok(text) = fs::read_to_string("/proc/interrupts") else { return Vec::new() };
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let Some((irq, rest)) = line.split_once(':') else { continue };
+        let mut total = 0u64;
+        let mut words = rest.split_whitespace().peekable();
+        while let Some(n) = words.peek().and_then(|w| w.parse::<u64>().ok()) {
+            total += n;
+            words.next();
+        }
+        let label = words.collect::<Vec<_>>().join(" ");
+        out.push((format!("{} {label}", irq.trim()), total));
+    }
+    out
+}
+
+/// The interrupts that fired between two snapshots, as `irq label +n`.
+pub fn interrupts_diff(before: &[(String, u64)], after: &[(String, u64)]) -> String {
+    let mut parts = Vec::new();
+    for (label, n) in after {
+        let b = before.iter().find(|(l, _)| l == label).map(|(_, n)| *n).unwrap_or(0);
+        if *n > b {
+            parts.push(format!("{label} +{}", n - b));
+        }
+    }
+    if parts.is_empty() {
+        "none".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// `/dev/input/event*` devices with their kernel names.
 pub fn input_devices() -> Vec<(String, String)> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let mut out = Vec::new();
     if let Ok(dir) = fs::read_dir("/dev/input") {
         for e in dir.flatten() {
@@ -266,6 +330,7 @@ pub fn input_devices() -> Vec<(String, String)> {
 /// supplies, input devices, mounts. Cheap, and it is what tells us why a
 /// plug or a power press went unnoticed on a device we cannot shell into.
 pub fn diagnostics() -> Vec<String> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
     let mut out = Vec::new();
     if let Some(v) = read_trimmed(Path::new("/proc/version")) {
         out.push(format!("kernel: {}", v.chars().take(80).collect::<String>()));
@@ -287,11 +352,15 @@ pub fn diagnostics() -> Vec<String> {
     for (path, name) in input_devices() {
         out.push(format!("input {path}: {name}"));
     }
-    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status"] {
+    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status", "/dev/watchdog", "/proc/sysrq-trigger"] {
         out.push(format!("{f}: {}", if Path::new(f).exists() { "present" } else { "missing" }));
     }
     // Where (if anywhere) this kernel exposes the touch-panel command knob.
-    if let Ok(o) = std::process::Command::new("find").args(["/sys/devices", "-maxdepth", "7", "-name", "neocmd"]).output() {
+    let found = {
+        let _exec = watchdog::enter(Phase::Exec, 0);
+        std::process::Command::new("find").args(["/sys/devices", "-maxdepth", "7", "-name", "neocmd"]).output()
+    };
+    if let Ok(o) = found {
         let found = String::from_utf8_lossy(&o.stdout).trim().replace('\n', ", ");
         out.push(format!("neocmd: {}", if found.is_empty() { "none".to_string() } else { found }));
     }
