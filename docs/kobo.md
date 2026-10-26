@@ -120,18 +120,31 @@ What the Midād part of the tarball contains:
   times, and each start logs the kernel, power supplies, input devices and
   mounts. Expected on this CPU: render well under the 150 ms budget, panel
   refresh (GC16) 400–600 ms.
-- Hang watchdog: the reader notes which blocking step it is in (font read
-  from the card, render, panel wait, log or state write). If one lasts 20 s
-  the panel shows `MIDAD / STUCK n S IN <step> / RESTARTING`, the log gets a
-  `watchdog:` line naming the step, and the reader exits so the launcher
-  starts it again; no pinhole reset needed. Waiting for input, suspend and
-  the USB export are never counted. Separately, a wait for the panel
-  controller gives up after 4 s and logs `panel update N not finished`, so
-  a controller that stops answering slows the reader instead of freezing it.
-  If the device still freezes with no `watchdog:` line, the main thread was
-  stuck inside the kernel (a card read or the panel wait that never
-  returned) and the panel message is the only evidence: note it before
-  resetting.
+- Hang watchdog, three layers. (1) The reader notes which blocking step it
+  is in (device open, sysfs, font read from the card, file read, render,
+  panel wait or update, log, state write, sync, external command). If one
+  lasts `watchdog_s` (default 20) the panel shows `MIDAD / STUCK n S IN
+  <step> / RESTARTING`, the log gets a `watchdog:` line naming the step,
+  and the reader exits with code 13 so the launcher starts it again; no
+  pinhole reset needed. A step over a quarter of the budget is logged as
+  `watchdog: slow:` and the reader carries on. Waiting for input, suspend
+  and the USB export are never counted. (2) The same thread watches the
+  main thread's CPU time: a loop that spins for most of a budget, in any
+  phase, is reported as `BUSY LOOP IN <step>` and restarted the same way.
+  (3) The thread writes a heartbeat to `/tmp/midad.alive` (RAM) every half
+  second while the main thread looks healthy; the launcher reboots the
+  device (`reboot -f`, the same thing as the pinhole) after the heartbeat
+  has been stale for a minute, which is the one case nothing inside the
+  process can end: the main thread stuck inside the kernel. The launcher
+  also logs every exit with its run time, reboots after three quick
+  watchdog restarts in a row (`wd_reboots` counts them) and goes to the
+  stock reader after three such reboots, so USB stays reachable.
+  Separately, a wait for the panel controller gives up after 4 s and logs
+  `panel update N not finished`, so a controller that stops answering
+  slows the reader instead of freezing it. The startup diagnostics now
+  also say whether `/dev/watchdog` exists; the hardware watchdog is not
+  used (on i.MX it cannot be stopped once started, and whether it keeps
+  counting through suspend on this kernel is unknown).
 
 ## Getting the drive back, whatever the reader does
 

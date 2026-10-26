@@ -110,6 +110,20 @@ port must do. The core (`quran-core`) already handles the items marked
   bounded wait on the EPD driver, and a message on the panel before any
   reset, because a frozen kiosk gets a hard reset from its user and the
   hard reset is what corrupts the card.
+- **One watchdog is three.** A named-phase timeout catches a step that
+  blocks; it misses a loop that spins (every iteration re-enters the idle
+  phase) and a thread stuck inside the kernel (the process cannot exit
+  while one of its threads is in an uninterruptible wait). The Kobo port
+  therefore also samples the main thread's CPU time (80 % of a 20 s window
+  is a busy loop, whatever the phase says) and writes a heartbeat to RAM
+  that the launcher checks, rebooting when it stops; the launcher counts
+  quick restarts and escalates (restart, reboot, stock reader) so a fault
+  that survives one remedy gets the next. Phases cover every device open
+  and sysfs read as well as the card and the panel, because on this board
+  a power-supply read is an I2C transaction that can time out. On the
+  ESP32 the equivalents are the task watchdog with a named phase, a
+  high-priority task that checks the main task's run counter, and the
+  hardware RTC watchdog as the last resort, fed only by the healthy path.
 - **A dead input descriptor is a busy loop.** `poll` returns at once, for
   ever, for a descriptor with `POLLERR`/`POLLHUP`, and a loop that reads
   nothing from it never reaches its idle work (prefetch, log flush, idle
