@@ -7,6 +7,8 @@
 //!
 //!   midad [--base DIR]        run the reader (default DIR: /mnt/onboard/.adds/midad)
 //!   midad [--base DIR] probe  panel / touch diagnostics for 30 s, logged to DIR/midad.log
+//!   midad message LINE...     show the lines on the panel and exit (the launcher's
+//!                             reboot steps; touches nothing on the card)
 //!
 //! Exit codes: 0 normal, 11 = restart me (after a USB session the pack and
 //! state are re-read), 12 = reboot the device (an update was dropped),
@@ -772,6 +774,13 @@ impl Flaky {
         Flaky { count: 0, last: None }
     }
 
+    /// Forget past failures (after a resume: `Instant` does not advance
+    /// through suspend, so the quiet minute cannot be measured across it).
+    fn reset(&mut self) {
+        self.count = 0;
+        self.last = None;
+    }
+
     /// Record a failure; returns how many in a row.
     fn hit(&mut self) -> u32 {
         if self.last.map(|t| t.elapsed() > Self::QUIET).unwrap_or(true) {
@@ -857,6 +866,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut base = PathBuf::from(DEFAULT_BASE);
     let mut do_probe = false;
+    let mut message: Option<Vec<String>> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -865,11 +875,26 @@ fn main() {
                 i += 1;
             }
             "probe" => do_probe = true,
+            "message" => {
+                message = Some(args[i + 1..].to_vec());
+                break;
+            }
             other => eprintln!("ignoring argument {other}"),
         }
         i += 1;
     }
     let cfg = Config::load(&base.join("midad.cfg"));
+    if let Some(lines) = message {
+        // The launcher announces each step of a reboot this way: the panel
+        // keeps the last message through a kernel hang, so it names the
+        // step that hung. The card may already be unmounted, so no log.
+        let lines: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        match Framebuffer::open(&cfg.get("fb", "/dev/fb0"), &cfg.get("rotate", "auto")) {
+            Ok(mut fb) => show_message(&mut fb, &lines, false),
+            Err(e) => eprintln!("framebuffer: {e}"),
+        }
+        return;
+    }
     let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1");
     log.line(&format!("midad start, base {}", base.display()));
     start_watchdog(&cfg, &log);
@@ -1136,6 +1161,8 @@ fn main() {
             }
             if !idle_sleep.is_zero() && last_activity.elapsed() >= idle_sleep && usb == Usb::Idle {
                 sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "idle");
+                touch_errors.reset();
+                key_errors.iter_mut().for_each(Flaky::reset);
                 power_pressed = None;
                 last_wake = Instant::now();
                 last_power = Instant::now();
@@ -1218,6 +1245,8 @@ fn main() {
 
         if sleep_now && usb == Usb::Idle {
             sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "power switch");
+            touch_errors.reset();
+            key_errors.iter_mut().for_each(Flaky::reset);
             power_pressed = None;
             last_wake = Instant::now();
             last_power = Instant::now();

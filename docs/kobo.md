@@ -145,6 +145,15 @@ What the Midād part of the tarball contains:
   also say whether `/dev/watchdog` exists; the hardware watchdog is not
   used (on i.MX it cannot be stopped once started, and whether it keeps
   counting through suspend on this kernel is unknown).
+- Reboots (an update was dropped, or the watchdog gave up) are done by the
+  launcher in steps, each shown on the panel by `midad message` and logged
+  while the card is still mounted: unmount, forced reset (`reboot -f`),
+  SysRq reset, power off. The panel keeps its last message through a
+  kernel hang, so a device sitting on `REBOOT / STEP n ...` names the step
+  that hung: note it before holding the power switch. The stock `reboot`
+  through init is not used, because init kills the launcher first and
+  nothing would survive to try the next step; it is also why earlier
+  hangs after an update left no trace in the log.
 
 ## Getting the drive back, whatever the reader does
 
