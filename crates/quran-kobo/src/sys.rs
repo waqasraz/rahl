@@ -12,6 +12,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::watchdog::{self, Phase};
+
 /// Append-only log on the user partition. Writes can be paused while that
 /// partition is exported over USB (the host owns it then), and `sync_if_dirty`
 /// flushes the kernel's buffers so a hard reset loses as little as possible:
@@ -41,6 +43,7 @@ impl Log {
         let t = self.t0.elapsed().as_secs_f64();
         eprintln!("[{t:9.3}] {msg}");
         if self.enabled.get() && !self.paused.get() {
+            let _phase = watchdog::enter(Phase::Log, 0);
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
                 let _ = writeln!(f, "[{t:9.3}] {msg}");
                 self.dirty.set(true);
@@ -65,8 +68,25 @@ impl Log {
     /// Flush filesystem buffers if anything was written since the last flush.
     pub fn sync_if_dirty(&self) {
         if self.dirty.replace(false) {
+            let _phase = watchdog::enter(Phase::Sync, 0);
             unsafe { libc::sync() };
         }
+    }
+
+    /// Where the file is and when this process started: for a line written
+    /// by another thread (the watchdog) in the same format.
+    pub fn path_and_start(&self) -> (PathBuf, Instant) {
+        (self.path.clone(), self.t0)
+    }
+}
+
+/// Append one line in the log's format from any thread. Used by the
+/// watchdog, which must not touch the main thread's phase.
+pub fn append_line(path: &Path, t0: Instant, msg: &str) {
+    let t = t0.elapsed().as_secs_f64();
+    eprintln!("[{t:9.3}] {msg}");
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{t:9.3}] {msg}");
     }
 }
 
@@ -115,6 +135,7 @@ pub fn suspend_prepare(log: &Log) {
 /// Step 2: enter suspend. Returns after wake-up, or with the error when the
 /// kernel refused every attempt.
 pub fn suspend_enter(log: &Log) -> io::Result<()> {
+    let _phase = watchdog::enter(Phase::Suspend, 0);
     unsafe { libc::sync() };
     let mut result = Err(io::Error::other("suspend not attempted"));
     for attempt in 1..=3 {
@@ -149,6 +170,7 @@ pub fn suspend_finish() {
 /// Last lines of the kernel log (what woke the device up is printed there
 /// on these kernels).
 pub fn dmesg_tail(n: usize) -> Vec<String> {
+    let _phase = watchdog::enter(Phase::Exec, 0);
     let out = match std::process::Command::new("dmesg").output() {
         Ok(o) => o.stdout,
         Err(_) => return Vec::new(),

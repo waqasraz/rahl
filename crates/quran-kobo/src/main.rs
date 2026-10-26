@@ -28,6 +28,7 @@
 mod fb;
 mod input;
 mod sys;
+mod watchdog;
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -46,6 +47,7 @@ use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_CO
 use fb::Framebuffer;
 use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_POWER};
 use sys::{Config, Log, StatusFifo};
+use watchdog::Phase;
 
 const EXIT_RESTART: i32 = 11;
 /// Ask the launcher to reboot the device once we have exited and released
@@ -53,6 +55,10 @@ const EXIT_RESTART: i32 = 11;
 /// kernel on the Mini).
 const EXIT_REBOOT: i32 = 12;
 const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
+/// A blocking step (font read, render, panel wait, log write) that lasts
+/// this long is a hang: the watchdog restarts the reader. Every armed step
+/// normally finishes in under a second; the panel wait gives up after 4 s.
+const WATCHDOG_BUDGET: Duration = Duration::from_secs(20);
 const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 
 struct DiskLoader {
@@ -63,6 +69,7 @@ struct DiskLoader {
 impl FontLoader for DiskLoader {
     fn load(&mut self, font_id: u16) -> Option<Vec<u8>> {
         let path = &self.paths.iter().find(|(id, _)| *id == font_id)?.1;
+        let _phase = watchdog::enter(Phase::Font, font_id as u32);
         fs::read(self.dir.join(path)).ok()
     }
 }
@@ -134,6 +141,7 @@ impl SleepCards {
         if self.count == 0 {
             return None;
         }
+        let _phase = watchdog::enter(Phase::Read, 0);
         let seq: u32 = fs::read_to_string(&self.seq_path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         let idx = ((seq as u64 * 7919) % self.count as u64) as u32;
         let _ = fs::write(&self.seq_path, format!("{}\n", seq.wrapping_add(1)));
@@ -178,6 +186,7 @@ fn render_screen(
     curve: &ToneCurve,
     threshold: u8,
 ) -> Result<Vec<u8>, String> {
+    let _phase = watchdog::enter(Phase::Render, if app.screen == Screen::Reading { app.page() as u32 } else { 0 });
     let idx = PackIndex::parse(idx_bytes).map_err(|e| format!("{e:?}"))?;
     let page = idx
         .page_loc(app.page())
@@ -254,6 +263,7 @@ impl Reader {
                 return Err(format!("card font {id} missing"));
             }
         }
+        let _phase = watchdog::enter(Phase::Render, 0);
         let Reader { fonts, canvas, cache, curve, app, .. } = self;
         canvas.clear();
         let faces = fonts.faces();
@@ -262,6 +272,7 @@ impl Reader {
     }
 
     fn save_state(&self, log: &Log) {
+        let _phase = watchdog::enter(Phase::State, 0);
         if let Err(e) = fs::write(&self.state_path, self.app.state.to_text()) {
             log.line(&format!("could not save state: {e}"));
         }
@@ -322,6 +333,15 @@ impl Reader {
             }
             Err(e) => log.line(&format!("render error: {e}")),
         }
+        log_panel(fb, log);
+    }
+}
+
+/// A panel wait that gave up or failed is worth a log line: it is the
+/// first sign of a controller or panel-power problem.
+fn log_panel(fb: &mut Framebuffer, log: &Log) {
+    if let Some(w) = fb.take_warning() {
+        log.line(&w);
     }
 }
 
@@ -379,6 +399,7 @@ fn usb_script(script: &str, action: &str, log: &Log) -> bool {
     let mut fields = version.trim().split(',');
     let sn = fields.next().unwrap_or("").to_string();
     let fw = fields.nth(1).unwrap_or("").to_string();
+    let _phase = watchdog::enter(Phase::Usb, 0);
     let status = Command::new("/bin/sh")
         .arg(script)
         .env("ACTION", action)
@@ -450,6 +471,11 @@ fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
 }
 
+/// `revents` bits that mean the descriptor is dead: `poll` then returns at
+/// once every time, so a loop that ignores them spins and never reaches
+/// its idle work (prefetch, log flush, idle sleep).
+const POLL_BAD: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
 /// Why the device should be awake.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wake {
@@ -468,6 +494,7 @@ enum Wake {
 /// once more at the end). Used for every wait inside the sleep loop so a
 /// cable plugged in while the device dozes still gets the USB prompt.
 fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>, timeout_ms: i32, log: Option<&Log>) -> Wake {
+    let _phase = watchdog::enter(Phase::Idle, 0);
     let started = Instant::now();
     let end = started + Duration::from_millis(timeout_ms as u64);
     let mut raw = Vec::new();
@@ -483,6 +510,11 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
             fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
         }
         if poll(&mut fds, left.min(2000)) > 0 {
+            // A descriptor in error is readable forever; the main loop
+            // reopens it, here just avoid spinning until the timeout.
+            if fds.iter().any(|f| f.revents & POLL_BAD != 0) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             for (i, k) in keys.iter_mut().enumerate() {
                 if fds[i].revents != 0 {
                     raw.clear();
@@ -561,6 +593,7 @@ fn sleep_cycle(
             let _ = fb.refresh(true, fb::WAVEFORM_GC16);
             fb.wait_previous();
             log.line(&format!("sleep card drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
+            log_panel(fb, log);
         }
         None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
     }
@@ -710,7 +743,7 @@ fn probe(mut fb: Framebuffer, touch: Option<Touch>, mut keys: Vec<Device>, log: 
 }
 
 /// Open the key devices: `auto` = every event device except the touch panel.
-fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<Device> {
+fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<(String, Device)> {
     let paths: Vec<String> = if spec == "auto" {
         sys::input_devices().into_iter().map(|(p, _)| p).filter(|p| p != touch_dev).collect()
     } else {
@@ -721,7 +754,7 @@ fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<Device> {
         match Device::open(&p) {
             Ok(d) => {
                 log.line(&format!("keys: {p}"));
-                out.push(d);
+                out.push((p, d));
             }
             Err(e) => log.line(&format!("key device {p} unavailable: {e}")),
         }
@@ -765,7 +798,8 @@ fn main() {
         (f.width, f.height)
     };
     let touch_dev = cfg.get("touch_dev", "/dev/input/event1");
-    let touch = match Touch::open(&touch_dev, TouchMap::parse(&cfg.get("touch", "swapxy,mirrorx")), w, h) {
+    let touch_map = TouchMap::parse(&cfg.get("touch", "swapxy,mirrorx"));
+    let touch = match Touch::open(&touch_dev, touch_map, w, h) {
         Ok(t) => {
             log.line(&t.describe());
             Some(t)
@@ -775,13 +809,45 @@ fn main() {
             None
         }
     };
-    let keys = open_keys(&cfg.get("keys_dev", "auto"), &touch_dev, &log);
+    let (mut key_paths, keys): (Vec<String>, Vec<Device>) = open_keys(&cfg.get("keys_dev", "auto"), &touch_dev, &log).into_iter().unzip();
     if do_probe {
         probe(fb.take().unwrap(), touch, keys, &log);
         return;
     }
     let mut touch = touch;
     let mut keys = keys;
+    let mut touch_errors = 0u32;
+    let mut key_errors = 0u32;
+
+    // From here on a step that blocks for too long restarts the reader
+    // (see `watchdog`): the user gets a message instead of a dead screen,
+    // and the log says which step it was.
+    {
+        let (log_path, t0) = log.path_and_start();
+        let fb_path = cfg.get("fb", "/dev/fb0");
+        watchdog::start(WATCHDOG_BUDGET, move |phase, detail, for_| {
+            let secs = for_.as_secs();
+            let what = match phase {
+                Phase::Font | Phase::Render | Phase::PanelWait | Phase::PanelUpdate => format!("{} {detail}", phase.name()),
+                _ => phase.name().to_string(),
+            };
+            sys::append_line(&log_path, t0, &format!("watchdog: main thread stuck {secs} s in {what}; restarting"));
+            // Flush that line from a thread of its own: if the card is what
+            // is stuck, the sync never returns and must not stop the restart.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+                unsafe { libc::sync() };
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+            // The panel is the one channel that does not go through the card.
+            if let Ok(mut fb) = Framebuffer::open(&fb_path, "none") {
+                let line = format!("STUCK {secs} S IN {}", what.to_uppercase());
+                show_message(&mut fb, &["MIDAD", &line, "RESTARTING"], false);
+            }
+            process::exit(EXIT_RESTART);
+        });
+    }
     let mut fifo = match StatusFifo::open("/tmp/nickel-hardware-status") {
         Ok(f) => Some(f),
         Err(e) => {
@@ -792,6 +858,7 @@ fn main() {
 
     // Pack and state.
     let pack_dir = base.join("quran");
+    let _phase = watchdog::enter(Phase::Read, 0);
     let idx_bytes = match fs::read(pack_dir.join("pack.idx")) {
         Ok(b) => b,
         Err(e) => fail(&mut fb, &log, &format!("NO PACK: {e}"), 3),
@@ -814,6 +881,7 @@ fn main() {
     };
     let state_path = base.join("state.txt");
     let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
+    drop(_phase);
     let mut app = App::new(state.clone());
     {
         let idx = PackIndex::parse(&idx_bytes).unwrap();
@@ -915,7 +983,44 @@ fn main() {
         if let Some(p) = power_pressed {
             timeout = timeout.min((Duration::from_secs(1).saturating_sub(p.elapsed()).as_millis() as i32).max(20));
         }
+        watchdog::set(Phase::Idle, 0);
         let n = poll(&mut fds, timeout);
+        // A dead descriptor (the touch panel or the switch going away after a
+        // resume) makes poll return at once forever: reopen it, or drop it.
+        if n > 0 {
+            if let Some(i) = touch_i {
+                if fds[i].revents & POLL_BAD != 0 {
+                    touch_errors += 1;
+                    log.line(&format!("touch device error (revents {:#x}, {touch_errors}): reopening", fds[i].revents));
+                    touch = if touch_errors <= 5 {
+                        Touch::open(&touch_dev, touch_map, w, h).map_err(|e| log.line(&format!("touch device unavailable: {e}"))).ok()
+                    } else {
+                        log.line("touch device given up");
+                        None
+                    };
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
+            let mut j = 0;
+            while j < keys.len() {
+                if fds[keys_i + j].revents & POLL_BAD != 0 {
+                    key_errors += 1;
+                    log.line(&format!("key device {} error (revents {:#x}, {key_errors}): reopening", key_paths[j], fds[keys_i + j].revents));
+                    match Device::open(&key_paths[j]) {
+                        Ok(d) if key_errors <= 5 => keys[j] = d,
+                        _ => {
+                            log.line(&format!("key device {} dropped", key_paths[j]));
+                            keys.remove(j);
+                            key_paths.remove(j);
+                            continue;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                j += 1;
+            }
+        }
         let mut sleep_now = false;
         if let Some(p) = power_pressed {
             if p.elapsed() >= Duration::from_secs(1) {
@@ -1122,6 +1227,7 @@ fn main() {
                 }
                 Err(e) => log.line(&format!("render error: {e}")),
             }
+            log_panel(&mut fb, &log);
             need_prefetch = reader.app.screen == Screen::Reading;
         }
     }
