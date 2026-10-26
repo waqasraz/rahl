@@ -527,9 +527,22 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
             fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
         }
         if poll(&mut fds, left.min(2000)) > 0 {
-            // A descriptor in error is readable forever; the main loop
-            // reopens it, here just avoid spinning until the timeout.
-            if fds.iter().any(|f| f.revents & POLL_BAD != 0) {
+            // A dead descriptor is readable for ever and delivers nothing;
+            // with the switch's, nothing could wake the device. Reopen it
+            // here, not only in the main loop, before the next suspend.
+            for (i, k) in keys.iter_mut().enumerate() {
+                if fds[i].revents & POLL_BAD != 0 {
+                    let r = k.reopen();
+                    if let Some(log) = log {
+                        let outcome = r.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string());
+                        log.line(&format!("key device {} error (revents {:#x}) while asleep: reopen {outcome}", k.path(), fds[i].revents));
+                    }
+                    fds[i].revents = 0;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if fifo.is_some() && fds[fifo_i].revents & POLL_BAD != 0 {
+                fds[fifo_i].revents = 0;
                 std::thread::sleep(Duration::from_millis(50));
             }
             for (i, k) in keys.iter_mut().enumerate() {
