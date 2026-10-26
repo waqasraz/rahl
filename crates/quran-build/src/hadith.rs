@@ -199,6 +199,46 @@ fn clean(text: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The English texts in the hadith-api mirror lose their last characters:
+/// the final full stop and, when the hadith ends inside a quotation, the
+/// closing quote mark (7456 of 7580 Bukhari texts end without punctuation
+/// and 4337 have an odd number of `"`); the narrator line also lacks the
+/// space after the colon (`Narrated \`Aisha:Allah's Messenger`). Put them
+/// back so the card does not read as cut off.
+fn repair_english(text: &str) -> String {
+    let mut s = String::with_capacity(text.len() + 3);
+    let mut fixed_colon = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        s.push(c);
+        if c == ':' && !fixed_colon {
+            fixed_colon = true;
+            if let Some(&n) = chars.peek() {
+                if n.is_alphabetic() || matches!(n, '`' | '\'' | '"' | '(') {
+                    s.push(' ');
+                }
+            }
+        }
+    }
+    if s.is_empty() {
+        return s;
+    }
+    let unbalanced = s.matches('"').count() % 2 == 1;
+    // A balanced closing quote with no stop before it is also an ending
+    // the mirror ate; put the stop inside the quotation.
+    let ends_quote = !unbalanced && s.ends_with('"');
+    if ends_quote {
+        s.pop();
+    }
+    if !s.ends_with(['.', '?', '!']) {
+        s.push('.');
+    }
+    if unbalanced || ends_quote {
+        s.push('"');
+    }
+    s
+}
+
 const CLOSING: &[char] = &['،', '؛', ':', '.', '؟', '!', '»', ')', ']', '}', ',', ';', '?'];
 const OPENING: &[char] = &['«', '(', '[', '{'];
 
@@ -325,7 +365,7 @@ pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usi
             break;
         }
         let ar_text = clean(&a.text);
-        let en_text = clean(&e.text);
+        let en_text = repair_english(&clean(&e.text));
         if ar_text.is_empty() || en_text.is_empty() {
             skipped_empty += 1;
             continue;
@@ -440,4 +480,20 @@ pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usi
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::repair_english;
+
+    #[test]
+    fn puts_back_what_the_mirror_dropped() {
+        assert_eq!(repair_english("Narrated `Aisha:Allah's Messenger said, \"I seek refuge"), "Narrated `Aisha: Allah's Messenger said, \"I seek refuge.\"");
+        assert_eq!(repair_english("Narrated Abu Huraira: He said: it was cancelled (made unlawful)"), "Narrated Abu Huraira: He said: it was cancelled (made unlawful).");
+        assert_eq!(repair_english("He asked, \"Is it so?"), "He asked, \"Is it so?\"");
+        assert_eq!(repair_english("Complete already."), "Complete already.");
+        assert_eq!(repair_english("He said, \"Yes.\""), "He said, \"Yes.\"");
+        assert_eq!(repair_english("He said, \"Yes\""), "He said, \"Yes.\"");
+        assert_eq!(repair_english(""), "");
+    }
 }

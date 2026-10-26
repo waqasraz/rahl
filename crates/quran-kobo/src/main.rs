@@ -7,9 +7,12 @@
 //!
 //!   midad [--base DIR]        run the reader (default DIR: /mnt/onboard/.adds/midad)
 //!   midad [--base DIR] probe  panel / touch diagnostics for 30 s, logged to DIR/midad.log
+//!   midad message LINE...     show the lines on the panel and exit (the launcher's
+//!                             reboot steps; touches nothing on the card)
 //!
 //! Exit codes: 0 normal, 11 = restart me (after a USB session the pack and
 //! state are re-read), 12 = reboot the device (an update was dropped),
+//! 13 = the watchdog restarted me (a step hung or a loop spun),
 //! anything else = failure (the boot wrapper then starts the stock reader).
 //!
 //! Config (`DIR/midad.cfg`, key=value, all optional):
@@ -23,11 +26,13 @@
 //!   cache_kib=16384           glyph bitmap cache budget
 //!   gamma=0.8 contrast=1.0    tone curve (see quran_core::output)
 //!   usb_script=/usr/local/Kobo/udev/usb   Kobo's mass-storage export script
+//!   watchdog_s=20             a blocking step longer than this restarts the reader
 //!   log=1
 
 mod fb;
 mod input;
 mod sys;
+mod watchdog;
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -46,13 +51,23 @@ use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_CO
 use fb::Framebuffer;
 use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_POWER};
 use sys::{Config, Log, StatusFifo};
+use watchdog::Phase;
 
 const EXIT_RESTART: i32 = 11;
 /// Ask the launcher to reboot the device once we have exited and released
 /// the panel and input devices (rebooting from inside the reader hung the
 /// kernel on the Mini).
 const EXIT_REBOOT: i32 = 12;
+/// The watchdog ended the reader: the launcher restarts it, and reboots
+/// the device after three quick ones in a row.
+const EXIT_WATCHDOG: i32 = 13;
 const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
+/// A blocking step (font read, render, panel wait, log write) that lasts
+/// this long is a hang: the watchdog restarts the reader. Every armed step
+/// normally finishes in under a second; the panel wait gives up after 4 s.
+const DEFAULT_WATCHDOG_S: u32 = 20;
+/// Heartbeat for the launcher (tmpfs): see `watchdog`.
+const HEARTBEAT: &str = "/tmp/midad.alive";
 const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 
 struct DiskLoader {
@@ -63,6 +78,7 @@ struct DiskLoader {
 impl FontLoader for DiskLoader {
     fn load(&mut self, font_id: u16) -> Option<Vec<u8>> {
         let path = &self.paths.iter().find(|(id, _)| *id == font_id)?.1;
+        let _phase = watchdog::enter(Phase::Font, font_id as u32);
         fs::read(self.dir.join(path)).ok()
     }
 }
@@ -134,6 +150,7 @@ impl SleepCards {
         if self.count == 0 {
             return None;
         }
+        let _phase = watchdog::enter(Phase::Read, 0);
         let seq: u32 = fs::read_to_string(&self.seq_path).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         let idx = ((seq as u64 * 7919) % self.count as u64) as u32;
         let _ = fs::write(&self.seq_path, format!("{}\n", seq.wrapping_add(1)));
@@ -178,6 +195,7 @@ fn render_screen(
     curve: &ToneCurve,
     threshold: u8,
 ) -> Result<Vec<u8>, String> {
+    let _phase = watchdog::enter(Phase::Render, if app.screen == Screen::Reading { app.page() as u32 } else { 0 });
     let idx = PackIndex::parse(idx_bytes).map_err(|e| format!("{e:?}"))?;
     let page = idx
         .page_loc(app.page())
@@ -254,6 +272,7 @@ impl Reader {
                 return Err(format!("card font {id} missing"));
             }
         }
+        let _phase = watchdog::enter(Phase::Render, 0);
         let Reader { fonts, canvas, cache, curve, app, .. } = self;
         canvas.clear();
         let faces = fonts.faces();
@@ -262,6 +281,7 @@ impl Reader {
     }
 
     fn save_state(&self, log: &Log) {
+        let _phase = watchdog::enter(Phase::State, 0);
         if let Err(e) = fs::write(&self.state_path, self.app.state.to_text()) {
             log.line(&format!("could not save state: {e}"));
         }
@@ -322,6 +342,15 @@ impl Reader {
             }
             Err(e) => log.line(&format!("render error: {e}")),
         }
+        log_panel(fb, log);
+    }
+}
+
+/// A panel wait that gave up or failed is worth a log line: it is the
+/// first sign of a controller or panel-power problem.
+fn log_panel(fb: &mut Framebuffer, log: &Log) {
+    if let Some(w) = fb.take_warning() {
+        log.line(&w);
     }
 }
 
@@ -375,10 +404,14 @@ enum Usb {
 /// or ACTION=remove (re-mount it). The identity fields mirror what the stock
 /// reader passes so the host sees the same device.
 fn usb_script(script: &str, action: &str, log: &Log) -> bool {
-    let version = fs::read_to_string("/mnt/onboard/.kobo/version").unwrap_or_default();
+    let version = {
+        let _phase = watchdog::enter(Phase::Read, 0);
+        fs::read_to_string("/mnt/onboard/.kobo/version").unwrap_or_default()
+    };
     let mut fields = version.trim().split(',');
     let sn = fields.next().unwrap_or("").to_string();
     let fw = fields.nth(1).unwrap_or("").to_string();
+    let _phase = watchdog::enter(Phase::Usb, 0);
     let status = Command::new("/bin/sh")
         .arg(script)
         .env("ACTION", action)
@@ -434,8 +467,13 @@ fn end_storage(fb: &mut Framebuffer, log: &Log, script: &str, base: &Path) -> ! 
     usb_script(script, "remove", log);
     log.resume();
     log.line("usb session ended");
-    if Path::new(UPDATE_TARBALL).exists() || base.join("reboot").exists() {
+    let update = {
+        let _phase = watchdog::enter(Phase::State, 0);
+        let u = Path::new(UPDATE_TARBALL).exists() || base.join("reboot").exists();
         let _ = fs::remove_file(base.join("reboot"));
+        u
+    };
+    if update {
         log.line("update tarball or reboot marker found: asking the launcher to reboot");
         log.sync_if_dirty();
         show_message(fb, &["UPDATE FOUND", "REBOOTING"], false);
@@ -450,12 +488,17 @@ fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> i32 {
     unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) }
 }
 
+/// `revents` bits that mean the descriptor is dead: `poll` then returns at
+/// once every time, so a loop that ignores them spins and never reaches
+/// its idle work (prefetch, log flush, idle sleep).
+const POLL_BAD: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+
 /// Why the device should be awake.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wake {
     None,
-    /// Power-switch event.
-    Switch,
+    /// Power-switch press, `after_ms` into the wait.
+    Switch { after_ms: u32 },
     /// A line from udev (USB plug/unplug) is waiting in `status_lines`.
     Status,
     /// External power appeared or went away.
@@ -468,6 +511,7 @@ enum Wake {
 /// once more at the end). Used for every wait inside the sleep loop so a
 /// cable plugged in while the device dozes still gets the USB prompt.
 fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>, timeout_ms: i32, log: Option<&Log>) -> Wake {
+    let _phase = watchdog::enter(Phase::Idle, 0);
     let started = Instant::now();
     let end = started + Duration::from_millis(timeout_ms as u64);
     let mut raw = Vec::new();
@@ -483,6 +527,24 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
             fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
         }
         if poll(&mut fds, left.min(2000)) > 0 {
+            // A dead descriptor is readable for ever and delivers nothing;
+            // with the switch's, nothing could wake the device. Reopen it
+            // here, not only in the main loop, before the next suspend.
+            for (i, k) in keys.iter_mut().enumerate() {
+                if fds[i].revents & POLL_BAD != 0 {
+                    let r = k.reopen();
+                    if let Some(log) = log {
+                        let outcome = r.as_ref().map(|_| "ok".to_string()).unwrap_or_else(|e| e.to_string());
+                        log.line(&format!("key device {} error (revents {:#x}) while asleep: reopen {outcome}", k.path(), fds[i].revents));
+                    }
+                    fds[i].revents = 0;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if fifo.is_some() && fds[fifo_i].revents & POLL_BAD != 0 {
+                fds[fifo_i].revents = 0;
+                std::thread::sleep(Duration::from_millis(50));
+            }
             for (i, k) in keys.iter_mut().enumerate() {
                 if fds[i].revents != 0 {
                     raw.clear();
@@ -495,7 +557,7 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
                     // Presses only: the release of the slide that put the
                     // device to sleep can arrive late and must not abort it.
                     if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
-                        return Wake::Switch;
+                        return Wake::Switch { after_ms: started.elapsed().as_millis() as u32 };
                     }
                 }
             }
@@ -561,6 +623,7 @@ fn sleep_cycle(
             let _ = fb.refresh(true, fb::WAVEFORM_GC16);
             fb.wait_previous();
             log.line(&format!("sleep card drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
+            log_panel(fb, log);
         }
         None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
     }
@@ -583,6 +646,7 @@ fn sleep_cycle(
             break;
         }
         let t = Instant::now();
+        let irq_before = sys::interrupts();
         let entered = sys::suspend_enter(log);
         sys::suspend_finish();
         match entered {
@@ -592,13 +656,19 @@ fn sleep_cycle(
                 // A real wake-up shows a power-switch event, a status line
                 // from udev or a change of external power within a moment.
                 let slept_ms = t.elapsed().as_millis();
+                // The lines that fired include the one that woke us; the
+                // kernel itself never says.
+                log.line(&format!("irqs over suspend: {}", sys::interrupts_diff(&irq_before, &sys::interrupts())));
                 let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500, Some(log));
                 // NTX kernels report a power-key press after every resume,
-                // whatever woke the device, so a key within seconds of
-                // going down proves nothing. A cable or a power change does.
+                // whatever woke the device: it is already queued when the
+                // wait starts (logged at +0 ms). A press that arrives later
+                // in the wait is the user's, however short the sleep was;
+                // treating it as noise made the switch look dead. A cable
+                // or a power change is always real.
                 let genuine = match reason {
                     Wake::None => false,
-                    Wake::Switch => slept_ms >= 5000,
+                    Wake::Switch { after_ms } => slept_ms >= 5000 || after_ms > 400,
                     Wake::Status | Wake::Power => true,
                 };
                 if genuine {
@@ -709,8 +779,41 @@ fn probe(mut fb: Framebuffer, touch: Option<Touch>, mut keys: Vec<Device>, log: 
     log.line("probe done");
 }
 
+/// Consecutive failures of one input device. A dead descriptor is expected
+/// after some resumes, so a reopen that then works for a minute does not
+/// count against the limit; only a device that keeps dying is given up.
+struct Flaky {
+    count: u32,
+    last: Option<Instant>,
+}
+
+impl Flaky {
+    const QUIET: Duration = Duration::from_secs(60);
+
+    fn new() -> Self {
+        Flaky { count: 0, last: None }
+    }
+
+    /// Forget past failures (after a resume: `Instant` does not advance
+    /// through suspend, so the quiet minute cannot be measured across it).
+    fn reset(&mut self) {
+        self.count = 0;
+        self.last = None;
+    }
+
+    /// Record a failure; returns how many in a row.
+    fn hit(&mut self) -> u32 {
+        if self.last.map(|t| t.elapsed() > Self::QUIET).unwrap_or(true) {
+            self.count = 0;
+        }
+        self.count += 1;
+        self.last = Some(Instant::now());
+        self.count
+    }
+}
+
 /// Open the key devices: `auto` = every event device except the touch panel.
-fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<Device> {
+fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<(String, Device)> {
     let paths: Vec<String> = if spec == "auto" {
         sys::input_devices().into_iter().map(|(p, _)| p).filter(|p| p != touch_dev).collect()
     } else {
@@ -721,7 +824,7 @@ fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<Device> {
         match Device::open(&p) {
             Ok(d) => {
                 log.line(&format!("keys: {p}"));
-                out.push(d);
+                out.push((p, d));
             }
             Err(e) => log.line(&format!("key device {p} unavailable: {e}")),
         }
@@ -732,10 +835,58 @@ fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<Device> {
     out
 }
 
+/// Arm the hang detector (see `watchdog`). From here on a step that blocks
+/// for too long, or a loop that spins, restarts the reader: the user gets
+/// a message instead of a dead screen and the log says which step it was.
+/// The launcher watches the heartbeat file for the one case this cannot
+/// handle, the main thread stuck inside the kernel.
+fn start_watchdog(cfg: &Config, log: &Log) {
+    let (log_path, t0) = log.path_and_start();
+    let fb_path = cfg.get("fb", "/dev/fb0");
+    let budget = Duration::from_secs(cfg.get_u32("watchdog_s", DEFAULT_WATCHDOG_S).max(5) as u64);
+    let slow_log = log_path.clone();
+    watchdog::start(watchdog::Hooks {
+        budget,
+        heartbeat: Some(PathBuf::from(HEARTBEAT)),
+        on_slow: Box::new(move |f| {
+            // The watchdog thread never touches the card itself.
+            let (p, msg) = (slow_log.clone(), format!("watchdog: slow: {}", f.describe()));
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || sys::append_line(&p, t0, &msg));
+        }),
+        on_fire: Box::new(move |f| {
+            // The log line and the sync run on a thread of their own: if
+            // the card is what is stuck they never return and must not
+            // stop the restart.
+            let msg = format!("watchdog: main thread {}; restarting", f.describe());
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
+                sys::append_line(&log_path, t0, &msg);
+                unsafe { libc::sync() };
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(3));
+            // The panel is the one channel that does not go through the
+            // card; it gets a budget too, in case the controller is the
+            // problem.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let line = f.panel_line();
+            let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
+                if let Ok(mut fb) = Framebuffer::open(&fb_path, "none") {
+                    show_message(&mut fb, &["MIDAD", &line, "RESTARTING"], false);
+                }
+                let _ = tx.send(());
+            });
+            let _ = rx.recv_timeout(Duration::from_secs(6));
+            process::exit(EXIT_WATCHDOG);
+        }),
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut base = PathBuf::from(DEFAULT_BASE);
     let mut do_probe = false;
+    let mut message: Option<Vec<String>> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -744,13 +895,29 @@ fn main() {
                 i += 1;
             }
             "probe" => do_probe = true,
+            "message" => {
+                message = Some(args[i + 1..].to_vec());
+                break;
+            }
             other => eprintln!("ignoring argument {other}"),
         }
         i += 1;
     }
     let cfg = Config::load(&base.join("midad.cfg"));
+    if let Some(lines) = message {
+        // The launcher announces each step of a reboot this way: the panel
+        // keeps the last message through a kernel hang, so it names the
+        // step that hung. The card may already be unmounted, so no log.
+        let lines: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        match Framebuffer::open(&cfg.get("fb", "/dev/fb0"), &cfg.get("rotate", "auto")) {
+            Ok(mut fb) => show_message(&mut fb, &lines, false),
+            Err(e) => eprintln!("framebuffer: {e}"),
+        }
+        return;
+    }
     let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1");
     log.line(&format!("midad start, base {}", base.display()));
+    start_watchdog(&cfg, &log);
     for l in sys::diagnostics() {
         log.line(&l);
     }
@@ -765,7 +932,8 @@ fn main() {
         (f.width, f.height)
     };
     let touch_dev = cfg.get("touch_dev", "/dev/input/event1");
-    let touch = match Touch::open(&touch_dev, TouchMap::parse(&cfg.get("touch", "swapxy,mirrorx")), w, h) {
+    let touch_map = TouchMap::parse(&cfg.get("touch", "swapxy,mirrorx"));
+    let touch = match Touch::open(&touch_dev, touch_map, w, h) {
         Ok(t) => {
             log.line(&t.describe());
             Some(t)
@@ -775,13 +943,16 @@ fn main() {
             None
         }
     };
-    let keys = open_keys(&cfg.get("keys_dev", "auto"), &touch_dev, &log);
+    let (mut key_paths, keys): (Vec<String>, Vec<Device>) = open_keys(&cfg.get("keys_dev", "auto"), &touch_dev, &log).into_iter().unzip();
     if do_probe {
         probe(fb.take().unwrap(), touch, keys, &log);
         return;
     }
     let mut touch = touch;
     let mut keys = keys;
+    let mut touch_errors = Flaky::new();
+    let mut key_errors: Vec<Flaky> = keys.iter().map(|_| Flaky::new()).collect();
+
     let mut fifo = match StatusFifo::open("/tmp/nickel-hardware-status") {
         Ok(f) => Some(f),
         Err(e) => {
@@ -792,6 +963,7 @@ fn main() {
 
     // Pack and state.
     let pack_dir = base.join("quran");
+    let _phase = watchdog::enter(Phase::Read, 0);
     let idx_bytes = match fs::read(pack_dir.join("pack.idx")) {
         Ok(b) => b,
         Err(e) => fail(&mut fb, &log, &format!("NO PACK: {e}"), 3),
@@ -814,6 +986,7 @@ fn main() {
     };
     let state_path = base.join("state.txt");
     let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
+    drop(_phase);
     let mut app = App::new(state.clone());
     {
         let idx = PackIndex::parse(&idx_bytes).unwrap();
@@ -915,7 +1088,50 @@ fn main() {
         if let Some(p) = power_pressed {
             timeout = timeout.min((Duration::from_secs(1).saturating_sub(p.elapsed()).as_millis() as i32).max(20));
         }
+        watchdog::set(Phase::Idle, 0);
         let n = poll(&mut fds, timeout);
+        // A dead descriptor (the touch panel or the switch going away after a
+        // resume) makes poll return at once forever: reopen it, or drop it.
+        if n > 0 {
+            if let Some(i) = touch_i {
+                if fds[i].revents & POLL_BAD != 0 {
+                    let count = touch_errors.hit();
+                    log.line(&format!("touch device error (revents {:#x}, {count} in a row): reopening", fds[i].revents));
+                    touch = if count <= 5 {
+                        Touch::open(&touch_dev, touch_map, w, h).map_err(|e| log.line(&format!("touch device unavailable: {e}"))).ok()
+                    } else {
+                        log.line("touch device given up");
+                        None
+                    };
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            }
+            // Highest index first: a removal then leaves the lower indices,
+            // and their slots in `fds`, where they were.
+            let mut recovered = false;
+            for j in (0..keys.len()).rev() {
+                if fds[keys_i + j].revents & POLL_BAD != 0 {
+                    let count = key_errors[j].hit();
+                    log.line(&format!("key device {} error (revents {:#x}, {count} in a row): reopening", key_paths[j], fds[keys_i + j].revents));
+                    match Device::open(&key_paths[j]) {
+                        Ok(d) if count <= 5 => keys[j] = d,
+                        _ => {
+                            log.line(&format!("key device {} dropped", key_paths[j]));
+                            keys.remove(j);
+                            key_paths.remove(j);
+                            key_errors.remove(j);
+                        }
+                    }
+                    recovered = true;
+                }
+            }
+            if recovered {
+                // The old `fds` no longer match the devices: poll again.
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
         let mut sleep_now = false;
         if let Some(p) = power_pressed {
             if p.elapsed() >= Duration::from_secs(1) {
@@ -965,6 +1181,8 @@ fn main() {
             }
             if !idle_sleep.is_zero() && last_activity.elapsed() >= idle_sleep && usb == Usb::Idle {
                 sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "idle");
+                touch_errors.reset();
+                key_errors.iter_mut().for_each(Flaky::reset);
                 power_pressed = None;
                 last_wake = Instant::now();
                 last_power = Instant::now();
@@ -1047,6 +1265,8 @@ fn main() {
 
         if sleep_now && usb == Usb::Idle {
             sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "power switch");
+            touch_errors.reset();
+            key_errors.iter_mut().for_each(Flaky::reset);
             power_pressed = None;
             last_wake = Instant::now();
             last_power = Instant::now();
@@ -1066,6 +1286,7 @@ fn main() {
         }
         if !confirmed && refresh_ok {
             confirmed = true;
+            let _phase = watchdog::enter(Phase::State, 0);
             let _ = fs::write(&ok_path, "panel refresh and touch input confirmed\n");
             let _ = fs::remove_file(base.join("attempts"));
             log.mark_dirty();
@@ -1122,6 +1343,7 @@ fn main() {
                 }
                 Err(e) => log.line(&format!("render error: {e}")),
             }
+            log_panel(&mut fb, &log);
             need_prefetch = reader.app.screen == Screen::Reading;
         }
     }

@@ -60,7 +60,10 @@ port must do. The core (`quran-core`) already handles the items marked
 - **Never reboot from inside the reader.** Rebooting with the framebuffer
   mapped and the input devices open hung the Kobo kernel with a black
   panel until a hard reset. The reader exits with a code and the launcher
-  reboots after it has gone, forcing it if the normal reboot stalls.
+  reboots after it has gone. That hung too (black panel, LED on, until the
+  switch was held), and a `reboot` through init kills the launcher before
+  any fallback runs, so the launcher now reboots in announced steps
+  (unmount, `reboot -f`, SysRq, power off) with each step on the panel.
 - **Show something while asleep.** The hadith card (`quran_core::hadith`)
   is pre-shaped on the PC and read one card at a time, so the sleep screen
   costs one file read and a glyph pass. Any device can use the same
@@ -86,6 +89,48 @@ port must do. The core (`quran-core`) already handles the items marked
   (card index, card spans) are checked against the file size before any
   buffer is allocated; a corrupt file disables the feature instead of
   aborting the reader.
+- **Proof-read the data on the device, not in the JSON.** Every sleep
+  card's translation ended mid-sentence ("...when he promises") because
+  the hadith-api mirror drops the last full stop and closing quote of
+  each English text and the space after the narrator's colon; the Arabic
+  is intact. Nothing in the pipeline could notice: the words were all
+  there and the layout fitted. The build now repairs the endings, and
+  the previews written by `quran-build hadith` are the check. Any text
+  source for the X4 (translations, tafsir) deserves the same first look
+  at the ends of a few entries before it is baked into a pack.
+- **A freeze is not a crash, and the log must say where.** The Mini froze
+  once after a page turn: the launcher logged no exit, so the process was
+  alive and blocked, and the log ended on the `page 444` line with the
+  `prefetch` line that always follows it missing. Everything the reader
+  does after a turn goes through either the card (the next page's font) or
+  the panel controller (the wait for the previous update), and the log
+  could not tell which. The fix is structural: the main thread notes the
+  blocking step it is in, a watchdog thread restarts the reader when one
+  lasts too long and shows the step on the panel (the one channel that
+  does not depend on the card), and the panel wait runs on a helper thread
+  with a budget so a controller that stops answering cannot block the
+  reader. The X4 needs the same: a task watchdog with a named phase, a
+  bounded wait on the EPD driver, and a message on the panel before any
+  reset, because a frozen kiosk gets a hard reset from its user and the
+  hard reset is what corrupts the card.
+- **One watchdog is three.** A named-phase timeout catches a step that
+  blocks; it misses a loop that spins (every iteration re-enters the idle
+  phase) and a thread stuck inside the kernel (the process cannot exit
+  while one of its threads is in an uninterruptible wait). The Kobo port
+  therefore also samples the main thread's CPU time (80 % of a 20 s window
+  is a busy loop, whatever the phase says) and writes a heartbeat to RAM
+  that the launcher checks, rebooting when it stops; the launcher counts
+  quick restarts and escalates (restart, reboot, stock reader) so a fault
+  that survives one remedy gets the next. Phases cover every device open
+  and sysfs read as well as the card and the panel, because on this board
+  a power-supply read is an I2C transaction that can time out. On the
+  ESP32 the equivalents are the task watchdog with a named phase, a
+  high-priority task that checks the main task's run counter, and the
+  hardware RTC watchdog as the last resort, fed only by the healthy path.
+- **A dead input descriptor is a busy loop.** `poll` returns at once, for
+  ever, for a descriptor with `POLLERR`/`POLLHUP`, and a loop that reads
+  nothing from it never reaches its idle work (prefetch, log flush, idle
+  sleep) and looks frozen. Check those bits and reopen or drop the device.
 
 ## USB and recovery
 
@@ -157,6 +202,19 @@ port must do. The core (`quran-core`) already handles the items marked
 
 - On-device confirmation that the suspend guard holds sleep until the
   switch, cable or charger ends it (log shows the kernel's wake reason).
+- The cause of the freeze after a page turn (2026-10-25, page 443 → 444,
+  about 100 s after a run of aborted suspends): the watchdog build will
+  name the step the next time it happens.
+- Suspend never holds on the Mini: every logged attempt resumes by itself
+  about a second after `mem`, with the kernel's synthetic power-key press,
+  and the panel power chip (TPS65185) times out on I2C at each resume.
+  The reader backs off and dozes awake on the card, so a long "sleep" is
+  mostly an awake device cycling suspend once a minute. The `/proc/
+  interrupts` difference now logged on each resume is to name the wake
+  source; the RTC alarm (disabled by rcS) and Wi-Fi (not loaded) are out.
+- The reboot after a USB session with an update dropped leaves the Mini
+  black with the LED on until the power switch is held (2026-10-26); the
+  stepwise launcher reboot will show which step hangs.
 - Wi-Fi over-the-air updates (Railway server) for the Kobo; parked.
 - Mode B (reflow) rendering in a frontend.
 - X4 frontend itself: the ESP32-S3 build in its own `firmware/` workspace.

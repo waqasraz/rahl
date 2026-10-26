@@ -47,7 +47,12 @@ Sahih al-Bukhari (fawazahmed0's hadith-api mirror of sunnah.com) and the
 Amiri typeface (SIL OFL), shapes every hadith with rustybuzz, breaks and
 justifies lines for the 600×800 screen, and writes `out/pack/hadith.bin`
 (about 5100 cards that fit on one screen, 20 MB) and `out/pack/hadith/`
-(font + license). The device reads one card from disk per sleep.
+(font + license). The device reads one card from disk per sleep. The
+mirror's English texts arrive without their final full stop and closing
+quote and without the space after the narrator's name; the build puts
+them back (`repair_english`), so a card that ends mid-sentence means a
+`hadith.bin` from before 2026-10-25: copy `out/pack/hadith.bin` to
+`.adds/midad/quran/` again.
 
 ## Install
 
@@ -102,7 +107,10 @@ What the Midād part of the tarball contains:
   `idle_sleep_min` (default 10). Cards come in a fixed shuffled order that
   continues across restarts (`.adds/midad/sleep.seq`). If the kernel refuses
   to suspend (logged), the reader dozes on the card, ignores touch, retries
-  every 30 s and wakes on the switch.
+  every 30 s and wakes on the switch. Every resume logs `irqs over
+  suspend:` with the interrupt lines that fired, because this kernel never
+  says what woke it; on this Mini every suspend so far has come back by
+  itself about a second in, and that line is how the cause gets named.
 - USB cable: a prompt appears (from Kobo's udev hook, or from the battery
   reporting a charger when that hook is missed). Tap the top half to connect
   now, the bottom half to keep reading; after `usb_auto_s` seconds (default
@@ -115,6 +123,40 @@ What the Midād part of the tarball contains:
   times, and each start logs the kernel, power supplies, input devices and
   mounts. Expected on this CPU: render well under the 150 ms budget, panel
   refresh (GC16) 400–600 ms.
+- Hang watchdog, three layers. (1) The reader notes which blocking step it
+  is in (device open, sysfs, font read from the card, file read, render,
+  panel wait or update, log, state write, sync, external command). If one
+  lasts `watchdog_s` (default 20) the panel shows `MIDAD / STUCK n S IN
+  <step> / RESTARTING`, the log gets a `watchdog:` line naming the step,
+  and the reader exits with code 13 so the launcher starts it again; no
+  pinhole reset needed. A step over a quarter of the budget is logged as
+  `watchdog: slow:` and the reader carries on. Waiting for input, suspend
+  and the USB export are never counted. (2) The same thread watches the
+  main thread's CPU time: a loop that spins for most of a budget, in any
+  phase, is reported as `BUSY LOOP IN <step>` and restarted the same way.
+  (3) The thread writes a heartbeat to `/tmp/midad.alive` (RAM) every half
+  second while the main thread looks healthy; the launcher reboots the
+  device (`reboot -f`, the same thing as the pinhole) after the heartbeat
+  has been stale for a minute, which is the one case nothing inside the
+  process can end: the main thread stuck inside the kernel. The launcher
+  also logs every exit with its run time, reboots after three quick
+  watchdog restarts in a row (`wd_reboots` counts them) and goes to the
+  stock reader after three such reboots, so USB stays reachable.
+  Separately, a wait for the panel controller gives up after 4 s and logs
+  `panel update N not finished`, so a controller that stops answering
+  slows the reader instead of freezing it. The startup diagnostics now
+  also say whether `/dev/watchdog` exists; the hardware watchdog is not
+  used (on i.MX it cannot be stopped once started, and whether it keeps
+  counting through suspend on this kernel is unknown).
+- Reboots (an update was dropped, or the watchdog gave up) are done by the
+  launcher in steps, each shown on the panel by `midad message` and logged
+  while the card is still mounted: unmount, forced reset (`reboot -f`),
+  SysRq reset, power off. The panel keeps its last message through a
+  kernel hang, so a device sitting on `REBOOT / STEP n ...` names the step
+  that hung: note it before holding the power switch. The stock `reboot`
+  through init is not used, because init kills the launcher first and
+  nothing would survive to try the next step; it is also why earlier
+  hangs after an update left no trace in the log.
 
 ## Getting the drive back, whatever the reader does
 
@@ -144,8 +186,10 @@ install again with `out/kobo/full/` and copy the pack back.
 - `.adds/midad/probe` (empty file): on next boot run a 30 s diagnostic first
   (gray ramp, tap markers; raw touch/key events in `midad.log`). Use it to
   verify the `touch=` mapping and `rotate=` setting.
-- If the reader exits for any reason the launcher starts the stock reader, so
-  the device never stays blank.
+- If the reader exits, the launcher restarts it after a USB session or a
+  watchdog restart (exit codes 11 and 13), reboots the device for an update
+  (12), and starts the stock reader for anything else, so the device never
+  stays blank.
 - Restore the stock boot: copy `out/kobo/restore-KoboRoot.tgz` to
   `.kobo/KoboRoot.tgz` (during any USB session) and unplug. The official
   package restores everything.
