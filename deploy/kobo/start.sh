@@ -37,11 +37,14 @@ panel() {
 
 # Run "$@" for at most $1 seconds, then move on. A sync or unmount that
 # stalls on a stuck card must not keep the next reboot step from running;
-# a `wait` would block on such a child, so completion is a marker in tmpfs.
+# a `wait` would block on such a child, so completion is a marker in tmpfs,
+# one per call, so a command finishing late cannot end a later call's wait.
+BOUNDED_N=0
 bounded() {
 	T=$1
 	shift
-	M=/tmp/midad.done.$$
+	BOUNDED_N=$((BOUNDED_N + 1))
+	M=/tmp/midad.done.$$.$BOUNDED_N
 	rm -f "$M"
 	( "$@" 2>/dev/null; touch "$M" ) &
 	while [ "$T" -gt 0 ] && [ ! -e "$M" ]; do
