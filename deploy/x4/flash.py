@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Install, back up and restore Midād on an Xteink X4 family device.
+
+The device is never erased and its bootloader and partition table are never
+touched. The reader goes into the first app slot (app0 at 0x10000) and the
+boot selector (otadata) is pointed at it; the stock firmware in app1 stays
+where it is. Restoring is writing the backed-up otadata (and, if wanted, the
+backed-up app0) back.
+
+    python deploy/x4/flash.py info                   chip, security, model
+    python deploy/x4/flash.py backup                 full 16 MB dump, read twice and compared
+    python deploy/x4/flash.py install [--env x4pro]  backup (if none) + write app0 + otadata
+    python deploy/x4/flash.py restore                otadata + app0 from the backup (stock boots again)
+    python deploy/x4/flash.py restore --full         the whole backup
+    python deploy/x4/flash.py monitor                serial console
+
+Options: --port COMn (auto by default), --backup FILE, --baud N.
+
+Needs esptool 5 on PATH (`uv tool install esptool`), and PlatformIO for
+`install` (`pio run -e <env>` must have produced firmware.bin).
+"""
+import argparse
+import glob
+import hashlib
+import os
+import re
+import struct
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+BACKUP_DIR = os.path.join(REPO, "out", "x4")
+FLASH_SIZE = 16 * 1024 * 1024
+OTADATA_OFF, OTADATA_LEN = 0xE000, 0x2000
+# App slots per chip: (offset, size) of app0 and app1 (stock S3 table;
+# CrossPoint's C3 table).
+SLOTS = {
+    "esp32s3": [(0x10000, 0x7E0000), (0x7F0000, 0x7E0000)],
+    "esp32c3": [(0x10000, 0x640000), (0x650000, 0x640000)],
+}
+ESP_OTA_IMG_VALID = 2
+
+
+def otadata_image(slot):
+    """An otadata partition image whose single valid entry boots `slot`.
+
+    Entry layout (esp_ota_select_entry_t): seq u32, 20 label bytes, state u32,
+    crc u32 = esp_rom_crc32_le(UINT32_MAX, &seq, 4). The bootloader boots
+    slot (seq - 1) % 2 of the highest valid seq; the second sector is left
+    erased, as the stock image has it.
+    """
+    import zlib
+    seq = 1 + slot
+    entry = struct.pack("<I", seq) + b"\xff" * 20 + struct.pack("<I", ESP_OTA_IMG_VALID)
+    entry += struct.pack("<I", zlib.crc32(struct.pack("<I", seq), 0xFFFFFFFF))
+    sector = entry + b"\xff" * (0x1000 - len(entry))
+    return sector + b"\xff" * 0x1000
+
+
+def active_slot(data):
+    """Which app slot the backed-up otadata boots (None = none valid)."""
+    import zlib
+    best = None
+    for off in (OTADATA_OFF, OTADATA_OFF + 0x1000):
+        seq, state, crc = struct.unpack("<I", data[off:off + 4])[0], struct.unpack("<I", data[off + 24:off + 28])[0], \
+            struct.unpack("<I", data[off + 28:off + 32])[0]
+        if seq == 0xFFFFFFFF or crc != zlib.crc32(struct.pack("<I", seq), 0xFFFFFFFF):
+            continue
+        if best is None or seq > best:
+            best = seq
+    return None if best is None else (best - 1) % 2
+
+
+def slot_empty(data, chip, slot):
+    off, _ = SLOTS[chip][slot]
+    return data[off] == 0xFF  # no image magic (0xE9)
+
+
+def esptool_bin():
+    for name in ("esptool", "esptool.py"):
+        for p in os.environ.get("PATH", "").split(os.pathsep):
+            for ext in ("", ".exe"):
+                f = os.path.join(p, name + ext)
+                if os.path.isfile(f):
+                    return [f]
+    return [sys.executable, "-m", "esptool"]
+
+
+def run(args, port=None, chip=None, baud=None, capture=False):
+    cmd = esptool_bin()
+    if port:
+        cmd += ["--port", port]
+    if chip:
+        cmd += ["--chip", chip]
+    if baud:
+        cmd += ["--baud", str(baud)]
+    cmd += args
+    print("+", " ".join(cmd))
+    if capture:
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        print(r.stdout)
+        if r.returncode != 0:
+            print(r.stderr)
+        return r
+    r = subprocess.run(cmd)
+    if r.returncode != 0:
+        sys.exit("esptool failed (%d)" % r.returncode)
+    return r
+
+
+def detect(port):
+    """Chip id, security state and model from the device."""
+    r = run(["chip-id"], port=port, capture=True)
+    if r.returncode != 0:
+        sys.exit("cannot talk to the device: is it on, plugged in, and unlocked? (see docs/x4.md)")
+    out = r.stdout + r.stderr
+    m = re.search(r"Chip type:\s*(ESP32-[A-Z0-9]+)", out, re.I)
+    chip_name = m.group(1).upper() if m else "?"
+    chip = {"ESP32-S3": "esp32s3", "ESP32-C3": "esp32c3"}.get(chip_name)
+    if not chip:
+        sys.exit("unexpected chip %s: only the ESP32-S3 (X4 Pro / Classic) and ESP32-C3 (X4 / X3) are known" % chip_name)
+    m = re.search(r"Serial port\s+(\S+)", out)
+    port = port or (m.group(1) if m else None)
+    sec = run(["get-security-info"], port=port, chip=chip, capture=True)
+    sec_out = sec.stdout + sec.stderr
+    return chip, chip_name, port, sec_out
+
+
+def security_ok(sec_out):
+    """Refuse when flashing plaintext would not boot or could not be undone."""
+    bad = []
+    if re.search(r"Secure Boot:\s*Enabled", sec_out, re.I):
+        bad.append("secure boot is enabled (unsigned apps will not boot)")
+    if re.search(r"Flash Encryption:\s*Enabled", sec_out, re.I) or re.search(r"FLASH_CRYPT_CNT.*(1|3|7)\b", sec_out):
+        bad.append("flash encryption is enabled (a plaintext app would brick the boot)")
+    if re.search(r"(Download Mode|DIS_DOWNLOAD_MODE|secure download).*(Disabled|Enabled)", sec_out, re.I) and \
+            re.search(r"Secure Download Mode:\s*Enabled|DIS_DOWNLOAD_MODE.*=\s*1", sec_out, re.I):
+        bad.append("download mode is restricted (reads would not verify)")
+    return bad
+
+
+def model_from_image(data):
+    """Best effort only. The S3 stock image carries the strings of every
+    variant (Pro and Classic share one app, selected at runtime), so it
+    cannot tell the two apart; `install` needs --env on an S3."""
+    if b"ESP32S3_X4" in data:
+        return None, "Xteink X4 Pro or X4 Classic (ESP32-S3): pass --env x4pro|x4c"
+    if b"xteink" in data.lower():
+        return "x4", "Xteink X4 / X3 (ESP32-C3)"
+    return None, "unknown"
+
+
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def latest_backup():
+    files = sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin")))
+    return files[-1] if files else None
+
+
+def do_backup(port, chip, baud, out=None):
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    out = out or os.path.join(BACKUP_DIR, time.strftime("flash-%Y%m%d-%H%M%S.bin"))
+    tmp = out + ".verify"
+    print("reading the whole flash twice (about 2-6 minutes)...")
+    run(["read-flash", "0", str(FLASH_SIZE), out], port=port, chip=chip, baud=baud)
+    run(["read-flash", "0", str(FLASH_SIZE), tmp], port=port, chip=chip, baud=baud)
+    a, b = sha(out), sha(tmp)
+    if a != b:
+        sys.exit("the two reads differ (%s vs %s): bad cable or port, backup NOT trusted" % (a[:12], b[:12]))
+    os.remove(tmp)
+    with open(out + ".sha256", "w") as f:
+        f.write("%s  %s\n" % (a, os.path.basename(out)))
+    size = os.path.getsize(out)
+    if size != FLASH_SIZE:
+        sys.exit("backup is %d bytes, expected %d" % (size, FLASH_SIZE))
+    with open(out, "rb") as f:
+        data = f.read()
+    env, model = model_from_image(data)
+    print("backup OK: %s (%s), sha256 %s, model %s" % (out, size, a[:16], model))
+    return out, env
+
+
+def do_install(port, chip, baud, env, backup):
+    if not backup:
+        backup, detected = do_backup(port, chip, baud)
+    else:
+        with open(backup, "rb") as f:
+            detected, _ = model_from_image(f.read())
+    env = env or detected
+    if not env:
+        sys.exit("the model cannot be told from the flash: pass --env x4pro (touch + light) or --env x4c (buttons only)")
+    if (env in ("x4pro", "x4c")) != (chip == "esp32s3"):
+        sys.exit("env %s does not match chip %s" % (env, chip))
+    fw = os.path.join(REPO, "firmware", ".pio", "build", env, "firmware.bin")
+    if not os.path.exists(fw):
+        sys.exit("%s missing: run `pio run -e %s` in firmware/ first" % (fw, env))
+    with open(backup, "rb") as f:
+        data = f.read()
+    # Keep the stock firmware where it is: install into the slot it does not
+    # boot from (empty on units seen so far), and point the selector there.
+    stock = active_slot(data)
+    slot = 1 - stock if stock is not None else 1
+    if not slot_empty(data, chip, slot):
+        print("note: slot app%d holds an image too; it is in the backup and will be overwritten" % slot)
+    off, length = SLOTS[chip][slot]
+    size = os.path.getsize(fw)
+    if size > length:
+        sys.exit("firmware.bin is %d bytes, larger than app%d (%d)" % (size, slot, length))
+    otadata = os.path.join(BACKUP_DIR, "otadata-app%d.bin" % slot)
+    with open(otadata, "wb") as f:
+        f.write(otadata_image(slot))
+    print("installing %s (%d KB) into app%d at %s, boot selector -> app%d (stock stays in app%s); backup at %s"
+          % (env, size // 1024, slot, hex(off), slot, stock, backup))
+    run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB",
+         hex(OTADATA_OFF), otadata, hex(off), fw], port=port, chip=chip, baud=baud)
+    print("done. The device restarts into Midad. Restore with: flash.py restore")
+
+
+def do_restore(port, chip, baud, backup, full):
+    if not backup:
+        sys.exit("no backup found under %s" % BACKUP_DIR)
+    with open(backup, "rb") as f:
+        data = f.read()
+    if len(data) != FLASH_SIZE:
+        sys.exit("backup has the wrong size")
+    print("restoring from", backup)
+    if full:
+        run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB", "0x0", backup], port=port, chip=chip, baud=baud)
+        return
+    # The selector alone brings stock back when Midad went into the other
+    # slot; both app slots are rewritten too, so the flash matches the backup.
+    parts = []
+    regions = [(OTADATA_OFF, OTADATA_LEN, "otadata")]
+    for i, (off, length) in enumerate(SLOTS[chip]):
+        regions.append((off, length, "app%d" % i))
+    for off, length, name in regions:
+        p = os.path.join(BACKUP_DIR, "restore-%s.bin" % name)
+        with open(p, "wb") as f:
+            f.write(data[off:off + length])
+        parts += [hex(off), p]
+    run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB"] + parts, port=port, chip=chip, baud=baud)
+    print("stock boot selector and app slots are back; the device restarts into the stock firmware")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("cmd", choices=["info", "backup", "install", "restore", "monitor"])
+    ap.add_argument("--port")
+    ap.add_argument("--env", choices=["x4pro", "x4c", "x4"])
+    ap.add_argument("--backup", help="backup file to use (default: newest in out/x4)")
+    ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--full", action="store_true", help="restore: write the entire backup")
+    ap.add_argument("--force", action="store_true", help="install even when the security check objects")
+    a = ap.parse_args()
+
+    if a.cmd == "monitor":
+        port = a.port
+        if not port:
+            _, _, port, _ = detect(None)
+        os.execvp(sys.executable, [sys.executable, "-m", "serial.tools.miniterm", port, "115200"])
+
+    chip, chip_name, port, sec_out = detect(a.port)
+    problems = security_ok(sec_out)
+    print("chip %s on %s" % (chip_name, port))
+    if a.cmd == "info":
+        backup = a.backup or latest_backup()
+        if backup:
+            with open(backup, "rb") as f:
+                print("newest backup %s: model %s" % (backup, model_from_image(f.read())[1]))
+        for p in problems:
+            print("WARNING:", p)
+        if not problems:
+            print("security: unlocked (no secure boot, no flash encryption)")
+        return
+    if problems and not a.force:
+        for p in problems:
+            print("REFUSING:", p)
+        sys.exit("this unit is locked; see docs/x4.md (CrossPoint's unlock notes) before anything else")
+
+    if a.cmd == "backup":
+        do_backup(port, chip, a.baud, a.backup)
+    elif a.cmd == "install":
+        do_install(port, chip, a.baud, a.env, a.backup or latest_backup())
+    elif a.cmd == "restore":
+        do_restore(port, chip, a.baud, a.backup or latest_backup(), a.full)
+
+
+if __name__ == "__main__":
+    main()

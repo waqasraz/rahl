@@ -217,4 +217,7 @@ port must do. The core (`quran-core`) already handles the items marked
   stepwise launcher reboot will show which step hangs.
 - Wi-Fi over-the-air updates (Railway server) for the Kobo; parked.
 - Mode B (reflow) rendering in a frontend.
-- X4 frontend itself: the ESP32-S3 build in its own `firmware/` workspace.
+- X4 frontend: written (`crates/quran-x4` + `firmware/`, see `x4.md`) and
+  tested on the host against the real pack, not yet run on a device. The
+  first device session must settle the rotation direction, the touch axis
+  mapping and the gray band edges, and record them here.
