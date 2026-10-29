@@ -17,7 +17,10 @@ use alloc::vec::Vec;
 use core::fmt;
 
 pub const MAGIC: [u8; 4] = *b"QRPK";
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
+/// Oldest pack version this reader accepts. Version 2 packs (the 1421H
+/// Mushaf, before the basmalah and ornament fonts) have the same records.
+pub const MIN_VERSION: u16 = 2;
 
 pub const PAGE_COUNT: u16 = 604;
 pub const AYAH_COUNT: u16 = 6236;
@@ -28,6 +31,28 @@ pub const LINES_PER_PAGE: u8 = 15;
 /// Font ids: page fonts are `1..=604`; shared fonts use fixed ids.
 pub const FONT_ID_HAFS: u16 = 0;
 pub const FONT_ID_SURAH_NAMES: u16 = 605;
+/// The 1441H basmalah (four word glyphs), drawn on basmalah lines.
+pub const FONT_ID_BASMALAH: u16 = 606;
+/// Surah header frame and ayah number ring (see [`ORNAMENT_FRAME`]).
+pub const FONT_ID_ORNAMENTS: u16 = 607;
+
+/// Font id of page `p`'s companion: that page's QUL V4 *tajweed* font,
+/// which the pack carries only when QUL's plain V4 font for the page lacks a
+/// glyph (pages 307 and 351 as of 2026-10). Its colour glyphs are stored as
+/// their layer glyphs, so a reader draws them like any other, all black.
+pub const fn companion_font_id(page: u16) -> u16 {
+    COMPANION_FONT_BASE + page
+}
+pub const COMPANION_FONT_BASE: u16 = 1000;
+
+/// Fonts every screen may need; frontends keep them loaded (a pack that
+/// lacks one, e.g. version 2 without the basmalah and ornaments fonts, just
+/// skips it).
+pub const SHARED_FONTS: [u16; 4] = [FONT_ID_HAFS, FONT_ID_SURAH_NAMES, FONT_ID_BASMALAH, FONT_ID_ORNAMENTS];
+
+/// Ornaments font codepoints.
+pub const ORNAMENT_FRAME: char = '\u{E000}';
+pub const ORNAMENT_RING: char = '\u{E001}';
 
 pub const HEADER_SIZE: usize = 64;
 pub const FONT_REC_SIZE: usize = 48;
@@ -140,6 +165,9 @@ pub enum FontKind {
     Page = 0,
     Hafs = 1,
     SurahNames = 2,
+    Basmalah = 3,
+    Ornaments = 4,
+    PageCompanion = 5,
 }
 
 impl FontKind {
@@ -148,6 +176,9 @@ impl FontKind {
             0 => FontKind::Page,
             1 => FontKind::Hafs,
             2 => FontKind::SurahNames,
+            3 => FontKind::Basmalah,
+            4 => FontKind::Ornaments,
+            5 => FontKind::PageCompanion,
             _ => return Err(PackError::Corrupt("font kind")),
         })
     }
@@ -487,7 +518,7 @@ impl<'a> PackIndex<'a> {
             return Err(PackError::BadMagic);
         }
         let version = u16_at(data, 4);
-        if version != VERSION {
+        if !(MIN_VERSION..=VERSION).contains(&version) {
             return Err(PackError::BadVersion(version));
         }
         let h = Header {
@@ -593,6 +624,7 @@ pub struct PageData<'a> {
     font_id: u16,
     line_count: u8,
     glyph_count: u16,
+    word_gap: u16,
 }
 
 impl<'a> PageData<'a> {
@@ -604,19 +636,25 @@ impl<'a> PageData<'a> {
         let font_id = u16_at(data, 2);
         let line_count = data[4];
         let glyph_count = u16_at(data, 6);
+        let word_gap = u16_at(data, 8);
         let need = PAGE_HEADER_SIZE + line_count as usize * LINE_REC_SIZE + glyph_count as usize * GLYPH_REC_SIZE;
         if data.len() < need {
             return Err(PackError::TooShort);
         }
-        Ok(PageData { data, page, font_id, line_count, glyph_count })
+        Ok(PageData { data, page, font_id, line_count, glyph_count, word_gap })
     }
 
     pub fn page(&self) -> u16 {
         self.page
     }
-    /// The page's QPC V2 font id (== page number).
+    /// The page's own font id (== page number).
     pub fn font_id(&self) -> u16 {
         self.font_id
+    }
+    /// Share of the text width, in thousandths, that inter-word gaps take on
+    /// the page's widest line; 0 when the pack does not say (version 2).
+    pub fn word_gap(&self) -> u16 {
+        self.word_gap
     }
     pub fn line_count(&self) -> u8 {
         self.line_count
@@ -707,6 +745,8 @@ impl<'a> AyahData<'a> {
 pub struct PageModel {
     pub page: u16,
     pub font_id: u16,
+    /// See [`PageData::word_gap`].
+    pub word_gap: u16,
     pub lines: Vec<LineRec>,
     pub glyphs: Vec<GlyphRec>,
 }
@@ -723,7 +763,8 @@ impl PageModel {
             p.u8(self.lines.len() as u8);
             p.u8(0);
             p.u16(self.glyphs.len() as u16);
-            p.zeros(8);
+            p.u16(self.word_gap);
+            p.zeros(6);
         }
         for l in &self.lines {
             l.write(&mut out);
@@ -860,12 +901,35 @@ impl PackModel {
     }
 }
 
-/// Surah-name font convention (quran.com `sura_names.ttf` v1/v2): surah `n`
-/// is mapped at codepoint `0xE000 + hex(n as 3 decimal digits)`, e.g. surah
-/// 12 → U+E012, surah 114 → U+E114.
+/// Surah-name font convention (QUL `surah-name-v4.ttf`, the 1441H names):
+/// surah `n`'s name is at codepoint `0xE000 + n`, e.g. surah 12 → U+E00C,
+/// and the word سورة is at [`SURAH_WORD_CODEPOINT`].
 pub fn surah_name_codepoint(surah: u16) -> u32 {
-    let d = [(surah / 100) % 10, (surah / 10) % 10, surah % 10];
-    0xE000 + ((d[0] as u32) << 8) + ((d[1] as u32) << 4) + d[2] as u32
+    0xE000 + surah as u32
+}
+
+/// The word سورة in the surah-names font; a header reads سورة + name.
+pub const SURAH_WORD_CODEPOINT: u32 = 0xE000;
+
+/// Ayahs per surah (Hafs count), surah 1 first.
+pub const SURAH_AYAHS: [u16; SURAH_COUNT as usize] = [
+    7, 286, 200, 176, 120, 165, 206, 75, 129, 109, 123, 111, 43, 52, 99, 128, 111, 110, 98, 135, 112, 78, 118, 64, 77, 227,
+    93, 88, 69, 60, 34, 30, 73, 54, 45, 83, 182, 88, 75, 85, 54, 53, 89, 59, 37, 35, 38, 29, 18, 45, 60, 49, 62, 55, 78, 96,
+    29, 22, 24, 13, 14, 11, 11, 18, 12, 12, 30, 52, 52, 44, 28, 28, 20, 56, 40, 31, 50, 40, 46, 42, 29, 19, 36, 25, 22, 17,
+    19, 26, 30, 20, 15, 21, 11, 8, 8, 19, 5, 8, 8, 11, 11, 8, 3, 9, 5, 4, 7, 3, 6, 3, 5, 4, 5, 6,
+];
+
+/// Surah (1-based) and ayah number within it (1-based) of a global 0-based
+/// ayah index, or `None` past the end.
+pub fn ayah_number(index: u16) -> Option<(u16, u16)> {
+    let mut first = 0u16;
+    for (i, &n) in SURAH_AYAHS.iter().enumerate() {
+        if index < first + n {
+            return Some((i as u16 + 1, index - first + 1));
+        }
+        first += n;
+    }
+    None
 }
 
 #[cfg(test)]
@@ -878,6 +942,7 @@ mod tests {
         let page = PageModel {
             page: 3,
             font_id: 3,
+            word_gap: 20,
             lines: alloc::vec![
                 LineRec { kind: LineKind::Ayah, align: LineAlign::Justify, surah: 0, glyph_start: 0, glyph_count: 1, advance: 1200, font_id: 3 };
                 15
@@ -886,7 +951,7 @@ mod tests {
         };
         let ayah = AyahModel { surah: 2, ayah: 5, page: 3, glyphs: alloc::vec![g, g] };
         let model = PackModel {
-            fonts: alloc::vec![FontRec { id: 3, kind: FontKind::Page, units_per_em: 2500, ascender: 2809, descender: -1301, line_gap: 0, path: String::from("fonts/qpc_v2/p003.ttf") }],
+            fonts: alloc::vec![FontRec { id: 3, kind: FontKind::Page, units_per_em: 2500, ascender: 2809, descender: -1301, line_gap: 0, path: String::from("fonts/qpc_v4/p003.ttf") }],
             surahs: alloc::vec![SurahRec { id: 1, first_page: 1, last_page: 1, first_ayah: 0, ayah_count: 7, name_glyph: 5, bismillah_pre: false, name: String::from("Al-Fatihah") }],
             juzs: alloc::vec![JuzRec { id: 1, first_page: 1, first_ayah: 0 }],
             pages: alloc::vec![page],
@@ -894,7 +959,7 @@ mod tests {
         };
         let bytes = model.serialize();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
-        assert_eq!(idx.font_by_id(3).unwrap().path, "fonts/qpc_v2/p003.ttf");
+        assert_eq!(idx.font_by_id(3).unwrap().path, "fonts/qpc_v4/p003.ttf");
         assert_eq!(idx.surah(1).unwrap().ayah_count, 7);
         assert_eq!(idx.surah(1).unwrap().name, "Al-Fatihah");
         assert_eq!(idx.juz(1).unwrap().first_page, 1);
@@ -902,6 +967,7 @@ mod tests {
         let loc = idx.page_loc(3).unwrap();
         let pd = PageData::parse(&bytes.pages[loc.offset as usize..(loc.offset + loc.len) as usize]).unwrap();
         assert_eq!(pd.line_count(), 15);
+        assert_eq!(pd.word_gap(), 20);
         let l0 = pd.line(0).unwrap();
         assert_eq!(pd.line_glyphs(&l0).next().unwrap(), g);
         let ai = idx.ayah_idx(11).unwrap();
@@ -910,7 +976,28 @@ mod tests {
         assert_eq!(ad.glyph_count(), 2);
         assert_eq!(ad.advance(), 2400);
         assert_eq!(surah_name_codepoint(1), 0xE001);
-        assert_eq!(surah_name_codepoint(99), 0xE099);
-        assert_eq!(surah_name_codepoint(114), 0xE114);
+        assert_eq!(surah_name_codepoint(12), 0xE00C);
+        assert_eq!(surah_name_codepoint(114), 0xE072);
+    }
+
+    #[test]
+    fn ayah_numbers() {
+        assert_eq!(SURAH_AYAHS.iter().map(|&n| n as u32).sum::<u32>(), AYAH_COUNT as u32);
+        assert_eq!(ayah_number(0), Some((1, 1)));
+        assert_eq!(ayah_number(6), Some((1, 7)));
+        assert_eq!(ayah_number(7), Some((2, 1)));
+        assert_eq!(ayah_number(292), Some((2, 286)));
+        assert_eq!(ayah_number(AYAH_COUNT - 1), Some((114, 6)));
+        assert_eq!(ayah_number(AYAH_COUNT), None);
+    }
+
+    #[test]
+    fn reads_version_2_packs() {
+        let model = PackModel::default();
+        let mut idx = model.serialize().idx;
+        idx[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(PackIndex::parse(&idx).is_ok());
+        idx[4..6].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(PackIndex::parse(&idx).err(), Some(PackError::BadVersion(1)));
     }
 }

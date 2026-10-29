@@ -37,27 +37,59 @@ python3 tools/check_text.py data                             # text vs Tanzil (l
 cargo run --release -p quran-build -- audit --pack out/pack_all   # needs a full pack
 ```
 
-`--pages all` builds all 604 pages (one ~600 KB font per page is downloaded
+`--pages all` builds all 604 pages (one 50–170 KB font per page is downloaded
 and cached; `tools/pipeline_all.sh` runs fetch → build → verify → HarfBuzz
 check → text check → audit for everything).
+
+### The 1441H Mushaf
+
+Pages follow the King Fahd Complex's 1441H print, with the look of
+quran-ios's "Madani Mushaf (1441)" reading (the Quran.com iOS app draws it
+from KFGQPC line images; here everything is vector):
+
+- text: QPC V4 page fonts (`QCF4xxx_X`, the 1441H calligraphy, plain black),
+  one per page, using the same glyph codes as the API's `code_v2`. QUL's
+  plain set lacks two glyphs: الذين in 24:19 (page 351) and U+FCD9 on page
+  307, the 1421H data's waqf mark after يأتوننا (19:38), which no 1441H font
+  draws (the tajweed V4 glyph is empty, quran-qcf4 has none).
+  `fetch` notices and also downloads those pages' tajweed V4 fonts, and
+  `build` draws the missing glyph from there (its colour layers, in black;
+  pack font id 1000+page);
+- lines: QUL's "KFGQPC V4 layout (1441H print)" (layout 19). The 1441H
+  print keeps every page's words but breaks lines differently from 1421H
+  on 375 pages (ayah numbers end the line rather than starting the next,
+  and 79 pages are re-set), so words go to the line QUL shows their glyphs
+  on, and the lines QUL centres are centred;
+- surah headers: سورة and the name from QUL's V4 surah-name font, in the
+  frame quran-ios draws (traced into `crates/quran-build/assets/ornaments.ttf`
+  by `tools/make_ornaments.py`, see `assets/NOTICE`);
+- basmalah: the 1441H basmalah, four glyphs from QUL's V4 basmalah font;
+- ayah numbers: quran-ios's ring with the number in Arabic-Indic digits
+  (`MarkerStyle::Ring`; `MarkerStyle::Font` keeps the print's medallion).
+  Frame and rings are drawn in `chrome_ink` (dark gray), as quran-ios tints
+  them green; `quran-sim --chrome-ink 255 --font-markers` shows the
+  alternatives.
+
+The V4 glyphs carry the print's word spacing, so a page needs only 2% extra
+(stored per page, `word_gap`); version 2 packs (1421H, V2 fonts) still render.
 
 Source-data quirks handled by `fetch`/`build`: the `by_page` endpoint lists
 some ayahs under the wrong page around boundaries (words carry the true page
 number, so pages are assembled from P−1..P+1 and filtered per word), words
 with a rub-el-hizb marker contain a space the page fonts cannot render, the
 word objects repeat `line_number`, the `/juzs` list is duplicated, and a
-surah header may sit on the last line of the previous page. A few words
-carry the wrong `line_number` (an ayah-end marker in 84:21 above its own
-ayah, words at the edge of a line, and بَعۡدَ مَا in 13:37, which the API keeps
-as one word although the Mushaf breaks the line inside it); `LINE_FIXES` in
-`crates/quran-build/src/data.rs` corrects them.
+surah header may sit on the last line of the previous page. The API's
+`line_number` is the 1421H print's (and wrong for a few words); the build
+ignores it and takes each word's line from QUL's 1441H layout by glyph code,
+failing if a code is missing or a word's glyphs fall on two lines.
 
 `audit` checks a full pack for what the other checks cannot see: every word
 of all 6236 ayahs exactly once and in reading order; 114 surah headers,
 each followed by its basmalah (not 1 and 9) and its first word; every line's
-glyphs identical to QUL's "Mushaf Al Madinah V2 (1421H print)" layout
-(fetched into `data/qul_v2/`); Mode B complete with no dotted circles; surah
-and juz tables; no glyph off screen. It also reports margin overhang, lines
+glyphs identical to QUL's 1441H layout (fetched into `data/qul_v4/`), and
+every line starting and ending where the independent quran-qcf4 data has it
+(`data/qcf4/`); Mode B complete with no dotted circles; surah and juz
+tables; no glyph off screen. It also reports margin overhang, lines
 whose ink touches, and how small marks fare in 4-tone and 1-bit output
 (crops in `out/audit/`). `check_text.py` compares our KFGQPC text with the
 independent Tanzil Uthmani text: letters must match except three reviewed
@@ -108,13 +140,26 @@ cargo check -p quran-core --no-default-features --target thumbv7em-none-eabi   #
 
 ## Data and fonts
 
-- Words, line numbers and `code_v2` glyph codes: quran.com API v4
+- Words and `code_v2` glyph codes: quran.com API v4
   `verses/by_page/{n}?words=true&word_fields=code_v2,line_number,page_number,text_qpc_hafs`.
-- QPC V2 page fonts: `https://quran.com/fonts/quran/hafs/v2/ttf/p{n}.ttf`.
+- Lines: QUL layout 19, `https://qul.tarteel.ai/mushaf_layouts/19?page_number={n}`
+  (HTML; words carry `data-location`, lines `data-line`, centred lines
+  `line--center`).
+- QPC V4 page fonts (1441H): `https://static-cdn.tarteel.ai/qul/fonts/quran_fonts/v4/ttf/p{n}.ttf`;
+  tajweed set (complete; only fetched where the plain font is not):
+  `https://static-cdn.tarteel.ai/qul/fonts/quran_fonts/v4-tajweed/ttf/p{n}.ttf`.
 - KFGQPC Uthmanic Script HAFS v18: `https://quran.com/fonts/quran/hafs/uthmanic_hafs/UthmanicHafs1Ver18.ttf`
   (must be paired with `text_qpc_hafs`).
-- Surah names: quran.com `surah-names/v2/sura_names.ttf`; surah *n* is at
-  codepoint `0xE000 + hex(n as three decimal digits)`.
+- Surah names (1441H): `https://static-cdn.tarteel.ai/qul/fonts/surah-names/v4/surah-name-v4.ttf`;
+  surah *n* is at `0xE000 + n`, the word سورة at U+E000.
+- Basmalah (1441H): `https://static-cdn.tarteel.ai/qul/fonts/quran_fonts/bismillah_color/QCF_Bismillah_COLOR-Regular.ttf`
+  (U+FCAA U+FCAB U+FCAE U+FCB4; the base glyphs carry the black outline).
+- Cross-check only: quran-qcf4 page data (MIT),
+  `https://cdn.jsdelivr.net/npm/quran-qcf4@1.1.0/pages/{nnn}.json`.
+- Header frame and ayah ring: quran-ios artwork (Apache 2.0), traced into
+  `crates/quran-build/assets/ornaments.ttf`.
 
 Fonts are KFGQPC property for personal, non-commercial use and are never
-modified. Personal use only; not for redistribution.
+modified (the V4 fonts' notice: not for sale, charitable use only, no
+printing or publishing without the Complex's permission). Personal use
+only; not for redistribution.
