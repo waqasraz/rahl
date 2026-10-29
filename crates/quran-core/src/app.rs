@@ -265,14 +265,16 @@ impl App {
         // The decorative frame needs room outside the text and the header /
         // footer bands.
         let frame = self.state.settings.frame;
-        let m = frame.metrics(c.width);
+        // Frame proportions follow the visible width, the one it is drawn in.
+        let visible = c.width - c.inset_left - c.inset_right;
+        let m = frame.metrics(visible);
         // Margins are measured from the visible edge: the bezel inset comes
         // first, then the frame or the plain margin, whichever is wider.
         c.margin_left = c.inset_left + c.margin_left.max(m.side);
         c.margin_right = c.inset_right + c.margin_right.max(m.side);
         c.margin_top = c.inset_top + c.margin_top.max(m.top);
         c.margin_bottom = c.inset_bottom + c.margin_bottom.max(m.bottom);
-        if frame.band(c.width).is_some() {
+        if frame.band(visible).is_some() {
             // The running header and the page number sit in the ornament
             // band, as in the printed mushaf, so the text gets their rows.
             c.header_h = 0;
@@ -719,9 +721,10 @@ impl App {
                 }
                 // Page number: centred in the footer band, or in a cartouche
                 // cut into the bottom ornament band when the page is framed.
-                if let Some((gap, band)) = frame.band(cfg.width) {
+                let visible = cfg.width - cfg.inset_left - cfg.inset_right;
+                if let Some((gap, band)) = frame.band(visible) {
                     let (cw, ch) = (band * 3, band + 6);
-                    let cx = cfg.width as i32 / 2;
+                    let cx = (cfg.inset_left + visible / 2) as i32;
                     let cy = (cfg.height - cfg.inset_bottom) as i32 - gap - band / 2;
                     canvas.fill_rect(cx - cw / 2, cy - ch / 2, cw, ch, 0);
                     canvas.stroke_rounded_rect(cx - cw / 2, cy - ch / 2, cw, ch, ch / 2, 2, 255);
@@ -862,7 +865,7 @@ impl App {
         // In the ornate frame the header sits in the top ornament band (surah
         // on the left, juz on the right, each in a cartouche that interrupts
         // the ornament); otherwise in the header band above the text.
-        let band = frame.band(cfg.width);
+        let band = frame.band(cfg.width - cfg.inset_left - cfg.inset_right);
         let (band_top, band_h) = match band {
             Some((gap, b)) => (cfg.inset_top as i32 + gap - 3, b + 6),
             None => (cfg.margin_top as i32, cfg.header_h as i32),
