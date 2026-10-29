@@ -266,10 +266,12 @@ impl App {
         // footer bands.
         let frame = self.state.settings.frame;
         let m = frame.metrics(c.width);
-        c.margin_left = c.margin_left.max(m.side);
-        c.margin_right = c.margin_right.max(m.side);
-        c.margin_top = c.margin_top.max(m.top);
-        c.margin_bottom = c.margin_bottom.max(m.bottom);
+        // Margins are measured from the visible edge: the bezel inset comes
+        // first, then the frame or the plain margin, whichever is wider.
+        c.margin_left = c.inset_left + c.margin_left.max(m.side);
+        c.margin_right = c.inset_right + c.margin_right.max(m.side);
+        c.margin_top = c.inset_top + c.margin_top.max(m.top);
+        c.margin_bottom = c.inset_bottom + c.margin_bottom.max(m.bottom);
         if frame.band(c.width).is_some() {
             // The running header and the page number sit in the ornament
             // band, as in the printed mushaf, so the text gets their rows.
@@ -484,11 +486,11 @@ impl App {
                     self.screen = Screen::Settings { cursor: (cursor + 1) % n };
                     Action::Redraw { full: false }
                 }
-                Event::Tap { y, .. } => {
+                Event::Tap { x, y } => {
                     let row = self.row_at(y);
                     if row < self.settings_len() as u16 {
                         self.screen = Screen::Settings { cursor: row as u8 };
-                        self.cycle_setting(row as u8)
+                        self.set_slider(row as u8, x)
                     } else {
                         self.back_to_reading()
                     }
@@ -614,23 +616,68 @@ impl App {
             SettingId::Rendering => s.onebit = !s.onebit,
             SettingId::Direction => s.swap_direction = !s.swap_direction,
             SettingId::FullRefresh => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
-            SettingId::FrontLight => s.brightness = (s.brightness + 20) % 120,
-            SettingId::Warmth => s.warmth = (s.warmth + 25) % 125,
+            SettingId::FrontLight => s.brightness = (s.brightness / 10 * 10 + 10) % 110,
+            SettingId::Warmth => s.warmth = (s.warmth / 10 * 10 + 10) % 110,
             SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
             SettingId::Ink => s.ink = match s.ink { Ink::Normal => Ink::Dark, Ink::Dark => Ink::Bold, Ink::Bold => Ink::Normal },
         }
         Action::Save
     }
 
+    /// The template with the bezel insets folded into the margins: what the
+    /// list screens (menu, lists, settings) lay themselves out in.
+    fn ui_cfg(&self) -> LayoutConfig {
+        let mut c = self.cfg;
+        c.margin_left += c.inset_left;
+        c.margin_right += c.inset_right;
+        c.margin_top += c.inset_top;
+        c.margin_bottom += c.inset_bottom;
+        c
+    }
+
+    /// Slider track (x0, x1) of a settings row, shared by drawing and taps.
+    fn slider_track(&self) -> (i32, i32) {
+        let c = self.ui_cfg();
+        let x = c.margin_left as i32;
+        let w = (c.width - c.margin_left - c.margin_right) as i32;
+        // Past the longest label ("Front light" at the UI zoom), up to the value.
+        (x + w * 52 / 100, x + w - 14 - 62)
+    }
+
+    fn is_slider(id: SettingId) -> bool {
+        matches!(id, SettingId::FrontLight | SettingId::Warmth)
+    }
+
+    /// A tap on a slider row sets the value from the finger's x position,
+    /// in steps of five; off the track the row cycles like any other.
+    fn set_slider(&mut self, item: u8, x: u16) -> Action {
+        let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
+        let (x0, x1) = self.slider_track();
+        let (x, x0, x1) = (x as i32, x0 - 8, x1 + 8);
+        if !Self::is_slider(id) || x < x0 || x > x1 {
+            return self.cycle_setting(item);
+        }
+        let v = ((x - x0) * 100 / (x1 - x0).max(1)).clamp(0, 100);
+        let v = ((v + 2) / 5 * 5) as u8;
+        let s = &mut self.state.settings;
+        match id {
+            SettingId::FrontLight => s.brightness = v,
+            SettingId::Warmth => s.warmth = v,
+            _ => {}
+        }
+        Action::Save
+    }
+
     fn row_at(&self, y: u16) -> u16 {
-        let top = self.cfg.margin_top as f32 + self.row_h() * 1.2; // title row
+        let top = self.ui_cfg().margin_top as f32 + self.row_h() * 1.2; // title row
         let r = (y as f32 - top) / self.row_h();
         if r < 0.0 { u16::MAX } else { r as u16 }
     }
 
     /// Title band (1.2 rows), ROWS rows, and a footer row for list paging.
     fn row_h(&self) -> f32 {
-        (self.cfg.height - self.cfg.margin_top - self.cfg.margin_bottom) as f32 / (ROWS as f32 + 2.2)
+        let c = self.ui_cfg();
+        (c.height - c.margin_top - c.margin_bottom) as f32 / (ROWS as f32 + 2.2)
     }
 
     // ----------------------------------------------------------------- render
@@ -649,7 +696,13 @@ impl App {
             Screen::Reading => {
                 let cfg = self.layout_config();
                 let frame = self.state.settings.frame;
-                frame.draw(canvas, cfg.width, cfg.height);
+                frame.draw(
+                    canvas,
+                    cfg.inset_left as i32,
+                    cfg.inset_top as i32,
+                    cfg.width - cfg.inset_left - cfg.inset_right,
+                    cfg.height - cfg.inset_top - cfg.inset_bottom,
+                );
                 if let Some(pd) = page {
                     let layout = layout_page(pd, fonts, &cfg)?;
                     layout.draw_cached(fonts, canvas, cache);
@@ -657,16 +710,17 @@ impl App {
                 }
                 if self.is_bookmarked() {
                     // Small ribbon at the top-left corner.
-                    let x = self.cfg.margin_left as i32 / 2;
-                    canvas.fill_rect(x, 0, 10, 22, 255);
-                    canvas.fill_rect(x + 3, 14, 4, 6, 0);
+                    let x = cfg.inset_left as i32 + self.cfg.margin_left as i32 / 2;
+                    let y = cfg.inset_top as i32;
+                    canvas.fill_rect(x, y, 10, 22, 255);
+                    canvas.fill_rect(x + 3, y + 14, 4, 6, 0);
                 }
                 // Page number: centred in the footer band, or in a cartouche
                 // cut into the bottom ornament band when the page is framed.
                 if let Some((gap, band)) = frame.band(cfg.width) {
                     let (cw, ch) = (band * 3, band + 6);
                     let cx = cfg.width as i32 / 2;
-                    let cy = cfg.height as i32 - gap - band / 2;
+                    let cy = (cfg.height - cfg.inset_bottom) as i32 - gap - band / 2;
                     canvas.fill_rect(cx - cw / 2, cy - ch / 2, cw, ch, 0);
                     canvas.stroke_rounded_rect(cx - cw / 2, cy - ch / 2, cw, ch, ch / 2, 2, 255);
                     self.draw_number(fonts, canvas, cache, self.state.page as u32, cx as f32, cy as f32 + 6.0, 16.0, 1);
@@ -781,7 +835,11 @@ impl App {
                 };
                 for (i, (id, label)) in self.settings().into_iter().enumerate() {
                     ui.row(i as u16, i as u8 == *cursor);
-                    ui.label_row(i as u16, label, Some(value(id)));
+                    match id {
+                        SettingId::FrontLight => ui.slider_row(i as u16, label, s.brightness),
+                        SettingId::Warmth => ui.slider_row(i as u16, label, s.warmth),
+                        _ => ui.label_row(i as u16, label, Some(value(id))),
+                    }
                 }
             }
         }
@@ -804,7 +862,7 @@ impl App {
         // the ornament); otherwise in the header band above the text.
         let band = frame.band(cfg.width);
         let (band_top, band_h) = match band {
-            Some((gap, b)) => (gap - 3, b + 6),
+            Some((gap, b)) => (cfg.inset_top as i32 + gap - 3, b + 6),
             None => (cfg.margin_top as i32, cfg.header_h as i32),
         };
         let ty = band_top + (band_h - text_h) / 2 - 2;
@@ -906,23 +964,51 @@ struct Ui<'a> {
     cache: &'a mut GlyphCache,
     row_h: f32,
     top: f32,
+    /// `app.ui_cfg()`: margins measured from the visible edge.
+    cfg: LayoutConfig,
 }
 
 impl<'a> Ui<'a> {
     fn new(app: &'a App, fonts: &'a dyn FontSource, canvas: &'a mut Canvas, cache: &'a mut GlyphCache) -> Self {
+        let cfg = app.ui_cfg();
         let row_h = app.row_h();
-        let top = app.cfg.margin_top as f32 + row_h * 1.2;
-        Ui { app, fonts, canvas, cache, row_h, top }
+        let top = cfg.margin_top as f32 + row_h * 1.2;
+        Ui { app, fonts, canvas, cache, row_h, top, cfg }
+    }
+
+    /// Label on the left, a slider on the right: track, filled part up to
+    /// the value, a knob, and the percentage.
+    fn slider_row(&mut self, r: u16, label: &str, pct: u8) {
+        let (x, y, w, h) = self.row_rect(r);
+        let ty = y + h / 2 - (7 * UI_ZOOM as i32) / 2;
+        crate::uifont::draw_text(self.canvas, label, x + 14, ty, UI_ZOOM, 255);
+        let (x0, x1) = self.app.slider_track();
+        let mid = y + h / 2;
+        let pos = x0 + (x1 - x0) * pct.min(100) as i32 / 100;
+        // Track: a thin outline, filled up to the knob.
+        self.canvas.stroke_rect(x0, mid - 4, x1 - x0, 8, 1, 255);
+        if pos > x0 {
+            self.canvas.fill_rect(x0, mid - 4, pos - x0, 8, 255);
+        }
+        // Knob: a filled rounded block.
+        self.canvas.fill_rect(pos - 6, mid - 12, 12, 24, 0);
+        self.canvas.stroke_rounded_rect(pos - 6, mid - 12, 12, 24, 4, 2, 255);
+        self.canvas.fill_rect(pos - 3, mid - 9, 6, 18, 255);
+        let small = UI_ZOOM - 1;
+        let mut v = String::new();
+        let _ = write!(v, "{}%", pct);
+        let vw = crate::uifont::text_width(&v, small) as i32;
+        crate::uifont::draw_text(self.canvas, &v, x + w - 14 - vw, y + h / 2 - (7 * small as i32) / 2, small, 255);
     }
 
     fn title(&mut self, text: &str) {
-        let cx = self.app.cfg.width as i32 / 2;
+        let cx = self.cfg.width as i32 / 2;
         let y = (self.top - self.row_h * 0.85) as i32;
         crate::uifont::draw_text_centered(self.canvas, text, cx, y, UI_ZOOM, 255);
         // Tapping anywhere in this band goes back (touch-only devices).
         let small = UI_ZOOM - 1;
-        crate::uifont::draw_text(self.canvas, "< BACK", self.app.cfg.margin_left as i32 + 14, y + (7 * (UI_ZOOM - small)) as i32 / 2, small, 200);
-        self.canvas.fill_rect(self.app.cfg.margin_left as i32, (self.top - 2.0) as i32, (self.app.cfg.width - self.app.cfg.margin_left - self.app.cfg.margin_right) as i32, 2, 255);
+        crate::uifont::draw_text(self.canvas, "< BACK", self.cfg.margin_left as i32 + 14, y + (7 * (UI_ZOOM - small)) as i32 / 2, small, 200);
+        self.canvas.fill_rect(self.cfg.margin_left as i32, (self.top - 2.0) as i32, (self.cfg.width - self.cfg.margin_left - self.cfg.margin_right) as i32, 2, 255);
     }
 
     /// Text label on the left and an optional value on the right.
@@ -957,7 +1043,7 @@ impl<'a> Ui<'a> {
 
     fn row_rect(&self, r: u16) -> (i32, i32, i32, i32) {
         let y = self.top + r as f32 * self.row_h;
-        (self.app.cfg.margin_left as i32, y as i32 + 2, (self.app.cfg.width - self.app.cfg.margin_left - self.app.cfg.margin_right) as i32, self.row_h as i32 - 4)
+        (self.cfg.margin_left as i32, y as i32 + 2, (self.cfg.width - self.cfg.margin_left - self.cfg.margin_right) as i32, self.row_h as i32 - 4)
     }
 
     fn row(&mut self, r: u16, selected: bool) {
@@ -974,7 +1060,7 @@ impl<'a> Ui<'a> {
     /// Surah name glyph on the right, index number and page on the left.
     fn surah_row(&mut self, r: u16, name_glyph: u16, number: u32, page: u32) {
         let base = self.baseline(r);
-        let right = (self.app.cfg.width - self.app.cfg.margin_right) as f32 - 12.0;
+        let right = (self.cfg.width - self.cfg.margin_right) as f32 - 12.0;
         if let Some(face) = self.fonts.face(quran_pack::FONT_ID_SURAH_NAMES) {
             if name_glyph != 0 {
                 let gid = GlyphId(name_glyph);
@@ -988,7 +1074,7 @@ impl<'a> Ui<'a> {
                 self.cache.draw(self.canvas, face, quran_pack::FONT_ID_SURAH_NAMES, name_glyph, scale, right - adv, y);
             }
         }
-        let left = (self.app.cfg.margin_left) as f32 + 12.0;
+        let left = (self.cfg.margin_left) as f32 + 12.0;
         self.app.draw_number(self.fonts, self.canvas, self.cache, number, left, base, self.row_h * 0.55, 0);
         self.app.draw_number(self.fonts, self.canvas, self.cache, page, left + 120.0, base, self.row_h * 0.55, 2);
     }

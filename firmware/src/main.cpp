@@ -82,8 +82,18 @@ static uint32_t lastActivity = 0;
 static uint32_t lastPowerPress = 0;  // 0 = not pressed
 static uint32_t lastBackPress = 0;
 static bool backLongFired = false;
-static bool needPrefetch = true;
 static bool usbWasPresent = false;
+
+// Every midad_* call on `reader`, and every card access, happens under this
+// lock: the prefetch task renders the neighbouring pages on the other core
+// while this core waits on the panel (SdFat and the library are not
+// thread-safe on their own).
+static SemaphoreHandle_t readerLock = nullptr;
+static TaskHandle_t prefetchTask = nullptr;
+struct Locked {
+  Locked() { xSemaphoreTake(readerLock, portMAX_DELAY); }
+  ~Locked() { xSemaphoreGive(readerLock); }
+};
 static uint32_t usbPromptSince = 0;  // 0 = no prompt showing
 
 static constexpr int PORTRAIT_W = 480;
@@ -136,16 +146,41 @@ static bool panelHasGray() {
 
 static void redraw(bool full) {
   const uint32_t t = millis();
-  const int kind = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
-  if (kind < 0) {
-    logf("render failed: %s", midad_error());
-    return;
+  int kind;
+  bool reading;
+  {
+    Locked lock;
+    kind = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
+    if (kind < 0) {
+      logf("render failed: %s", midad_error());
+      return;
+    }
+    reading = midad_is_reading(reader) != 0;
   }
   const uint32_t tRender = millis() - t;
+  // The neighbouring pages render on the other core while the panel
+  // refreshes here, so the next turn in either direction is a copy.
+  if (reading && prefetchTask) xTaskNotifyGive(prefetchTask);
   show(full, kind == 0 && antialias);
   logf("refresh %s%s %lu ms (render %lu ms)", full ? "full" : "fast", kind == 0 ? " gray" : "",
        static_cast<unsigned long>(millis() - t), static_cast<unsigned long>(tRender));
-  needPrefetch = midad_is_reading(reader) != 0;
+}
+
+// Core-pinned worker: on each notification, render until the library has
+// nothing left to prefetch, one page per lock hold so key presses get in.
+static void prefetchTaskFn(void*) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    for (;;) {
+      int more;
+      {
+        Locked lock;
+        more = midad_prefetch(reader);
+      }
+      if (!more) break;
+      delay(1);
+    }
+  }
 }
 
 // ------------------------------------------------------------------- input
@@ -271,8 +306,12 @@ static bool usbPresent() {
 
 static void applyFrontlight() {
   if (!frontlight.present()) return;
-  const int bri = midad_get(reader, MIDAD_GET_BRIGHTNESS);
-  const int warm = midad_get(reader, MIDAD_GET_WARMTH);
+  int bri, warm;
+  {
+    Locked lock;
+    bri = midad_get(reader, MIDAD_GET_BRIGHTNESS);
+    warm = midad_get(reader, MIDAD_GET_WARMTH);
+  }
   if (bri <= 0) {
     frontlight.off();
     return;
@@ -282,6 +321,7 @@ static void applyFrontlight() {
 }
 
 static void goToSleep(const char* why) {
+  xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the end: deep sleep follows
   logf("sleep (%s), page %u", why, midad_page(reader));
   midad_save(reader);
   if (frontlight.present()) frontlight.off();
@@ -302,11 +342,13 @@ static void goToSleep(const char* why) {
 // Hand the card to the host until it ejects or the cable goes; then reboot
 // (the pack and state are re-read, and the serial console comes back).
 static void usbDrive() {
+  xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the restart: the host owns the card
   logf("usb drive: handing the card to the host");
-  midad_save(reader);
+  if (reader) midad_save(reader);
   midad_log_flush(true);
   midad_log_pause(true);
-  panel_message("USB DRIVE", "copy /quran and /midad", "eject or unplug to resume");
+  panel_message("USB DRIVE", "The card is open on the computer: quran holds the pack, midad the settings and log.",
+                "Eject or unplug to go back to reading.");
   auto* dev = SdMan.detachFilesystemForRawAccess();
   if (!dev || !usbMsc.begin(dev)) {
     logf("usb drive failed to start");
@@ -335,7 +377,7 @@ static void usbDrive() {
     if (input.wasReleased(InputManager::BTN_POWER) && millis() - bootMs > 1500) break;
   }
   usbMsc.end();
-  panel_message("USB DRIVE ENDED", "restarting", nullptr);
+  panel_message("USB DRIVE ENDED", "Restarting the reader.", nullptr);
   delay(500);
   usbPhyToSerialJtag();  // or the restarted firmware has no USB at all
   esp_restart();
@@ -343,9 +385,11 @@ static void usbDrive() {
 #endif
 
 static void showUsbPrompt() {
-  char line[48];
-  snprintf(line, sizeof line, "connects by itself in %lu s", static_cast<unsigned long>(usbAutoMs / 1000));
-  panel_message("USB CABLE", "press Confirm or tap the top half for USB drive", usbAutoMs ? line : "press Back to keep reading");
+  char line[96];
+  snprintf(line, sizeof line, "Tap the bottom half to keep reading. Connects by itself in %lu s.",
+           static_cast<unsigned long>(usbAutoMs / 1000));
+  panel_message("USB CABLE", "Tap the top half (or Confirm) to open the card on the computer.",
+                usbAutoMs ? line : "Tap the bottom half (or Back) to keep reading.");
   usbPromptSince = millis();
 }
 
@@ -473,6 +517,7 @@ void setup() {
 
   uint32_t caps = MIDAD_CAP_GRAY * (panelHasGray() ? 1 : 0);
   if (frontlight.present()) caps |= MIDAD_CAP_FRONTLIGHT;
+  readerLock = xSemaphoreCreateMutex();
   const uint32_t t = millis();
   reader = midad_open(caps);
   if (!reader) {
@@ -480,6 +525,11 @@ void setup() {
     haltWithMessage(midad_error(), "put the pack in /quran on the card");
   }
   logf("reader open in %lu ms, page %u", static_cast<unsigned long>(millis() - t), midad_page(reader));
+  // The Arduino loop runs on one core; the prefetch renders on the other.
+  xTaskCreatePinnedToCore(prefetchTaskFn, "prefetch", 48 * 1024, nullptr, 1, &prefetchTask,
+                          1 - CONFIG_ARDUINO_RUNNING_CORE);
+  logf("prefetch task on core %d, free heap %u KiB", 1 - CONFIG_ARDUINO_RUNNING_CORE,
+       static_cast<unsigned>(ESP.getFreeHeap() / 1024));
   applyFrontlight();
   redraw(true);
   lastActivity = millis();
@@ -543,8 +593,11 @@ void loop() {
   }
 
   int result = 0;
-  for (int i = 0; i < pending.n; i++) {
-    result |= midad_event(reader, pending.ev[i], pending.a[i], pending.b[i]);
+  if (pending.n) {
+    Locked lock;
+    for (int i = 0; i < pending.n; i++) {
+      result |= midad_event(reader, pending.ev[i], pending.a[i], pending.b[i]);
+    }
   }
   if (result & MIDAD_RESULT_REDRAW) {
     redraw((result & MIDAD_RESULT_FULL) != 0);
@@ -566,12 +619,10 @@ void loop() {
   }
   if (usbPromptSince) return;
 
-  if (needPrefetch) {
-    needPrefetch = false;
-    midad_prefetch(reader);
-    return;
+  {
+    Locked lock;
+    midad_log_flush(false);
   }
-  midad_log_flush(false);
   if (idleSleepMs && now - lastActivity >= idleSleepMs) goToSleep("idle");
   delay(10);
 }

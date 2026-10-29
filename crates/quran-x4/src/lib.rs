@@ -310,6 +310,7 @@ impl SleepCards {
 // ------------------------------------------------------------------ frames
 
 /// One rendered screen as the panel takes it (portrait, packed 1 bpp).
+#[derive(Clone)]
 enum Frame {
     /// Four tones: B/W base plus the two gray masks (overlay encoding).
     Gray(Planes),
@@ -344,7 +345,9 @@ pub struct Reader {
     gray: bool,
     width: usize,
     height: usize,
-    prefetched: Option<(FrameKey, Frame)>,
+    /// Rendered reading frames for the current page and its neighbours, so
+    /// a turn in either direction (and a turn back) costs no render.
+    frames: Vec<(FrameKey, Frame)>,
     cards: Option<SleepCards>,
     dirty: bool,
 }
@@ -395,6 +398,11 @@ impl Reader {
         }
         let mut app = App::new(state);
         app.cfg = LayoutConfig::x4_full();
+        // Bezel insets: how many edge pixels this unit's case hides.
+        app.cfg.inset_top = cfg.get_u32("inset_top", app.cfg.inset_top).min(60);
+        app.cfg.inset_right = cfg.get_u32("inset_right", app.cfg.inset_right).min(60);
+        app.cfg.inset_bottom = cfg.get_u32("inset_bottom", app.cfg.inset_bottom).min(60);
+        app.cfg.inset_left = cfg.get_u32("inset_left", app.cfg.inset_left).min(60);
         app.caps = Caps { frontlight: caps & CAP_FRONTLIGHT != 0, reflow: caps & CAP_REFLOW != 0 };
         let cache_kib = cfg.get_u32("cache_kib", 3072);
         Ok(Reader {
@@ -411,7 +419,7 @@ impl Reader {
             gray: caps & CAP_GRAY != 0,
             width,
             height,
-            prefetched: None,
+            frames: Vec::new(),
             cards,
             dirty: false,
         })
@@ -483,17 +491,28 @@ impl Reader {
     /// The frame for the current screen, using the prefetched one when it
     /// matches.
     fn frame(&mut self) -> Result<Frame, String> {
-        if self.app.screen == Screen::Reading {
-            if let Some((k, _)) = &self.prefetched {
-                if *k == Self::key(&self.app) {
-                    return Ok(self.prefetched.take().unwrap().1);
-                }
+        let reading = self.app.screen == Screen::Reading;
+        let key = Self::key(&self.app);
+        if reading {
+            self.trim_frames();
+            if let Some((_, f)) = self.frames.iter().find(|(k, _)| *k == key) {
+                return Ok(f.clone());
             }
         }
-        self.prefetched = None;
         self.ensure_fonts(self.app.page());
         let app = App { state: self.app.state.clone(), screen: self.app.screen.clone(), turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
-        self.render_app(&app)
+        let frame = self.render_app(&app)?;
+        if reading {
+            self.frames.push((key, frame.clone()));
+        }
+        Ok(frame)
+    }
+
+    /// Keep only the frames of the current page and its two neighbours,
+    /// drawn with the current view and rendering settings.
+    fn trim_frames(&mut self) {
+        let cur = Self::key(&self.app);
+        self.frames.retain(|(k, _)| k.view == cur.view && k.onebit == cur.onebit && (k.page as i32 - cur.page as i32).abs() <= 1);
     }
 
     /// Render what a forward turn from the current position would show.
@@ -502,23 +521,29 @@ impl Reader {
         if self.app.screen != Screen::Reading {
             return false;
         }
-        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+        self.trim_frames();
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
-        tmp.handle(Event::Next, &idx);
-        let key = Self::key(&tmp);
-        if key == Self::key(&self.app) || tmp.screen != Screen::Reading {
-            return false;
+        let cur = Self::key(&self.app);
+        // The next page first (the likelier turn), then the previous one;
+        // one page per call so the caller can interleave other work.
+        for ev in [Event::Next, Event::Prev] {
+            let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+            tmp.handle(ev, &idx);
+            let key = Self::key(&tmp);
+            if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            // The current page's neighbours are exactly the fonts the two
+            // prefetches need; asking for the neighbour's neighbours would
+            // evict them again (three resident page fonts).
+            self.ensure_fonts(self.app.page());
+            match self.render_app(&tmp) {
+                Ok(frame) => self.frames.push((key, frame)),
+                Err(e) => log(&format!("prefetch error: {e}")),
+            }
+            return true;
         }
-        if matches!(&self.prefetched, Some((k, _)) if *k == key) {
-            return false;
-        }
-        self.ensure_fonts(self.app.page());
-        self.ensure_fonts(tmp.page());
-        match self.render_app(&tmp) {
-            Ok(frame) => self.prefetched = Some((key, frame)),
-            Err(e) => log(&format!("prefetch error: {e}")),
-        }
-        true
+        false
     }
 
     fn save_state(&mut self) {
@@ -717,7 +742,8 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
         return -1;
     }
     let t = millis();
-    let hit = reader.prefetched.as_ref().map(|(k, _)| *k == Reader::key(&reader.app)).unwrap_or(false);
+    let key = Reader::key(&reader.app);
+    let hit = reader.app.screen == Screen::Reading && reader.frames.iter().any(|(k, _)| *k == key);
     match reader.frame() {
         Ok(frame) => {
             let t_render = millis().wrapping_sub(t);
@@ -766,7 +792,7 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
     if base.is_null() || reader.cards.is_none() {
         return -1;
     }
-    reader.prefetched = None;
+    reader.frames.clear();
     match reader.card_frame() {
         Ok(frame) => emit(&frame, reader.width, reader.height, Rotation::from_code(rotation), base, lsb, msb),
         Err(e) => {
@@ -783,7 +809,7 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
 #[no_mangle]
 pub unsafe extern "C" fn midad_invalidate(r: *mut Reader) {
     if let Some(reader) = r.as_mut() {
-        reader.prefetched = None;
+        reader.frames.clear();
     }
 }
 
@@ -861,18 +887,54 @@ pub unsafe extern "C" fn midad_message(base: *mut u8, rotation: i32, l1: *const 
     }
     let (w, h) = (480usize, 800usize);
     let mut canvas = Canvas::new(w, h);
-    let zoom = 3;
-    let line_h = 12 * zoom as i32;
-    let lines = [l1, l2, l3];
-    let n = lines.iter().filter(|p| !p.is_null()).count().max(1) as i32;
-    let mut y = h as i32 / 2 - n * line_h / 2;
-    for p in lines {
-        if p.is_null() {
-            continue;
+    let cfg = Config::load();
+    let (it, ir, ib, il) = (
+        cfg.get_u32("inset_top", 10).min(60) as i32,
+        cfg.get_u32("inset_right", 8).min(60) as i32,
+        cfg.get_u32("inset_bottom", 4).min(60) as i32,
+        cfg.get_u32("inset_left", 8).min(60) as i32,
+    );
+    let text = |p: *const c_char| if p.is_null() { None } else { Some(CStr::from_ptr(p).to_str().unwrap_or("?")) };
+    let (title, body) = (text(l1).unwrap_or(""), [text(l2), text(l3)]);
+    // A card inside the visible area: title, rule, then the body lines
+    // word-wrapped at a smaller size, the whole block centred vertically.
+    let (cx0, cy0) = (il + 24, it + 24);
+    let (cw, ch) = (w as i32 - il - ir - 48, h as i32 - it - ib - 48);
+    let pad = 28;
+    let (tz, bz) = (3u32, 2u32);
+    let (tlh, blh) = (7 * tz as i32 + 10, 7 * bz as i32 + 8);
+    let mut lines: Vec<String> = Vec::new();
+    for b in body.into_iter().flatten() {
+        let mut line = String::new();
+        for word in b.split(' ').filter(|w| !w.is_empty()) {
+            let cand = if line.is_empty() { String::from(word) } else { format!("{line} {word}") };
+            if uifont::text_width(&cand, bz) as i32 <= cw - 2 * pad || line.is_empty() {
+                line = cand;
+            } else {
+                lines.push(core::mem::take(&mut line));
+                line = String::from(word);
+            }
         }
-        let text = CStr::from_ptr(p).to_str().unwrap_or("?");
-        uifont::draw_text_centered(&mut canvas, text, w as i32 / 2, y, zoom, 255);
-        y += line_h;
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines.push(String::new()); // a blank line between the two body texts
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    let block_h = tlh + 14 + lines.len() as i32 * blh;
+    let mut y = cy0 + (ch - block_h) / 2;
+    canvas.stroke_rounded_rect(cx0, cy0, cw, ch, 12, 2, 255);
+    canvas.stroke_rounded_rect(cx0 + 6, cy0 + 6, cw - 12, ch - 12, 8, 1, 255);
+    uifont::draw_text_centered(&mut canvas, title, w as i32 / 2, y, tz, 255);
+    y += tlh;
+    let rule_w = (uifont::text_width(title, tz) as i32 + 40).min(cw - 2 * pad);
+    canvas.fill_rect(w as i32 / 2 - rule_w / 2, y, rule_w, 2, 255);
+    y += 14;
+    for l in &lines {
+        uifont::draw_text_centered(&mut canvas, l, w as i32 / 2, y, bz, 255);
+        y += blh;
     }
     let lum = to_1bit(&canvas, &ToneCurve::default(), 128);
     let bits = pack_1bpp(&lum, w, h);
@@ -900,6 +962,23 @@ mod tests {
         assert_eq!(event_from(99, 0, 0), None);
     }
 
+    /// `MIDAD_MESSAGE_PBM=/path cargo test -p quran-x4 message_preview -- --ignored`
+    /// writes the USB prompt as a PBM to look at on the host.
+    #[test]
+    #[ignore]
+    fn message_preview() {
+        let Ok(path) = std::env::var("MIDAD_MESSAGE_PBM") else { return };
+        let mut buf = vec![0u8; stride(480) * 800];
+        let l1 = CString::new("USB CABLE").unwrap();
+        let l2 = CString::new("Tap the top half (or Confirm) to open the card on the computer.").unwrap();
+        let l3 = CString::new("Tap the bottom half to keep reading. Connects by itself in 20 s.").unwrap();
+        unsafe { midad_message(buf.as_mut_ptr(), 0, l1.as_ptr(), l2.as_ptr(), l3.as_ptr()) };
+        // PBM: 1 = black, so the panel's 1 = white is inverted.
+        let mut out = format!("P4\n480 800\n").into_bytes();
+        out.extend(buf.iter().map(|b| !b));
+        std::fs::write(path, out).unwrap();
+    }
+
     #[test]
     fn message_frame_has_ink() {
         let mut buf = vec![0u8; 100 * 480];
@@ -916,6 +995,9 @@ mod tests {
             eprintln!("out/pack missing: skipping");
             return;
         }
+        // Start from the first page every run: the saved page of an earlier
+        // run can be the last one in the small test pack.
+        let _ = std::fs::remove_file(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_host/state.txt"));
         let r = midad_open(CAP_FRONTLIGHT | CAP_GRAY);
         assert!(!r.is_null(), "{}", unsafe { CStr::from_ptr(midad_error()).to_string_lossy() });
         let n = 100 * 480;

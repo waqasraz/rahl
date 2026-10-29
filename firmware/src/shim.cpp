@@ -82,8 +82,15 @@ static size_t logLen = 0;
 static bool logDirty = false;
 static bool logEnabled = true;
 static bool logPaused = false;  // while the host owns the card
+// Both cores log (the prefetch task through the library): one writer at a time.
+static SemaphoreHandle_t logLock = xSemaphoreCreateRecursiveMutex();
+struct LogLocked {
+  LogLocked() { xSemaphoreTakeRecursive(logLock, portMAX_DELAY); }
+  ~LogLocked() { xSemaphoreGiveRecursive(logLock); }
+};
 
 void x4_log(const uint8_t* msg, size_t len) {
+  LogLocked lock;
   const uint32_t t = millis();
   Serial.printf("[%6lu.%03lu] %.*s\n", static_cast<unsigned long>(t / 1000), static_cast<unsigned long>(t % 1000),
                 static_cast<int>(len), reinterpret_cast<const char*>(msg));
@@ -133,6 +140,7 @@ void midad_log_pause(bool paused) { logPaused = paused; }
 // Append the buffered lines to /midad/midad.log. The file is capped: past
 // 256 KB it starts over, so a chatty week cannot fill the card.
 void midad_log_flush(bool force) {
+  LogLocked lock;
   static uint32_t lastFlush = 0;
   if (!logDirty || logPaused || !logEnabled) return;
   if (!force && millis() - lastFlush < 2000) return;
