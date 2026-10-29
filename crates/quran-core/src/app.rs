@@ -731,7 +731,7 @@ impl App {
                     self.draw_number(fonts, canvas, cache, self.state.page as u32, cx as f32, cy as f32 + 6.0, 16.0, 1);
                 } else {
                     let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
-                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cfg.width as f32 / 2.0, footer_mid + 6.0, 16.0, 1);
+                    self.draw_number(fonts, canvas, cache, self.state.page as u32, (cfg.inset_left + visible / 2) as f32, footer_mid + 6.0, 16.0, 1);
                 }
             }
             Screen::Menu { cursor } => {
