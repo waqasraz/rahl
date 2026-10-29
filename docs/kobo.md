@@ -97,10 +97,10 @@ What the Midād part of the tarball contains:
   white a light gray, so `dark` is the honest default there; `bold` is for
   reading at arm's length. The base curve (`gamma`, `contrast` in
   `midad.cfg`) sits under both.
-- Settings → Frame: `ornate` (default) draws a mushaf-style border, a
-  lozenge band with a heavy and a thin rule, and puts the juz, surah name and
-  page number in cartouches; `plain` is a double rule; `off` gives the text
-  the whole panel.
+- Settings → Frame: `off` (default) gives the text the whole panel, as
+  quran-ios shows its 1441 pages; `plain` is a double rule; `ornate` draws a
+  mushaf-style border, a lozenge band with a heavy and a thin rule, and puts
+  the juz, surah name and page number in cartouches.
 - Power switch: slide once to sleep. The screen shows a hadith (Arabic with
   the English translation and its reference) and stays on it, drawing no
   power. Slide again to wake; the page comes back. Automatic sleep after

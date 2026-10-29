@@ -194,5 +194,7 @@ All runs are produced by `rustybuzz` (direction RTL, script `Arab`, language
 `ar`, default features). `tools/verify_hb.py` reshapes a dump of the same
 inputs with real HarfBuzz (`uharfbuzz`) and must report zero mismatches
 before a pack is trusted. Mode A lines are shaped as one run per line of
-`code_v2` characters so the page fonts' GPOS kerning between word glyphs is
-applied.
+`code_v2` characters with `kern` off: every QPC page font carries the same
+six kerning pairs from its first word glyph to the next five (a font-tool
+template, -229 to -851 units), which would pull a page's second word into
+its first.
