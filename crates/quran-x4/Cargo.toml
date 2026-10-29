@@ -1,0 +1,22 @@
+[package]
+name = "quran-x4"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Xteink X4 family (ESP32) frontend of the Quran reader, as a C static library linked into the FreeInk/Arduino firmware"
+
+[lib]
+name = "quran_x4"
+# `staticlib` is what the firmware links; `rlib` lets the host run the tests.
+crate-type = ["staticlib", "rlib"]
+
+[features]
+# Host builds and tests: the platform calls (`x4_*`) are backed by std::fs
+# and the standard allocator. Device builds use `--no-default-features`.
+default = ["std"]
+std = ["quran-pack/std", "quran-core/std"]
+
+[dependencies]
+quran-pack = { workspace = true }
+quran-core = { workspace = true }

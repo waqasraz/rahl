@@ -1,0 +1,10 @@
+# Xteink X4 Pro / X4 Classic: the stock 16 MB layout, byte for byte, so the
+# reader is installed into app0 only and the stock firmware in app1 stays
+# bootable (deploy/x4/flash.py restores it by rewriting otadata).
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xE000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x7E0000,
+app1,     app,  ota_1,   0x7F0000, 0x7E0000,
+spiffs,   data, spiffs,  0xFD0000, 0x14000,
+coredump, data, coredump,0xFE4000, 0x1C000,
