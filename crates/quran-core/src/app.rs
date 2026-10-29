@@ -60,7 +60,8 @@ impl Default for Settings {
             brightness: 0,
             warmth: 50,
             reflow_em_px: 34,
-            frame: Frame::Ornate,
+            // A bare page, as quran-ios shows its 1441 pages.
+            frame: Frame::Off,
             ink: Ink::Dark,
         }
     }
@@ -127,7 +128,7 @@ impl Persisted {
                 "brightness" => p.settings.brightness = num.map(|n| n.min(100) as u8).unwrap_or(0),
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
-                "frame" => p.settings.frame = match v { "off" => Frame::Off, "plain" => Frame::Plain, _ => Frame::Ornate },
+                "frame" => p.settings.frame = match v { "ornate" => Frame::Ornate, "plain" => Frame::Plain, _ => Frame::Off },
                 "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
                 _ => {}
             }

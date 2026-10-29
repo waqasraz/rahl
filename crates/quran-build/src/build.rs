@@ -357,8 +357,8 @@ pub fn build_page<'v>(
             continue;
         };
 
-        // Shape the whole line as one RTL run so GPOS kerning between word
-        // glyphs is applied exactly as a browser would.
+        // Shape the whole line as one RTL run, without the page fonts' bogus
+        // kerning (see `shape::PAGE_LINE_FEATURES`).
         let mut text = String::new();
         let mut char_to_word: Vec<usize> = Vec::new();
         for (wi, w) in words.iter().enumerate() {
@@ -371,7 +371,7 @@ pub fn build_page<'v>(
             }
             text.push_str(&code);
         }
-        let logical: Vec<ShapedGlyph> = to_logical(page_shaper.shape_rtl(&text));
+        let logical: Vec<ShapedGlyph> = to_logical(page_shaper.shape_rtl_with(&text, crate::shape::PAGE_LINE_FEATURES));
         let chars: Vec<char> = text.chars().collect();
         let mut prev_word = usize::MAX;
         let mut adv = 0i32;
@@ -571,7 +571,29 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
     }
     // Written every time: it lives in this repository, not in the data cache.
     fs::write(out.join(data::pack_font_path(FONT_ID_ORNAMENTS)), ORNAMENTS_TTF)?;
+    // Fonts an earlier build left in `out` that this pack does not use (the
+    // 1421H pack's `fonts/qpc_v2/`, say) would end up on a card.
+    let keep: BTreeSet<std::path::PathBuf> = used_fonts.iter().chain([&FONT_ID_ORNAMENTS]).map(|id| out.join(data::pack_font_path(*id))).collect();
+    let mut stale = 0;
+    let mut dirs = vec![out.join("fonts")];
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d)? {
+            let p = e?.path();
+            if p.is_dir() {
+                dirs.push(p);
+            } else if !keep.contains(&p) {
+                fs::remove_file(&p)?;
+                stale += 1;
+            }
+        }
+    }
+    for d in ["fonts/qpc_v2", "fonts/qpc_v4_tajweed"] {
+        let _ = fs::remove_dir(out.join(d)); // only when empty
+    }
 
+    if stale > 0 {
+        eprintln!("build: removed {stale} fonts of an earlier build from {}", out.join("fonts").display());
+    }
     eprintln!(
         "build: {} pages, {} ayahs, {} glyphs → {} (idx {} B, pages {} B, ayahs {} B)",
         model.pages.len(),
