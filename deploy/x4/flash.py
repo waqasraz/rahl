@@ -369,8 +369,8 @@ def do_restore(dev, baud, backup, full):
         sys.exit("backup has the wrong size")
     kinds = slot_kinds(data, chip)
     if "midad" in kinds:
-        print("WARNING: this backup already holds Midad (app0: %s, app1: %s); restoring it does not bring stock back"
-              % (kinds[0], kinds[1]))
+        sys.exit("REFUSING: this backup already holds Midad (app0: %s, app1: %s); restoring it would not bring stock "
+                 "back. Name a pre-install dump with --backup." % (kinds[0], kinds[1]))
     print("restoring from", backup)
     # `keep` so esptool writes the dump byte for byte: with explicit
     # flash-mode/size options it would rewrite the bootloader header at 0x0.
