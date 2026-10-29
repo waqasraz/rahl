@@ -30,6 +30,12 @@ pub struct LayoutConfig {
     /// the page number.
     pub header_h: u32,
     pub footer_h: u32,
+    /// Pixels at each edge the device's bezel covers. Nothing is drawn
+    /// there: the frame starts inside them and the margins add to them.
+    pub inset_top: u32,
+    pub inset_right: u32,
+    pub inset_bottom: u32,
+    pub inset_left: u32,
     /// First line (0-based) and number of lines to show. Full page: (0, 15);
     /// half page views: (0, 8) and (7, 8).
     pub first_line: u8,
@@ -62,6 +68,12 @@ impl LayoutConfig {
             margin_bottom: 6,
             header_h: 30,
             footer_h: 24,
+            // Xteink X4 Pro bezel, measured by the FreeInk SDK (9/7/3/7) plus
+            // one pixel of slack; `inset_*` in midad.cfg overrides these.
+            inset_top: 10,
+            inset_right: 8,
+            inset_bottom: 4,
+            inset_left: 8,
             first_line: 0,
             line_count: 15,
             frame_px: 2,
@@ -85,6 +97,10 @@ impl LayoutConfig {
             margin_bottom: 8,
             header_h: 32,
             footer_h: 26,
+            inset_top: 0,
+            inset_right: 0,
+            inset_bottom: 0,
+            inset_left: 0,
             first_line: 0,
             line_count: 15,
             frame_px: 2,

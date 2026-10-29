@@ -85,6 +85,13 @@ enum Cmd {
         /// Stop after this many cards (0 = all that fit).
         #[arg(long, default_value_t = 0)]
         max: usize,
+        /// Card width in pixels (600 for the Kobo, 480 for the X4 family; any
+        /// size other than 600×800 is written as `hadith_WxH.bin`).
+        #[arg(long, default_value_t = 600)]
+        width: u16,
+        /// Card height in pixels.
+        #[arg(long, default_value_t = 800)]
+        height: u16,
     },
     /// Dump rustybuzz shaping results as JSON for `tools/verify_hb.py`.
     DumpShaping {
@@ -105,7 +112,7 @@ fn main() -> Result<()> {
             verify::run(&pack, &out, pages.as_deref())
         }
         Cmd::Audit { pack, out, onebit_threshold } => audit::run(&cli.data, &pack, &out, onebit_threshold),
-        Cmd::Hadith { out, previews, max } => hadith::run(&cli.data, &out, previews.as_deref(), max),
+        Cmd::Hadith { out, previews, max, width, height } => hadith::run(&cli.data, &out, previews.as_deref(), max, width, height),
         Cmd::DumpShaping { pages, out } => dump::run(&cli.data, &parse_pages(&pages)?, &out),
     }
 }

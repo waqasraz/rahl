@@ -72,6 +72,35 @@ impl Geometry {
     pub fn kobo_mini() -> Self {
         Geometry { width: 600, height: 800, margin: 36.0, header_em: 14.0, ar_em: 29.0, ar_lead: 1.85, en_em: 18.5, en_lead: 1.45, foot_em: 13.5 }
     }
+
+    /// The Kobo geometry scaled to another panel width (the X4 family is
+    /// 480×800): margins and type sizes follow the width, leading stays.
+    pub fn for_size(width: u16, height: u16) -> Self {
+        let base = Self::kobo_mini();
+        let s = width as f32 / base.width as f32;
+        Geometry {
+            width,
+            height,
+            margin: (base.margin * s).round(),
+            header_em: (base.header_em * s * 2.0).round() / 2.0,
+            ar_em: (base.ar_em * s * 2.0).round() / 2.0,
+            ar_lead: base.ar_lead,
+            en_em: (base.en_em * s * 2.0).round() / 2.0,
+            en_lead: base.en_lead,
+            foot_em: (base.foot_em * s * 2.0).round() / 2.0,
+        }
+    }
+
+    /// File name next to the pack: `hadith.bin` for the original 600×800
+    /// cards, `hadith_WxH.bin` for any other panel, so one pack directory
+    /// can carry cards for several devices.
+    pub fn file_name(&self) -> String {
+        if self.width == 600 && self.height == 800 {
+            "hadith.bin".to_string()
+        } else {
+            format!("hadith_{}x{}.bin", self.width, self.height)
+        }
+    }
 }
 
 /// One shaped word: glyphs positioned from the word's left edge.
@@ -313,7 +342,7 @@ impl FontSource for OneFont<'_> {
     }
 }
 
-pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usize) -> Result<()> {
+pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usize, width: u16, height: u16) -> Result<()> {
     let agent = fetch::agent();
     let hdir = data_root.join("hadith");
     let fdir = data_root.join("fonts");
@@ -335,7 +364,8 @@ pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usi
     let font = fs::read(fdir.join("Amiri-Regular.ttf"))?;
     let ts = Typesetter::new(&font)?;
 
-    let g = Geometry::kobo_mini();
+    let g = Geometry::for_size(width, height);
+    let file_name = g.file_name();
     let (w, h) = (g.width as f32, g.height as f32);
     let (x0, x1) = (g.margin, w - g.margin);
     let avail = x1 - x0;
@@ -452,10 +482,29 @@ pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usi
 
     let bytes = writer.finish();
     fs::create_dir_all(out.join("hadith"))?;
-    fs::write(out.join("hadith.bin"), &bytes)?;
-    fs::write(out.join(FONT_PACK_PATH), &font)?;
+    // Every card file in the pack shares one font file. Glyph ids and
+    // positions are baked in, so a different Amiri build must not replace
+    // the font under cards that were shaped with the old one.
+    let font_path = out.join(FONT_PACK_PATH);
+    if fs::read(&font_path).map(|old| old != font).unwrap_or(false) {
+        let mut stale: Vec<String> = fs::read_dir(out)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("hadith") && n.ends_with(".bin") && *n != file_name)
+            .collect();
+        stale.sort();
+        if !stale.is_empty() {
+            bail!(
+                "{} differs from the cached Amiri font, and {} were shaped with it: rebuild those sizes too (or delete them) before changing the font",
+                font_path.display(),
+                stale.join(", ")
+            );
+        }
+    }
+    fs::write(out.join(&file_name), &bytes)?;
+    fs::write(&font_path, &font)?;
     fs::copy(fdir.join("Amiri-OFL.txt"), out.join("hadith/OFL.txt"))?;
-    println!("wrote {} ({} bytes) and {}", out.join("hadith.bin").display(), bytes.len(), out.join(FONT_PACK_PATH).display());
+    println!("wrote {} ({} bytes) and {}", out.join(&file_name).display(), bytes.len(), out.join(FONT_PACK_PATH).display());
 
     // Self-check through the device-side reader, and optional previews.
     let cards = Cards::parse(&bytes).map_err(|e| anyhow::anyhow!("re-reading hadith.bin: {e:?}"))?;

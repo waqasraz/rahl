@@ -11,13 +11,17 @@ crates/quran-core    layout, justification, reflow, rasterizer, output stage (no
 crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pack, verify
 crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
 crates/quran-kobo    Kobo kiosk frontend (framebuffer, e-ink refresh, touch); see docs/kobo.md
+crates/quran-x4      Xteink X4 family frontend as a C static library (no_std); see docs/x4.md
+firmware/            PlatformIO project: FreeInk SDK (submodule) + C++ glue around quran-x4
 deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
+deploy/x4            flash.py (backup / install / restore over USB), make_sd.py (card layout)
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
 tools/check_text.py  cross-check our text, letters and harakat, against Tanzil
 docs/pack-format.md  pack format reference
 docs/hardware-sourcing.md  device / supplier research for bulk branding
 docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
 docs/kobo.md         building, installing and restoring the Kobo kiosk
+docs/x4.md           building, installing (without bricking) and restoring on the Xteink X4 family
 docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
 ```
 
