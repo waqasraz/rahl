@@ -2,3 +2,5 @@
 /data/
 /out/
 *.png
+/firmware/.pio/
+__pycache__/

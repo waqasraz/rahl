@@ -6,8 +6,9 @@ members = [
     "crates/quran-build",
     "crates/quran-sim",
     "crates/quran-kobo",
+    "crates/quran-x4",
 ]
-# firmware/ has its own toolchain and workspace.
+# firmware/ is a PlatformIO project (C++ glue around the quran-x4 library).
 exclude = ["firmware"]
 
 [workspace.package]
@@ -33,6 +34,10 @@ minifb = "0.29"
 [profile.release]
 opt-level = 3
 debug = 1
+# The X4 library is CPU-bound on a 240 MHz core (a page is ~2 s of glyph
+# rasterising): whole-program optimisation is worth the longer link.
+lto = "fat"
+codegen-units = 1
 
 # Device build: smallest, fastest binary; a panic ends the process and the
 # boot wrapper falls back to the stock reader.

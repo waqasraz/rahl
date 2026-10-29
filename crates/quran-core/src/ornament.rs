@@ -56,7 +56,10 @@ impl Frame {
 
     /// Draw the frame on a cleared canvas (the text is drawn afterwards,
     /// inside the margins `metrics` reports).
-    pub fn draw(self, canvas: &mut Canvas, width: u32, height: u32) {
+    ///
+    /// `x0`, `y0` is the frame's outer corner: the visible area's corner on a
+    /// device whose bezel covers the panel's edge pixels.
+    pub fn draw(self, canvas: &mut Canvas, x0: i32, y0: i32, width: u32, height: u32) {
         if self == Frame::Off {
             return;
         }
@@ -64,21 +67,22 @@ impl Frame {
         let (w, h) = (width as i32, height as i32);
         let mut o = gap;
         if band > 0 {
-            lozenge_band(canvas, w, h, o, band);
+            lozenge_band(canvas, x0, y0, w, h, o, band);
             o += band + 2;
         }
         // Heavy rule, tinted band, thin rule.
-        canvas.stroke_rect(o, o, w - 2 * o, h - 2 * o, heavy, 255);
+        canvas.stroke_rect(x0 + o, y0 + o, w - 2 * o, h - 2 * o, heavy, 255);
         o += heavy;
-        canvas.stroke_rect(o, o, w - 2 * o, h - 2 * o, tint, TINT);
+        canvas.stroke_rect(x0 + o, y0 + o, w - 2 * o, h - 2 * o, tint, TINT);
         o += tint;
-        canvas.stroke_rect(o, o, w - 2 * o, h - 2 * o, thin, 255);
+        canvas.stroke_rect(x0 + o, y0 + o, w - 2 * o, h - 2 * o, thin, 255);
     }
 }
 
 /// A chain of lozenges with a dot between each pair, along all four sides,
-/// with a rosette in each corner.
-fn lozenge_band(canvas: &mut Canvas, w: i32, h: i32, o: i32, b: i32) {
+/// with a rosette in each corner. Drawn in a `w`×`h` box whose corner is
+/// (`x0`, `y0`) on the canvas.
+fn lozenge_band(canvas: &mut Canvas, x0: i32, y0: i32, w: i32, h: i32, o: i32, b: i32) {
     let half = b as f32 / 2.0;
     let r = half - 3.0;
     // Side lengths between the corner cells, and a period that divides them
@@ -112,7 +116,7 @@ fn lozenge_band(canvas: &mut Canvas, w: i32, h: i32, o: i32, b: i32) {
                 motif(u, px - cx, period_y, r, half)
             };
             if cov > 0 {
-                canvas.blend(x, y, cov);
+                canvas.blend(x0 + x, y0 + y, cov);
             }
         }
     }
@@ -179,12 +183,12 @@ mod tests {
         let m = Frame::Ornate.metrics(600);
         assert!(m.side > 30 && m.side < 60, "{m:?}");
         let mut c = Canvas::new(600, 800);
-        Frame::Ornate.draw(&mut c, 600, 800);
+        Frame::Ornate.draw(&mut c, 0, 0, 600, 800);
         // Something was drawn in the band and nothing in the middle.
         assert!(c.data.iter().any(|&p| p > 0));
         assert_eq!(c.get(300, 400), 0);
         let mut c = Canvas::new(480, 800);
-        Frame::Plain.draw(&mut c, 480, 800);
+        Frame::Plain.draw(&mut c, 0, 0, 480, 800);
         assert!(c.data.iter().any(|&p| p == 255));
     }
 }
