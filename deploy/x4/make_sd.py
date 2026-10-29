@@ -25,6 +25,7 @@ DEFAULT_CFG = """# Midad on the Xteink X4 (see docs/x4.md). All keys optional.
 # gamma=0.8 contrast=1.0 gray_start=64 threshold=110
 # sleep_card=1        0 = keep the page while asleep
 # touch_mirror_x=0 touch_mirror_y=0
+# inset_top=10 inset_right=8 inset_bottom=4 inset_left=8   pixels the case hides at each edge
 # log=1
 """
 
