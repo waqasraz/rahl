@@ -91,6 +91,28 @@ def slot_empty(data, chip, slot):
     return data[off] == 0xFF  # no image magic (0xE9)
 
 
+def slot_kind(data, chip, slot):
+    """What a slot of a flash dump holds: 'empty', 'stock', 'midad' or 'unknown'.
+
+    Midad's image carries its USB product string; the Xteink images carry
+    their board tags. The boot selector is deliberately not used for this:
+    a dump taken after an install has the selector on Midad's slot.
+    """
+    off, length = SLOTS[chip][slot]
+    if data[off] == 0xFF:
+        return "empty"
+    img = data[off:off + length]
+    if b"Midad_X4" in img:
+        return "midad"
+    if b"ESP32S3_X4" in img or b"xteink" in img.lower():
+        return "stock"
+    return "unknown"
+
+
+def slot_kinds(data, chip):
+    return [slot_kind(data, chip, s) for s in range(len(SLOTS[chip]))]
+
+
 def esptool_bin():
     for name in ("esptool", "esptool.py"):
         for p in os.environ.get("PATH", "").split(os.pathsep):
@@ -204,14 +226,26 @@ def backup_intact(path, meta):
     return os.path.getsize(path) == FLASH_SIZE and sha(path) == meta.get("sha256")
 
 
-def latest_backup(dev):
-    """The newest intact backup taken from this very unit (by MAC); None if none."""
+def backup_pristine(path, meta, chip):
+    """True when no slot of the dump holds Midad (taken before any install)."""
+    if "pristine" in meta:
+        return bool(meta["pristine"])
+    with open(path, "rb") as f:
+        return "midad" not in slot_kinds(f.read(), chip)
+
+
+def latest_backup(dev, pristine=False):
+    """The newest intact backup taken from this very unit (by MAC); with
+    `pristine`, the newest one taken before Midad was ever installed, which
+    is what `restore` must write back. None if there is none."""
     for path in sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin")), reverse=True):
         meta = backup_meta(path)
         if not (meta and meta.get("mac") == dev.mac and meta.get("chip") == dev.chip):
             continue
         if not backup_intact(path, meta):
             print("WARNING: %s no longer matches its recorded size/hash; ignored" % path)
+            continue
+        if pristine and not backup_pristine(path, meta, dev.chip):
             continue
         return path
     return None
@@ -248,16 +282,18 @@ def do_backup(dev, baud, out=None):
     os.remove(tmp)
     with open(out + ".sha256", "w") as f:
         f.write("%s  %s\n" % (a, os.path.basename(out)))
-    import json
-    with open(os.path.splitext(out)[0] + ".json", "w") as f:
-        json.dump({"chip": chip, "mac": dev.mac, "sha256": a, "taken": time.strftime("%Y-%m-%dT%H:%M:%S")}, f, indent=1)
     size = os.path.getsize(out)
     if size != FLASH_SIZE:
         sys.exit("backup is %d bytes, expected %d" % (size, FLASH_SIZE))
     with open(out, "rb") as f:
         data = f.read()
+    kinds = slot_kinds(data, chip)
+    import json
+    with open(os.path.splitext(out)[0] + ".json", "w") as f:
+        json.dump({"chip": chip, "mac": dev.mac, "sha256": a, "taken": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "slots": kinds, "pristine": "midad" not in kinds}, f, indent=1)
     env, model = model_from_image(data)
-    print("backup OK: %s (%s), sha256 %s, model %s" % (out, size, a[:16], model))
+    print("backup OK: %s (%s), sha256 %s, model %s, slots %s" % (out, size, a[:16], model, "/".join(kinds)))
     return out, env
 
 
@@ -278,12 +314,21 @@ def do_install(dev, baud, env, backup):
         sys.exit("%s missing: run `pio run -e %s` in firmware/ first" % (fw, env))
     with open(backup, "rb") as f:
         data = f.read()
-    # Keep the stock firmware where it is: install into the slot it does not
-    # boot from (empty on units seen so far), and point the selector there.
-    stock = active_slot(data)
-    slot = 1 - stock if stock is not None else 1
-    if not slot_empty(data, chip, slot):
-        print("note: slot app%d holds an image too; it is in the backup and will be overwritten" % slot)
+    # Keep the stock firmware where it is: install into the other slot and
+    # point the selector there. The stock slot is identified by its image,
+    # not by the boot selector: a backup taken after an earlier install has
+    # the selector on Midad's slot, and "the other one" would then be stock.
+    kinds = slot_kinds(data, chip)
+    stock_slots = [i for i, k in enumerate(kinds) if k == "stock"]
+    if len(stock_slots) != 1:
+        sys.exit("cannot tell which slot holds the stock firmware (app0: %s, app1: %s); refusing to write. "
+                 "Use --backup with a dump taken before any install." % (kinds[0], kinds[1]))
+    stock = stock_slots[0]
+    slot = 1 - stock
+    if kinds[slot] == "unknown":
+        sys.exit("slot app%d holds an image that is neither stock nor Midad; refusing to overwrite it" % slot)
+    if kinds[slot] == "midad":
+        print("note: slot app%d holds an earlier Midad; it will be replaced" % slot)
     off, length = SLOTS[chip][slot]
     size = os.path.getsize(fw)
     if size > length:
@@ -291,7 +336,7 @@ def do_install(dev, baud, env, backup):
     otadata = os.path.join(BACKUP_DIR, "otadata-app%d.bin" % slot)
     with open(otadata, "wb") as f:
         f.write(otadata_image(slot))
-    print("installing %s (%d KB) into app%d at %s, boot selector -> app%d (stock stays in app%s); backup at %s"
+    print("installing %s (%d KB) into app%d at %s, boot selector -> app%d (stock stays in app%d); backup at %s"
           % (env, size // 1024, slot, hex(off), slot, stock, backup))
     run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB",
          hex(OTADATA_OFF), otadata, hex(off), fw], port=port, chip=chip, baud=baud)
@@ -301,11 +346,15 @@ def do_install(dev, baud, env, backup):
 def do_restore(dev, baud, backup, full):
     port, chip = dev.port, dev.chip
     if not backup:
-        sys.exit("no backup from this unit (MAC %s) under %s" % (dev.mac, BACKUP_DIR))
+        sys.exit("no pre-install backup from this unit (MAC %s) under %s; name one with --backup" % (dev.mac, BACKUP_DIR))
     with open(backup, "rb") as f:
         data = f.read()
     if len(data) != FLASH_SIZE:
         sys.exit("backup has the wrong size")
+    kinds = slot_kinds(data, chip)
+    if "midad" in kinds:
+        print("WARNING: this backup already holds Midad (app0: %s, app1: %s); restoring it does not bring stock back"
+              % (kinds[0], kinds[1]))
     print("restoring from", backup)
     # `keep` so esptool writes the dump byte for byte: with explicit
     # flash-mode/size options it would rewrite the bootloader header at 0x0.
@@ -348,11 +397,15 @@ def main():
     print("chip %s on %s, MAC %s" % (dev.chip_name, dev.port, dev.mac))
     if a.backup and a.cmd != "backup":  # for `backup` it names the file to write
         check_backup(a.backup, dev, a.force)
-    backup = a.backup or latest_backup(dev)
+    # restore wants the dump from before any install; install can work from
+    # any dump of this unit (it tells the slots apart by their contents).
+    backup = a.backup or latest_backup(dev, pristine=(a.cmd == "restore"))
     if a.cmd == "info":
         if backup:
             with open(backup, "rb") as f:
-                print("newest backup of this unit %s: model %s" % (backup, model_from_image(f.read())[1]))
+                data = f.read()
+            print("newest backup of this unit %s: model %s, slots %s" % (backup, model_from_image(data)[1],
+                                                                        "/".join(slot_kinds(data, dev.chip))))
         else:
             print("no backup of this unit yet (install takes one first)")
         for p in problems:
