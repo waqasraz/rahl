@@ -4,10 +4,12 @@
     python deploy/x4/make_sd.py E:            copy out/pack -> E:/quran, create E:/midad
     python deploy/x4/make_sd.py E: --pack out/pack_all
 
-Only files that differ in size are copied, so re-running after a pack
-rebuild is quick. The card must be FAT32/exFAT formatted as it came.
+Only files whose contents differ are copied (size first, then a byte
+compare), so re-running after a pack rebuild is quick. The card must be
+FAT32/exFAT formatted as it came.
 """
 import argparse
+import filecmp
 import os
 import shutil
 import sys
@@ -37,7 +39,9 @@ def copy_tree(src, dst):
             if f.endswith(".png"):
                 continue
             s, d = os.path.join(root, f), os.path.join(out, f)
-            if os.path.exists(d) and os.path.getsize(d) == os.path.getsize(s):
+            # Same size is not same content (a rebuilt pack.idx keeps its
+            # length): compare the bytes before leaving a file in place.
+            if os.path.exists(d) and filecmp.cmp(s, d, shallow=False):
                 continue
             shutil.copy2(s, d)
             copied += 1

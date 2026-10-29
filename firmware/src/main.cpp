@@ -468,6 +468,10 @@ void loop() {
   const bool sleepNow = collect(pending);
   if (anyInput()) lastActivity = now;
 
+  // The power key sleeps from any screen, the USB prompt included (the
+  // prompt block below returns early, and the release edge is not kept).
+  if (sleepNow) goToSleep("power key");
+
   // USB prompt: Confirm / top-half tap connects, Back / bottom tap declines,
   // the timeout connects by itself.
   if (usbPromptSince) {
@@ -508,8 +512,6 @@ void loop() {
     delay(10);
     return;
   }
-
-  if (sleepNow) goToSleep("power key");
 
   int result = 0;
   for (int i = 0; i < pending.n; i++) {
