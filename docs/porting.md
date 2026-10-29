@@ -217,7 +217,10 @@ port must do. The core (`quran-core`) already handles the items marked
   stepwise launcher reboot will show which step hangs.
 - Wi-Fi over-the-air updates (Railway server) for the Kobo; parked.
 - Mode B (reflow) rendering in a frontend.
-- X4 frontend: written (`crates/quran-x4` + `firmware/`, see `x4.md`) and
-  tested on the host against the real pack, not yet run on a device. The
-  first device session must settle the rotation direction, the touch axis
-  mapping and the gray band edges, and record them here.
+- X4 frontend: running on an X4 Pro since 2026-10-29 (`x4.md` has the
+  first session's numbers). Lesson for any ESP32-S3 port: TinyUSB leaves
+  the internal USB PHY routed to OTG in RTC-domain registers, so a
+  software restart after a mass-storage session leaves the unit invisible
+  on USB until the PHY is handed back to Serial/JTAG (or the battery is
+  cut). Hand it back at boot, unconditionally. Still to settle on the
+  panel: rotation direction, touch axis mapping, gray band edges.
