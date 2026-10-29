@@ -82,6 +82,7 @@ static size_t logLen = 0;
 static bool logDirty = false;
 static bool logEnabled = true;
 static bool logPaused = false;  // while the host owns the card
+static uint32_t logDropped = 0;  // overflows since the last flush
 // Both cores log (the prefetch task through the library): one writer at a time.
 static SemaphoreHandle_t logLock = xSemaphoreCreateRecursiveMutex();
 struct LogLocked {
@@ -100,14 +101,13 @@ void x4_log(const uint8_t* msg, size_t len) {
                          static_cast<unsigned long>(t % 1000));
   if (h + len + 1 >= sizeof logBuf) return;
   if (logLen + h + len + 1 >= sizeof logBuf) {
-    midad_log_flush(true);
-    // The flush is a no-op while the host owns the card, when the card is
-    // not ready or the file cannot be opened: the buffer is then still
-    // full. Drop the buffered lines rather than write past the buffer.
-    if (logLen + h + len + 1 >= sizeof logBuf) {
-      logLen = 0;
-      logDirty = false;
-    }
+    // Never touch the card from here: the caller may be the prefetch task,
+    // or the loop outside the reader lock that serialises card access. The
+    // loop flushes every two seconds under that lock; a burst that outruns
+    // it loses the buffered lines, and the next flush says so.
+    logDropped++;
+    logLen = 0;
+    logDirty = false;
   }
   memcpy(logBuf + logLen, line, h);
   logLen += h;
@@ -154,6 +154,13 @@ void midad_log_flush(bool force) {
     SdMan.remove(path);
     f = SdMan.open(path, O_WRONLY | O_CREAT | O_TRUNC);
     if (!f) return;
+  }
+  if (logDropped) {
+    char note[80];
+    const int n = snprintf(note, sizeof note, "(log buffer overflowed %lu time(s); lines lost)\n",
+                           static_cast<unsigned long>(logDropped));
+    f.write(note, n);
+    logDropped = 0;
   }
   f.write(logBuf, logLen);
   f.sync();

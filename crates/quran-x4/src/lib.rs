@@ -323,6 +323,9 @@ struct FrameKey {
     page: u16,
     view: View,
     onebit: bool,
+    /// Frame style and ink weight, both baked into a rendered frame.
+    frame: u8,
+    ink: u8,
 }
 
 /// Capability bits passed to `midad_open`.
@@ -428,7 +431,8 @@ impl Reader {
     }
 
     fn key(app: &App) -> FrameKey {
-        FrameKey { page: app.page(), view: app.state.settings.view, onebit: app.state.settings.onebit }
+        let s = &app.state.settings;
+        FrameKey { page: app.page(), view: s.view, onebit: s.onebit, frame: s.frame as u8, ink: s.ink as u8 }
     }
 
     /// The shared fonts and the page's own font: what one frame needs.
@@ -518,11 +522,27 @@ impl Reader {
         Ok(frame)
     }
 
-    /// Keep only the frames of the current page and its two neighbours,
-    /// drawn with the current view and rendering settings.
+    /// The reader as it would be after `ev` from here, missing pages
+    /// skipped the way `handle` skips them.
+    fn turned(&self, ev: Event) -> App {
+        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+        let before = tmp.page();
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        tmp.handle(ev, &idx);
+        tmp.state.page = self.skipped(before, tmp.page());
+        tmp
+    }
+
+    /// The frames a turn can need from here: this screen, the next, the
+    /// previous (in a half-page view those differ in view, not only page).
+    fn wanted_keys(&self) -> [FrameKey; 3] {
+        [Self::key(&self.app), Self::key(&self.turned(Event::Next)), Self::key(&self.turned(Event::Prev))]
+    }
+
+    /// Drop every cached frame a turn from here cannot show.
     fn trim_frames(&mut self) {
-        let cur = Self::key(&self.app);
-        self.frames.retain(|(k, _)| k.view == cur.view && k.onebit == cur.onebit && (k.page as i32 - cur.page as i32).abs() <= 1);
+        let keep = self.wanted_keys();
+        self.frames.retain(|(k, _)| keep.contains(k));
     }
 
     /// Render what a forward turn from the current position would show.
@@ -532,13 +552,11 @@ impl Reader {
             return false;
         }
         self.trim_frames();
-        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         let cur = Self::key(&self.app);
         // The next page first (the likelier turn), then the previous one;
         // one page per call so the caller can interleave other work.
         for ev in [Event::Next, Event::Prev] {
-            let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
-            tmp.handle(ev, &idx);
+            let tmp = self.turned(ev);
             let key = Self::key(&tmp);
             if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) {
                 continue;
@@ -570,16 +588,20 @@ impl Reader {
 
     /// Partial packs: continue in the same direction to the nearest page present.
     fn skip_missing(&mut self, before: u16) {
-        let now = self.app.page();
+        self.app.state.page = self.skipped(before, self.app.page());
+    }
+
+    /// Where a move from `before` to `now` lands once missing pages are skipped.
+    fn skipped(&self, before: u16, now: u16) -> u16 {
         if now == before || self.has_page(now) {
-            return;
+            return now;
         }
         let dir: i32 = if now > before { 1 } else { -1 };
         let mut p = now as i32;
         while (1..=PAGE_COUNT as i32).contains(&p) && !self.has_page(p as u16) {
             p += dir;
         }
-        self.app.state.page = if (1..=PAGE_COUNT as i32).contains(&p) { p as u16 } else { before };
+        if (1..=PAGE_COUNT as i32).contains(&p) { p as u16 } else { before }
     }
 
     /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
@@ -1026,6 +1048,23 @@ mod tests {
             assert_eq!(midad_is_reading(r), 0);
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert_eq!(midad_event(r, EV_BACK, 0, 0), RESULT_REDRAW | RESULT_FULL);
+            // Half-page view: the neighbours differ in view, not only page;
+            // the prefetch must still settle (two renders, then nothing).
+            (*r).app.state.settings.view = View::TopHalf;
+            (*r).frames.clear();
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            let mut rounds = 0;
+            while midad_prefetch(r) == 1 {
+                rounds += 1;
+                assert!(rounds <= 2, "prefetch does not settle in the half-page view");
+            }
+            assert_eq!(rounds, 2);
+            // A frame rendered with another ink weight is not reused.
+            let before = (*r).frames.len();
+            (*r).app.state.settings.ink = Ink::Bold;
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!((*r).frames.len() <= before + 1);
+            assert!((*r).frames.iter().all(|(k, _)| k.ink == Ink::Bold as u8 || k.page != (*r).app.page() || k.view != View::TopHalf));
             midad_close(r);
         }
     }
