@@ -653,8 +653,10 @@ impl App {
     fn set_slider(&mut self, item: u8, x: u16) -> Action {
         let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
         let (x0, x1) = self.slider_track();
-        let (x, x0, x1) = (x as i32, x0 - 8, x1 + 8);
-        if !Self::is_slider(id) || x < x0 || x > x1 {
+        let x = x as i32;
+        // A little slack around the track for the hit test; the value itself
+        // comes from the real track so the knob lands under the finger.
+        if !Self::is_slider(id) || x < x0 - 8 || x > x1 + 8 {
             return self.cycle_setting(item);
         }
         let v = ((x - x0) * 100 / (x1 - x0).max(1)).clamp(0, 100);

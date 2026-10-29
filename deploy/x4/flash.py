@@ -199,12 +199,21 @@ def backup_meta(path):
         return json.load(f)
 
 
+def backup_intact(path, meta):
+    """The file still has the size and SHA-256 recorded when it was taken."""
+    return os.path.getsize(path) == FLASH_SIZE and sha(path) == meta.get("sha256")
+
+
 def latest_backup(dev):
-    """The newest backup taken from this very unit (by MAC); None if none."""
+    """The newest intact backup taken from this very unit (by MAC); None if none."""
     for path in sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin")), reverse=True):
         meta = backup_meta(path)
-        if meta and meta.get("mac") == dev.mac and meta.get("chip") == dev.chip:
-            return path
+        if not (meta and meta.get("mac") == dev.mac and meta.get("chip") == dev.chip):
+            continue
+        if not backup_intact(path, meta):
+            print("WARNING: %s no longer matches its recorded size/hash; ignored" % path)
+            continue
+        return path
     return None
 
 
@@ -216,6 +225,8 @@ def check_backup(path, dev, force):
     elif meta.get("mac") != dev.mac or meta.get("chip") != dev.chip:
         msg = "%s was taken from %s %s, but the connected unit is %s %s" % (
             path, meta.get("chip"), meta.get("mac"), dev.chip, dev.mac)
+    elif not backup_intact(path, meta):
+        sys.exit("REFUSING: %s no longer matches its recorded size/hash; it cannot be trusted" % path)
     else:
         return
     if not force:

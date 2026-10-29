@@ -354,7 +354,8 @@ static void usbDrive() {
     logf("usb drive failed to start");
     midad_log_pause(false);
     SdMan.begin();
-    redraw(true);
+    xSemaphoreGive(readerLock);  // redraw takes it again
+    if (reader) redraw(true);
     return;
   }
   uint32_t suspendedSince = 0;
@@ -506,6 +507,9 @@ void setup() {
   logf("card %llu MB, battery %u%%, usb %s", static_cast<unsigned long long>(SdMan.sdTotalBytes() >> 20),
        battery.readPercentage(), usbPresent() ? "present" : "absent");
 
+  // Before the first path that may touch the card under it.
+  readerLock = xSemaphoreCreateMutex();
+
 #if FREEINK_CAP_USB_MSC
   // The recovery path that needs no working touch or reader: the right side
   // key held at boot hands the card to the host before anything reads it.
@@ -517,7 +521,6 @@ void setup() {
 
   uint32_t caps = MIDAD_CAP_GRAY * (panelHasGray() ? 1 : 0);
   if (frontlight.present()) caps |= MIDAD_CAP_FRONTLIGHT;
-  readerLock = xSemaphoreCreateMutex();
   const uint32_t t = millis();
   reader = midad_open(caps);
   if (!reader) {
