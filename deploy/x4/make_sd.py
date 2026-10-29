@@ -94,7 +94,11 @@ def remove_extra(src, dst):
         for f in files:
             rel = os.path.normpath(os.path.join(rel_dir, f))
             if not (os.path.isfile(os.path.join(src, rel)) and wanted(src, rel, fonts)):
-                os.remove(os.path.join(root, f))
+                try:
+                    os.remove(os.path.join(root, f))
+                except FileNotFoundError:
+                    # macOS deletes a file's `._` twin on FAT along with it.
+                    continue
                 removed.append(rel)
         for d in dirs:
             full = os.path.join(root, d)
@@ -132,7 +136,10 @@ def main():
         print("quran/: %d files removed%s" % (len(gone), ": " + summarize(gone) if gone else ""))
     for f in os.listdir(os.path.join(root, "midad")) if os.path.isdir(os.path.join(root, "midad")) else []:
         if f.startswith("._"):  # macOS metadata next to midad.cfg etc.
-            os.remove(os.path.join(root, "midad", f))
+            try:
+                os.remove(os.path.join(root, "midad", f))
+            except FileNotFoundError:
+                pass
     midad = os.path.join(root, "midad")
     os.makedirs(midad, exist_ok=True)
     cfg = os.path.join(midad, "midad.cfg")
