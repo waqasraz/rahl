@@ -138,6 +138,7 @@ pub fn run(data_root: &Path, pages: &[u16]) -> Result<()> {
     n += download_if_missing(&agent, &format!("{}/juzs", data::API_BASE), &dir.juzs_json(), "juzs")? as u32;
     n += download_if_missing(&agent, data::FONT_HAFS_URL, &dir.font(quran_pack::FONT_ID_HAFS), "HAFS font")? as u32;
     n += download_if_missing(&agent, data::FONT_SURAH_NAMES_URL, &dir.font(quran_pack::FONT_ID_SURAH_NAMES), "surah names font")? as u32;
+    n += download_if_missing(&agent, data::FONT_BASMALAH_URL, &dir.font(quran_pack::FONT_ID_BASMALAH), "basmalah font")? as u32;
     // Independent text (Tanzil Uthmani) for tools/check_text.py.
     n += download_if_missing(&agent, &format!("{}/quran/verses/uthmani", data::API_BASE), &dir.tanzil_json(), "Tanzil text")? as u32;
 
@@ -152,13 +153,26 @@ pub fn run(data_root: &Path, pages: &[u16]) -> Result<()> {
                 fetch_page_json(&agent, &dir, p)?;
             }
         }
-        // QUL's V2 layout page: the reference `audit` checks line numbers against.
-        let qul = format!("{}?page_number={page}", data::QUL_LAYOUT_URL);
-        if download_if_missing(&agent, &qul, &dir.qul_html(page), &format!("QUL layout page {page}"))? {
-            std::thread::sleep(Duration::from_millis(300)); // be polite to QUL
+        // QUL's 1441H layout page: which line each word is on. Its
+        // neighbours too, for the same reason as the API data above.
+        for p in page.saturating_sub(1)..=(page + 1).min(quran_pack::PAGE_COUNT) {
+            let qul = format!("{}?page_number={p}", data::QUL_LAYOUT_URL);
+            if p >= 1 && download_if_missing(&agent, &qul, &dir.qul_html(p), &format!("QUL layout page {p}"))? {
+                std::thread::sleep(Duration::from_millis(300)); // be polite to QUL
+            }
         }
+        // Independent 1441H layout for `audit`.
+        let qcf4 = data::QCF4_PAGE_URL.replace("{NNN}", &format!("{page:03}"));
+        n += download_if_missing(&agent, &qcf4, &dir.qcf4_json(page), &format!("quran-qcf4 page {page}"))? as u32;
         let url = data::FONT_PAGE_URL.replace("{N}", &page.to_string());
         let b = download_if_missing(&agent, &url, &dir.font(page), &format!("page font {page}"))?;
+        // A few plain V4 fonts lack a glyph the page uses; the tajweed font
+        // for that page has it (`build` takes it from there).
+        if !crate::build::missing_page_codes(&dir, page)?.is_empty() {
+            let url = data::FONT_PAGE_TAJWEED_URL.replace("{N}", &page.to_string());
+            let id = quran_pack::companion_font_id(page);
+            n += download_if_missing(&agent, &url, &dir.font(id), &format!("tajweed page font {page}"))? as u32;
+        }
         n += (a as u32) + (b as u32);
         if a || b {
             eprintln!("[{}/{}] page {page}: {}{}", i + 1, pages.len(), if a { "data " } else { "" }, if b { "font" } else { "" });

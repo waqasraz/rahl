@@ -58,8 +58,8 @@ them back (`repair_english`), so a card that ends mid-sentence means a
 
 With the device mounted as a USB drive (volume `KOBOeReader`):
 
-1. Copy the pack: `out/pack/*` → `.adds/midad/quran/` (about 240 MB with the
-   hadith cards).
+1. Copy the pack: `out/pack/*` → `.adds/midad/quran/` (about 150 MB with the
+   hadith cards; the 1421H pack was about 240 MB).
 2. Copy `deploy/kobo/midad.cfg` → `.adds/midad/midad.cfg` (all defaults
    commented; keys documented inside).
 3. Device already on 3.19.5761: copy `out/kobo/KoboRoot.tgz` → `.kobo/KoboRoot.tgz`.

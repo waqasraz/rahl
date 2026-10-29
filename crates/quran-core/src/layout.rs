@@ -4,19 +4,53 @@
 //! * 15 equal line slots between the top and bottom margins;
 //! * right-to-left placement starting at the right margin;
 //! * ayah lines are justified by widening inter-word gaps (`LineAlign::Justify`)
-//!   or centred (`LineAlign::Center`, used for surah-final lines);
+//!   or centred (`LineAlign::Center`: the lines the print sets short);
 //! * surah header lines draw a frame with the surah name glyph centred;
-//! * basmalah lines are centred.
+//! * basmalah lines are centred;
+//! * ayah-end markers become a ring with the ayah number (`MarkerStyle::Ring`).
+//!
+//! The 1441H look follows quran-ios's "Madani Mushaf (1441)" reading: its
+//! header frame and ayah ring (the ornaments font, traced from quran-ios)
+//! drawn in a lighter "chrome" ink than the text.
 
 use alloc::vec::Vec;
 use core::fmt;
 
-use quran_pack::{GlyphRec, LineAlign, LineKind, PageData};
-use ttf_parser::GlyphId;
+use quran_pack::{GlyphRec, LineAlign, LineKind, PageData, FONT_ID_HAFS, FONT_ID_ORNAMENTS, GLYPH_AYAH_END, NO_AYAH};
+use ttf_parser::{Face, GlyphId};
 
 use crate::canvas::Canvas;
 use crate::fonts::{FontSource, VMetrics};
 use crate::raster::GlyphRasterizer;
+
+/// How ayah-end markers are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerStyle {
+    /// The page font's own marker: the 1441H print's medallion and number.
+    Font,
+    /// A ring with the ayah number inside, as quran-ios draws over its 1441
+    /// pages. Needs the ornaments and HAFS fonts; without them markers fall
+    /// back to [`MarkerStyle::Font`].
+    Ring,
+}
+
+/// Header frame width as a fraction of the text width (quran-ios: 1038/1080).
+const FRAME_WIDTH: f32 = 1038.0 / 1080.0;
+/// Widest the surah name may be, as a fraction of the frame (the plain
+/// middle of the frame, between the corner ornaments).
+const HEADER_NAME_WIDTH: f32 = 0.56;
+/// Height of the surah name's ink as a fraction of the frame's (quran-ios's
+/// 1441 headers: 113 px in a 125 px frame).
+const HEADER_NAME_FILL: f32 = 0.88;
+/// Ring diameter as a fraction of the page font's marker ink width.
+const RING_SIZE: f32 = 1.0;
+/// Ayah number height and widest width, as fractions of the ring diameter.
+const RING_DIGIT_H: f32 = 0.38;
+const RING_DIGIT_W: f32 = 0.62;
+
+/// Default [`LayoutConfig::chrome_ink`]: about the lightness of quran-ios's
+/// dark green chrome (#047857) against black text; the dark tone on the X4.
+pub const CHROME_INK: u8 = 170;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutConfig {
@@ -48,12 +82,18 @@ pub struct LayoutConfig {
     /// (e.g. pages 1–2) do not blow up.
     pub max_em_px: f32,
     /// Fraction of the usable width reserved for inter-word gaps on the
-    /// widest line. QPC glyph advances end at the ink (every line of a page
-    /// sums to the same advance), so the printed Mushaf's word spacing has
-    /// to be added here; ~14% matches the Madinah print.
+    /// widest line, for packs whose pages do not set it ([`PageData::word_gap`],
+    /// version 2): QPC V2 glyph advances end at the ink, so the printed
+    /// Mushaf's word spacing has to be added; ~14% matches the 1421H print.
     pub gap_frac: f32,
     /// Inter-word gap, in em, for centred (non-justified) lines.
     pub min_gap_em: f32,
+    /// Ayah-end markers: the font's own or the ring.
+    pub marker: MarkerStyle,
+    /// Ink (0–255) for the header frame and the ayah rings and numbers;
+    /// quran-ios tints them with its chrome colour, a panel shows them in
+    /// a dark gray against the black text.
+    pub chrome_ink: u8,
 }
 
 impl LayoutConfig {
@@ -81,6 +121,8 @@ impl LayoutConfig {
             max_em_px: 60.0,
             gap_frac: 0.14,
             min_gap_em: 0.3,
+            marker: MarkerStyle::Ring,
+            chrome_ink: CHROME_INK,
         }
     }
 
@@ -108,6 +150,8 @@ impl LayoutConfig {
             max_em_px: 75.0,
             gap_frac: 0.14,
             min_gap_em: 0.3,
+            marker: MarkerStyle::Ring,
+            chrome_ink: CHROME_INK,
         }
     }
 
@@ -147,6 +191,8 @@ pub struct PlacedGlyph {
     pub ayah: u16,
     /// Line index on the page (0-based).
     pub line: u8,
+    /// Ink, 0–255: 255 draws the glyph's coverage as is, less draws it lighter.
+    pub ink: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +248,8 @@ fn page_em_px(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConfig) -
         .map(|l| l.advance)
         .max()
         .unwrap_or(0);
-    let by_width = if max_adv > 0 { cfg.usable_width() * (1.0 - cfg.gap_frac) / max_adv as f32 * upem } else { cfg.max_em_px };
+    let gap_frac = if page.word_gap() > 0 { page.word_gap() as f32 / 1000.0 } else { cfg.gap_frac };
+    let by_width = if max_adv > 0 { cfg.usable_width() * (1.0 - gap_frac) / max_adv as f32 * upem } else { cfg.max_em_px };
     // The QPC fonts' ascender/descender box is generous; allow ink to use the
     // whole pitch by measuring against the em box instead of asc-desc.
     let by_height = cfg.line_pitch() * 1.15;
@@ -219,6 +266,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
     let usable = cfg.usable_width();
 
     let mut out = PageLayout { em_px, ..Default::default() };
+    let centred_gap = centred_gap(page, fonts, em_px, usable, cfg);
 
     let last = (cfg.first_line + cfg.line_count).min(page.line_count());
     for li in cfg.first_line..last {
@@ -230,17 +278,41 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
         match line.kind {
             LineKind::Empty => continue,
             LineKind::SurahHeader => {
-                let fx = left as i32;
-                let fy = (slot_top + pitch * 0.06) as i32;
-                let fw = usable as i32;
-                let fh = (pitch * 0.88) as i32;
-                out.frames.push(Rect { x: fx, y: fy, w: fw, h: fh });
+                // The ornaments font's frame, as wide as quran-ios draws it
+                // and centred in the slot; else a plain double rule.
+                // (frame box, widest and tallest the name may be)
+                let ((fx, fy, fw, fh), max_w, fill) = match ornament(fonts, quran_pack::ORNAMENT_FRAME) {
+                    Some((gid, bb)) => {
+                        let (bw, bh) = ((bb.x_max - bb.x_min) as f32, (bb.y_max - bb.y_min) as f32);
+                        let scale = (usable * FRAME_WIDTH / bw).min(pitch * 0.96 / bh);
+                        let (fw, fh) = (bw * scale, bh * scale);
+                        let (fx, fy) = (left + (usable - fw) / 2.0, slot_top + (pitch - fh) / 2.0);
+                        out.glyphs.push(PlacedGlyph {
+                            font_id: FONT_ID_ORNAMENTS,
+                            glyph_id: gid,
+                            x: fx - bb.x_min as f32 * scale,
+                            y: fy + bb.y_max as f32 * scale,
+                            scale,
+                            ayah: NO_AYAH,
+                            line: li,
+                            ink: cfg.chrome_ink,
+                        });
+                        ((fx, fy, fw, fh), fw * HEADER_NAME_WIDTH, HEADER_NAME_FILL)
+                    }
+                    None => {
+                        let (fx, fy) = (left as i32, (slot_top + pitch * 0.06) as i32);
+                        let (fw, fh) = (usable as i32, (pitch * 0.88) as i32);
+                        out.frames.push(Rect { x: fx, y: fy, w: fw, h: fh });
+                        ((fx as f32, fy as f32, fw as f32, fh as f32), usable * 0.9, cfg.header_fill)
+                    }
+                };
                 if line.glyph_count == 0 {
                     continue;
                 }
                 let face = fonts.face(line.font_id).ok_or(LayoutError::MissingFont(line.font_id))?;
                 let vm = VMetrics::of(face);
-                // Scale so the name glyph's ink box fits `header_fill` of the frame height.
+                // Scale so the name's ink box fills `header_fill` of the frame
+                // height (and stays inside its plain middle), centred on it.
                 let glyphs: Vec<GlyphRec> = page.line_glyphs(&line).collect();
                 let (mut ink_top, mut ink_bot) = (i32::MIN, i32::MAX);
                 for g in &glyphs {
@@ -250,12 +322,11 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                     }
                 }
                 let ink_h = if ink_top > ink_bot { (ink_top - ink_bot) as f32 } else { vm.height() as f32 };
-                let scale = (fh as f32 * cfg.header_fill / ink_h).min(usable * 0.9 / line.advance.max(1) as f32);
+                let scale = (fh * fill / ink_h).min(max_w / line.advance.max(1) as f32);
                 let width_px = line.advance as f32 * scale;
-                // Centre vertically on the ink box.
                 let ink_mid = (ink_top + ink_bot) as f32 / 2.0 * scale;
-                let base = fy as f32 + fh as f32 / 2.0 + ink_mid;
-                let mut pen = right - (usable - width_px) / 2.0;
+                let base = fy + fh / 2.0 + ink_mid;
+                let mut pen = fx + (fw + width_px) / 2.0;
                 for g in &glyphs {
                     pen -= g.x_advance as f32 * scale;
                     out.glyphs.push(PlacedGlyph {
@@ -266,6 +337,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                         scale,
                         ayah: g.ayah,
                         line: li,
+                        ink: 255,
                     });
                 }
             }
@@ -275,9 +347,9 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                 }
                 let face = fonts.face(line.font_id).ok_or(LayoutError::MissingFont(line.font_id))?;
                 let vm = VMetrics::of(face);
-                // Basmalah lines are in the HAFS font: match the page font's em
-                // visually (HAFS looks smaller at equal em), then centre.
-                let scale = if line.kind == LineKind::Basmalah {
+                // The 1441H basmalah font is drawn to the page fonts' scale;
+                // the HAFS basmalah of older packs looks smaller at equal em.
+                let scale = if line.kind == LineKind::Basmalah && line.font_id == FONT_ID_HAFS {
                     em_px * 1.08 / vm.units_per_em as f32
                 } else {
                     em_px / vm.units_per_em as f32
@@ -285,13 +357,17 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                 let natural = line.advance as f32 * scale;
                 let glyphs: Vec<GlyphRec> = page.line_glyphs(&line).collect();
                 let word_starts = glyphs.iter().skip(1).filter(|g| g.is_word_start()).count();
+                // The basmalah's alifs rise far above the text: centre its ink
+                // in the slot (as quran-ios places it) rather than sitting it
+                // on the text baseline, where it reaches the header above.
+                let baseline = if line.kind == LineKind::Basmalah { ink_centred_baseline(face, &glyphs, scale, slot_top + pitch / 2.0).unwrap_or(baseline) } else { baseline };
                 let (mut pen, gap) = match (line.kind, line.align) {
                     (LineKind::Ayah, LineAlign::Justify) if word_starts > 0 && natural < usable => {
                         (right, (usable - natural) / word_starts as f32)
                     }
                     (LineKind::Ayah, _) => {
                         // Centred: fixed gap, shrunk only if the line would overflow.
-                        let gap = (cfg.min_gap_em * em_px).min(((usable - natural) / word_starts.max(1) as f32).max(0.0));
+                        let gap = centred_gap.min(((usable - natural) / word_starts.max(1) as f32).max(0.0));
                         let width = natural + gap * word_starts as f32;
                         (right - ((usable - width) / 2.0).max(0.0), gap)
                     }
@@ -302,20 +378,119 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                         pen -= gap;
                     }
                     pen -= g.x_advance as f32 * scale;
-                    out.glyphs.push(PlacedGlyph {
-                        font_id: g.font_id,
-                        glyph_id: g.glyph_id,
-                        x: pen + g.x_offset as f32 * scale,
-                        y: baseline - g.y_offset as f32 * scale,
-                        scale,
-                        ayah: g.ayah,
-                        line: li,
-                    });
+                    let (x, y) = (pen + g.x_offset as f32 * scale, baseline - g.y_offset as f32 * scale);
+                    if g.flags & GLYPH_AYAH_END != 0 && cfg.marker == MarkerStyle::Ring && ring_marker(&mut out.glyphs, fonts, g, x, y, scale, li, cfg.chrome_ink) {
+                        continue;
+                    }
+                    out.glyphs.push(PlacedGlyph { font_id: g.font_id, glyph_id: g.glyph_id, x, y, scale, ayah: g.ayah, line: li, ink: 255 });
                 }
             }
         }
     }
     Ok(out)
+}
+
+/// Word gap for centred ayah lines (a surah's last line, pages 1–2). With
+/// fonts that carry the print's word spacing (pages that set
+/// [`PageData::word_gap`]) it is the page's average justified gap, so such a
+/// line is spaced like the lines above it; otherwise `min_gap_em`.
+fn centred_gap(page: &PageData<'_>, fonts: &dyn FontSource, em_px: f32, usable: f32, cfg: &LayoutConfig) -> f32 {
+    if page.word_gap() == 0 {
+        return cfg.min_gap_em * em_px;
+    }
+    let (mut sum, mut n) = (0.0f32, 0u32);
+    for line in page.lines().filter(|l| l.kind == LineKind::Ayah && l.align == LineAlign::Justify) {
+        let Some(face) = fonts.face(line.font_id) else { continue };
+        let natural = line.advance as f32 * em_px / face.units_per_em() as f32;
+        let starts = page.line_glyphs(&line).skip(1).filter(|g| g.is_word_start()).count();
+        if starts > 0 && natural < usable {
+            sum += (usable - natural) / starts as f32;
+            n += 1;
+        }
+    }
+    // No justified line (pages 1–2): the glyphs' own spacing and a hair more.
+    if n > 0 { sum / n as f32 } else { 0.05 * em_px }
+}
+
+/// Baseline that puts the vertical middle of `glyphs`' ink at `mid`.
+fn ink_centred_baseline(face: &Face<'_>, glyphs: &[GlyphRec], scale: f32, mid: f32) -> Option<f32> {
+    let (mut top, mut bot) = (i32::MIN, i32::MAX);
+    for g in glyphs {
+        if let Some(bb) = face.glyph_bounding_box(GlyphId(g.glyph_id)) {
+            top = top.max(bb.y_max as i32 + g.y_offset as i32);
+            bot = bot.min(bb.y_min as i32 + g.y_offset as i32);
+        }
+    }
+    (top > bot).then(|| mid + (top + bot) as f32 / 2.0 * scale)
+}
+
+/// Glyph id and ink box of an ornaments-font glyph, if the pack has the font.
+fn ornament(fonts: &dyn FontSource, c: char) -> Option<(u16, ttf_parser::Rect)> {
+    let face = fonts.face(FONT_ID_ORNAMENTS)?;
+    let gid = face.glyph_index(c)?;
+    Some((gid.0, face.glyph_bounding_box(gid)?))
+}
+
+/// Replace the ayah-end glyph `g` (drawn at `x`, `y`) with a ring over its
+/// ink box and the ayah number inside, in Arabic-Indic digits from the HAFS
+/// font. Returns false (nothing pushed) when a font is missing.
+#[allow(clippy::too_many_arguments)]
+fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec, x: f32, y: f32, scale: f32, line: u8, ink: u8) -> bool {
+    let bb = fonts.face(g.font_id).and_then(|f| f.glyph_bounding_box(GlyphId(g.glyph_id)));
+    let (Some(bb), Some((ring, rb)), Some(hafs), Some((_, ayah))) = (bb, ornament(fonts, quran_pack::ORNAMENT_RING), fonts.face(FONT_ID_HAFS), quran_pack::ayah_number(g.ayah)) else {
+        return false;
+    };
+    // Digits, most significant first (numbers run left to right).
+    let mut digits: Vec<(GlyphId, f32)> = Vec::new();
+    let mut n = ayah;
+    loop {
+        let Some(gid) = char::from_u32(0x0660 + (n % 10) as u32).and_then(|c| hafs.glyph_index(c)) else {
+            return false;
+        };
+        digits.insert(0, (gid, hafs.glyph_hor_advance(gid).unwrap_or(0) as f32));
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let cx = x + (bb.x_min + bb.x_max) as f32 / 2.0 * scale;
+    let cy = y - (bb.y_min + bb.y_max) as f32 / 2.0 * scale;
+    let d = (bb.x_max - bb.x_min) as f32 * scale * RING_SIZE;
+    let rs = d / (rb.x_max - rb.x_min).max(1) as f32;
+    out.push(PlacedGlyph {
+        font_id: FONT_ID_ORNAMENTS,
+        glyph_id: ring,
+        x: cx - (rb.x_min + rb.x_max) as f32 / 2.0 * rs,
+        y: cy + (rb.y_min + rb.y_max) as f32 / 2.0 * rs,
+        scale: rs,
+        ayah: g.ayah,
+        line,
+        ink,
+    });
+    // Size the number by the digits' common height (that of ١), so ٥ and ٠
+    // are not blown up, and centre it on that height and its ink width.
+    let one = hafs.glyph_index('\u{0661}').and_then(|g| hafs.glyph_bounding_box(g));
+    let (d_bot, d_top) = one.map(|b| (b.y_min as f32, b.y_max as f32)).unwrap_or((0.0, hafs.units_per_em() as f32 * 0.27));
+    let (mut ink_l, mut ink_r, mut pen) = (f32::MAX, f32::MIN, 0.0f32);
+    for &(gid, adv) in &digits {
+        if let Some(b) = hafs.glyph_bounding_box(gid) {
+            ink_l = ink_l.min(pen + b.x_min as f32);
+            ink_r = ink_r.max(pen + b.x_max as f32);
+        }
+        pen += adv;
+    }
+    if ink_l > ink_r {
+        return true;
+    }
+    let ds = (d * RING_DIGIT_H / (d_top - d_bot).max(1.0)).min(d * RING_DIGIT_W / (ink_r - ink_l).max(1.0));
+    let x0 = cx - (ink_l + ink_r) / 2.0 * ds;
+    let base = cy + (d_bot + d_top) / 2.0 * ds;
+    let mut pen = 0.0f32;
+    for &(gid, adv) in &digits {
+        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink });
+        pen += adv;
+    }
+    true
 }
 
 impl PageLayout {
@@ -331,7 +506,7 @@ impl PageLayout {
         self.draw_frames(canvas);
         for g in &self.glyphs {
             if let Some(face) = fonts.face(g.font_id) {
-                r.draw(canvas, face, GlyphId(g.glyph_id), g.scale, g.x, g.y);
+                r.draw_ink(canvas, face, GlyphId(g.glyph_id), g.scale, g.x, g.y, g.ink);
             }
         }
     }
@@ -341,7 +516,7 @@ impl PageLayout {
         self.draw_frames(canvas);
         for g in &self.glyphs {
             if let Some(face) = fonts.face(g.font_id) {
-                cache.draw(canvas, face, g.font_id, g.glyph_id, g.scale, g.x, g.y);
+                cache.draw_ink(canvas, face, g.font_id, g.glyph_id, g.scale, g.x, g.y, g.ink);
             }
         }
     }

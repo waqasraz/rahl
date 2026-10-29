@@ -49,7 +49,7 @@ use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
 use quran_core::output::{pack_1bpp, to_1bit, to_planes, Ink, Planes, ToneBands, ToneCurve};
 use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig};
-use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_COUNT};
+use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
 use rotate::{rotate_set, stride, Rotation};
 
@@ -416,7 +416,7 @@ impl Reader {
         Ok(Reader {
             idx_bytes,
             pages_len,
-            fonts: FontStore::new(3),
+            fonts: FontStore::new(4),
             loader: SdLoader { paths },
             cache: GlyphCache::new(cache_kib as usize * 1024),
             app,
@@ -441,9 +441,10 @@ impl Reader {
 
     /// The shared fonts and the page's own font: what one frame needs.
     fn ensure_page_font(&mut self, p: u16) {
-        self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
-        self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
-        self.fonts.ensure(p, false, &mut self.loader);
+        for id in quran_pack::SHARED_FONTS {
+            self.fonts.ensure(id, true, &mut self.loader);
+        }
+        self.fonts.ensure_page(p, &mut self.loader);
     }
 
     /// Keep the shared fonts, the page font and its neighbours resident
@@ -452,10 +453,10 @@ impl Reader {
     fn ensure_fonts(&mut self, p: u16) {
         self.ensure_page_font(p);
         if p < PAGE_COUNT {
-            self.fonts.ensure(p + 1, false, &mut self.loader);
+            self.fonts.ensure_page(p + 1, &mut self.loader);
         }
         if p > 1 {
-            self.fonts.ensure(p - 1, false, &mut self.loader);
+            self.fonts.ensure_page(p - 1, &mut self.loader);
         }
     }
 

@@ -30,7 +30,7 @@ use quran_core::app::{Action, App, Event, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::output::{to_1bit, to_gray, to_planes, tones_to_lum, Ink, ToneBands, ToneCurve};
 use quran_core::{Canvas, GlyphCache};
-use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES};
+use quran_pack::{PackIndex, PageData};
 
 #[derive(Parser)]
 #[command(name = "quran-sim")]
@@ -74,6 +74,14 @@ struct Cli {
     /// Simulate the Kobo Mini panel (600×800) with its layout preset.
     #[arg(long)]
     kobo: bool,
+    /// Ink (0–255) of the surah header frame and the ayah rings; the layout
+    /// preset's value when omitted.
+    #[arg(long)]
+    chrome_ink: Option<u8>,
+    /// Draw ayah-end markers as the page font's own medallion instead of
+    /// the ring.
+    #[arg(long)]
+    font_markers: bool,
 }
 
 /// How grayscale mode is shown on the desktop.
@@ -140,14 +148,15 @@ impl Sim {
     /// Keep the current page font and its neighbours resident, like the device.
     fn ensure_fonts(&mut self) {
         let p = self.app.page();
-        self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
-        self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
-        self.fonts.ensure(p, false, &mut self.loader);
+        for id in quran_pack::SHARED_FONTS {
+            self.fonts.ensure(id, true, &mut self.loader);
+        }
+        self.fonts.ensure_page(p, &mut self.loader);
         if p < quran_pack::PAGE_COUNT {
-            self.fonts.ensure(p + 1, false, &mut self.loader);
+            self.fonts.ensure_page(p + 1, &mut self.loader);
         }
         if p > 1 {
-            self.fonts.ensure(p - 1, false, &mut self.loader);
+            self.fonts.ensure_page(p - 1, &mut self.loader);
         }
     }
 
@@ -265,7 +274,7 @@ fn main() -> Result<()> {
     let mut sim = Sim {
         idx_bytes,
         pages_bin,
-        fonts: FontStore::new(3),
+        fonts: FontStore::new(4),
         loader: DiskLoader { dir: pack_dir.clone(), paths, reads: 0 },
         cache: GlyphCache::new(cli.cache_kib * 1024),
         app: App::new(state),
@@ -281,6 +290,12 @@ fn main() -> Result<()> {
     if cli.kobo {
         sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
         sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false };
+    }
+    if let Some(ink) = cli.chrome_ink {
+        sim.app.cfg.chrome_ink = ink;
+    }
+    if cli.font_markers {
+        sim.app.cfg.marker = quran_core::layout::MarkerStyle::Font;
     }
 
     if let Some(dir) = cli.demo_screens {

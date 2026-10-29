@@ -79,6 +79,12 @@ impl GlyphRasterizer {
     ///
     /// Returns `false` if the glyph has no outline (space or missing glyph).
     pub fn draw(&mut self, canvas: &mut Canvas, face: &Face<'_>, glyph: GlyphId, scale: f32, x: f32, y: f32) -> bool {
+        self.draw_ink(canvas, face, glyph, scale, x, y, 255)
+    }
+
+    /// [`draw`](Self::draw) with the coverage scaled by `ink` / 255.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &Face<'_>, glyph: GlyphId, scale: f32, x: f32, y: f32, ink: u8) -> bool {
         let Some(bbox) = face.glyph_bounding_box(glyph) else {
             return false;
         };
@@ -101,9 +107,10 @@ impl GlyphRasterizer {
         if face.outline_glyph(glyph, &mut sink).is_none() {
             return false;
         }
+        let k = ink as f32;
         self.r.for_each_pixel_2d(|gx, gy, a| {
             if a > 0.002 {
-                let cov = (a * 255.0 + 0.5) as u32;
+                let cov = (a.min(1.0) * k + 0.5) as u32;
                 canvas.blend(px0 + gx as i32, py0 + gy as i32, cov.min(255) as u8);
             }
         });
