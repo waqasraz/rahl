@@ -143,8 +143,8 @@ def detect(port):
     if not m:
         sys.exit("esptool did not report the MAC address; cannot tie a backup to this unit")
     mac = m.group(1).lower()
-    m = re.search(r"Serial port\s+(\S+)", out)
-    port = port or (m.group(1) if m else None)
+    m = re.search(r"Serial port\s+(\S+)", out)  # esptool 5 prints "Serial port /dev/x:" with a colon
+    port = port or (m.group(1).rstrip(":") if m else None)
     sec = run(["get-security-info"], port=port, chip=chip, capture=True)
     if sec.returncode != 0:
         sys.exit("get-security-info failed (%d): the lock state is unknown, refusing to continue" % sec.returncode)
