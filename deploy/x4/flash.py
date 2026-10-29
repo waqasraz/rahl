@@ -2,19 +2,24 @@
 """Install, back up and restore Midād on an Xteink X4 family device.
 
 The device is never erased and its bootloader and partition table are never
-touched. The reader goes into the first app slot (app0 at 0x10000) and the
-boot selector (otadata) is pointed at it; the stock firmware in app1 stays
-where it is. Restoring is writing the backed-up otadata (and, if wanted, the
-backed-up app0) back.
+touched. The reader goes into the app slot the stock boot selector does not
+point at (app1 on the units seen so far) and the selector (otadata) is
+pointed there; the stock firmware stays in its own slot. Restoring is
+writing the backed-up otadata and app slots back.
 
     python deploy/x4/flash.py info                   chip, security, model
     python deploy/x4/flash.py backup                 full 16 MB dump, read twice and compared
-    python deploy/x4/flash.py install [--env x4pro]  backup (if none) + write app0 + otadata
-    python deploy/x4/flash.py restore                otadata + app0 from the backup (stock boots again)
+    python deploy/x4/flash.py install [--env x4pro]  backup (if none) + write the free slot + otadata
+    python deploy/x4/flash.py restore                otadata + app slots from the backup (stock boots again)
     python deploy/x4/flash.py restore --full         the whole backup
     python deploy/x4/flash.py monitor                serial console
 
 Options: --port COMn (auto by default), --backup FILE, --baud N.
+
+Each backup is tied to the unit it came from: `flash-*.json` next to it
+records the chip and MAC, and `install`/`restore` only pick up a backup
+whose MAC matches the connected device (an explicit --backup from another
+unit needs --force).
 
 Needs esptool 5 on PATH (`uv tool install esptool`), and PlatformIO for
 `install` (`pio run -e <env>` must have produced firmware.bin).
@@ -41,6 +46,8 @@ SLOTS = {
     "esp32c3": [(0x10000, 0x640000), (0x650000, 0x640000)],
 }
 ESP_OTA_IMG_VALID = 2
+# States the bootloader skips (bootloader_common_ota_select_invalid).
+ESP_OTA_IMG_INVALID, ESP_OTA_IMG_ABORTED = 3, 4
 
 
 def otadata_image(slot):
@@ -60,13 +67,19 @@ def otadata_image(slot):
 
 
 def active_slot(data):
-    """Which app slot the backed-up otadata boots (None = none valid)."""
+    """Which app slot the backed-up otadata boots (None = none valid).
+
+    Mirrors the bootloader: an entry counts only with a valid CRC and a
+    state the bootloader does not reject (INVALID / ABORTED are skipped).
+    """
     import zlib
     best = None
     for off in (OTADATA_OFF, OTADATA_OFF + 0x1000):
         seq, state, crc = struct.unpack("<I", data[off:off + 4])[0], struct.unpack("<I", data[off + 24:off + 28])[0], \
             struct.unpack("<I", data[off + 28:off + 32])[0]
         if seq == 0xFFFFFFFF or crc != zlib.crc32(struct.pack("<I", seq), 0xFFFFFFFF):
+            continue
+        if state in (ESP_OTA_IMG_INVALID, ESP_OTA_IMG_ABORTED):
             continue
         if best is None or seq > best:
             best = seq
@@ -110,8 +123,13 @@ def run(args, port=None, chip=None, baud=None, capture=False):
     return r
 
 
+class Device:
+    def __init__(self, chip, chip_name, port, mac, sec_out):
+        self.chip, self.chip_name, self.port, self.mac, self.sec_out = chip, chip_name, port, mac, sec_out
+
+
 def detect(port):
-    """Chip id, security state and model from the device."""
+    """Chip id, MAC, port and security state from the connected device."""
     r = run(["chip-id"], port=port, capture=True)
     if r.returncode != 0:
         sys.exit("cannot talk to the device: is it on, plugged in, and unlocked? (see docs/x4.md)")
@@ -121,16 +139,27 @@ def detect(port):
     chip = {"ESP32-S3": "esp32s3", "ESP32-C3": "esp32c3"}.get(chip_name)
     if not chip:
         sys.exit("unexpected chip %s: only the ESP32-S3 (X4 Pro / Classic) and ESP32-C3 (X4 / X3) are known" % chip_name)
+    m = re.search(r"\bMAC:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5})", out, re.I)
+    if not m:
+        sys.exit("esptool did not report the MAC address; cannot tie a backup to this unit")
+    mac = m.group(1).lower()
     m = re.search(r"Serial port\s+(\S+)", out)
     port = port or (m.group(1) if m else None)
     sec = run(["get-security-info"], port=port, chip=chip, capture=True)
-    sec_out = sec.stdout + sec.stderr
-    return chip, chip_name, port, sec_out
+    if sec.returncode != 0:
+        sys.exit("get-security-info failed (%d): the lock state is unknown, refusing to continue" % sec.returncode)
+    return Device(chip, chip_name, port, mac, sec.stdout + sec.stderr)
 
 
 def security_ok(sec_out):
-    """Refuse when flashing plaintext would not boot or could not be undone."""
+    """Refuse when flashing plaintext would not boot or could not be undone.
+
+    Fails closed: output that does not state both the secure-boot and the
+    flash-encryption status counts as locked."""
     bad = []
+    if not re.search(r"Secure Boot:\s*(Enabled|Disabled)", sec_out, re.I) or \
+            not re.search(r"Flash Encryption:\s*(Enabled|Disabled)", sec_out, re.I):
+        bad.append("the security state could not be read (get-security-info output not understood)")
     if re.search(r"Secure Boot:\s*Enabled", sec_out, re.I):
         bad.append("secure boot is enabled (unsigned apps will not boot)")
     if re.search(r"Flash Encryption:\s*Enabled", sec_out, re.I) or re.search(r"FLASH_CRYPT_CNT.*(1|3|7)\b", sec_out):
@@ -160,12 +189,42 @@ def sha(path):
     return h.hexdigest()
 
 
-def latest_backup():
-    files = sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin")))
-    return files[-1] if files else None
+def backup_meta(path):
+    """The {chip, mac} recorded next to a backup, or None for one without."""
+    meta = os.path.splitext(path)[0] + ".json"
+    if not os.path.exists(meta):
+        return None
+    import json
+    with open(meta) as f:
+        return json.load(f)
 
 
-def do_backup(port, chip, baud, out=None):
+def latest_backup(dev):
+    """The newest backup taken from this very unit (by MAC); None if none."""
+    for path in sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin")), reverse=True):
+        meta = backup_meta(path)
+        if meta and meta.get("mac") == dev.mac and meta.get("chip") == dev.chip:
+            return path
+    return None
+
+
+def check_backup(path, dev, force):
+    """An explicitly named backup must come from the connected unit."""
+    meta = backup_meta(path)
+    if meta is None:
+        msg = "%s has no .json sidecar, so it cannot be tied to this unit (MAC %s)" % (path, dev.mac)
+    elif meta.get("mac") != dev.mac or meta.get("chip") != dev.chip:
+        msg = "%s was taken from %s %s, but the connected unit is %s %s" % (
+            path, meta.get("chip"), meta.get("mac"), dev.chip, dev.mac)
+    else:
+        return
+    if not force:
+        sys.exit("REFUSING: " + msg + " (--force to use it anyway)")
+    print("WARNING:", msg)
+
+
+def do_backup(dev, baud, out=None):
+    port, chip = dev.port, dev.chip
     os.makedirs(BACKUP_DIR, exist_ok=True)
     out = out or os.path.join(BACKUP_DIR, time.strftime("flash-%Y%m%d-%H%M%S.bin"))
     tmp = out + ".verify"
@@ -178,6 +237,9 @@ def do_backup(port, chip, baud, out=None):
     os.remove(tmp)
     with open(out + ".sha256", "w") as f:
         f.write("%s  %s\n" % (a, os.path.basename(out)))
+    import json
+    with open(os.path.splitext(out)[0] + ".json", "w") as f:
+        json.dump({"chip": chip, "mac": dev.mac, "sha256": a, "taken": time.strftime("%Y-%m-%dT%H:%M:%S")}, f, indent=1)
     size = os.path.getsize(out)
     if size != FLASH_SIZE:
         sys.exit("backup is %d bytes, expected %d" % (size, FLASH_SIZE))
@@ -188,9 +250,10 @@ def do_backup(port, chip, baud, out=None):
     return out, env
 
 
-def do_install(port, chip, baud, env, backup):
+def do_install(dev, baud, env, backup):
+    port, chip = dev.port, dev.chip
     if not backup:
-        backup, detected = do_backup(port, chip, baud)
+        backup, detected = do_backup(dev, baud)
     else:
         with open(backup, "rb") as f:
             detected, _ = model_from_image(f.read())
@@ -224,16 +287,19 @@ def do_install(port, chip, baud, env, backup):
     print("done. The device restarts into Midad. Restore with: flash.py restore")
 
 
-def do_restore(port, chip, baud, backup, full):
+def do_restore(dev, baud, backup, full):
+    port, chip = dev.port, dev.chip
     if not backup:
-        sys.exit("no backup found under %s" % BACKUP_DIR)
+        sys.exit("no backup from this unit (MAC %s) under %s" % (dev.mac, BACKUP_DIR))
     with open(backup, "rb") as f:
         data = f.read()
     if len(data) != FLASH_SIZE:
         sys.exit("backup has the wrong size")
     print("restoring from", backup)
+    # `keep` so esptool writes the dump byte for byte: with explicit
+    # flash-mode/size options it would rewrite the bootloader header at 0x0.
     if full:
-        run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB", "0x0", backup], port=port, chip=chip, baud=baud)
+        run(["write-flash", "--flash-mode", "keep", "--flash-size", "keep", "0x0", backup], port=port, chip=chip, baud=baud)
         return
     # The selector alone brings stock back when Midad went into the other
     # slot; both app slots are rewritten too, so the flash matches the backup.
@@ -246,7 +312,7 @@ def do_restore(port, chip, baud, backup, full):
         with open(p, "wb") as f:
             f.write(data[off:off + length])
         parts += [hex(off), p]
-    run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB"] + parts, port=port, chip=chip, baud=baud)
+    run(["write-flash", "--flash-mode", "keep", "--flash-size", "keep"] + parts, port=port, chip=chip, baud=baud)
     print("stock boot selector and app slots are back; the device restarts into the stock firmware")
 
 
@@ -258,23 +324,26 @@ def main():
     ap.add_argument("--backup", help="backup file to use (default: newest in out/x4)")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--full", action="store_true", help="restore: write the entire backup")
-    ap.add_argument("--force", action="store_true", help="install even when the security check objects")
+    ap.add_argument("--force", action="store_true",
+                    help="go on when the security check objects or --backup is from another unit")
     a = ap.parse_args()
 
     if a.cmd == "monitor":
-        port = a.port
-        if not port:
-            _, _, port, _ = detect(None)
+        port = a.port or detect(None).port
         os.execvp(sys.executable, [sys.executable, "-m", "serial.tools.miniterm", port, "115200"])
 
-    chip, chip_name, port, sec_out = detect(a.port)
-    problems = security_ok(sec_out)
-    print("chip %s on %s" % (chip_name, port))
+    dev = detect(a.port)
+    problems = security_ok(dev.sec_out)
+    print("chip %s on %s, MAC %s" % (dev.chip_name, dev.port, dev.mac))
+    if a.backup and a.cmd != "backup":  # for `backup` it names the file to write
+        check_backup(a.backup, dev, a.force)
+    backup = a.backup or latest_backup(dev)
     if a.cmd == "info":
-        backup = a.backup or latest_backup()
         if backup:
             with open(backup, "rb") as f:
-                print("newest backup %s: model %s" % (backup, model_from_image(f.read())[1]))
+                print("newest backup of this unit %s: model %s" % (backup, model_from_image(f.read())[1]))
+        else:
+            print("no backup of this unit yet (install takes one first)")
         for p in problems:
             print("WARNING:", p)
         if not problems:
@@ -286,11 +355,11 @@ def main():
         sys.exit("this unit is locked; see docs/x4.md (CrossPoint's unlock notes) before anything else")
 
     if a.cmd == "backup":
-        do_backup(port, chip, a.baud, a.backup)
+        do_backup(dev, a.baud, a.backup)
     elif a.cmd == "install":
-        do_install(port, chip, a.baud, a.env, a.backup or latest_backup())
+        do_install(dev, a.baud, a.env, backup)
     elif a.cmd == "restore":
-        do_restore(port, chip, a.baud, a.backup or latest_backup(), a.full)
+        do_restore(dev, a.baud, backup, a.full)
 
 
 if __name__ == "__main__":

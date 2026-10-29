@@ -482,8 +482,27 @@ pub fn run(data_root: &Path, out: &Path, previews: Option<&Path>, max_cards: usi
 
     let bytes = writer.finish();
     fs::create_dir_all(out.join("hadith"))?;
+    // Every card file in the pack shares one font file. Glyph ids and
+    // positions are baked in, so a different Amiri build must not replace
+    // the font under cards that were shaped with the old one.
+    let font_path = out.join(FONT_PACK_PATH);
+    if fs::read(&font_path).map(|old| old != font).unwrap_or(false) {
+        let mut stale: Vec<String> = fs::read_dir(out)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("hadith") && n.ends_with(".bin") && *n != file_name)
+            .collect();
+        stale.sort();
+        if !stale.is_empty() {
+            bail!(
+                "{} differs from the cached Amiri font, and {} were shaped with it: rebuild those sizes too (or delete them) before changing the font",
+                font_path.display(),
+                stale.join(", ")
+            );
+        }
+    }
     fs::write(out.join(&file_name), &bytes)?;
-    fs::write(out.join(FONT_PACK_PATH), &font)?;
+    fs::write(&font_path, &font)?;
     fs::copy(fdir.join("Amiri-OFL.txt"), out.join("hadith/OFL.txt"))?;
     println!("wrote {} ({} bytes) and {}", out.join(&file_name).display(), bytes.len(), out.join(FONT_PACK_PATH).display());
 

@@ -451,11 +451,29 @@ impl Reader {
 
     fn render_app(&mut self, app: &App) -> Result<Frame, String> {
         let idx = PackIndex::parse(&self.idx_bytes).map_err(|e| format!("{e:?}"))?;
-        let page = idx
-            .page_loc(app.page())
-            .ok()
-            .filter(|l| l.len > 0)
-            .and_then(|l| PageData::parse(&self.pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
+        // A missing or empty record renders as "no page"; a record that
+        // points outside pages.bin (a partial card copy) is an error, not a
+        // panic, so the firmware keeps the screen instead of restarting into
+        // the same page forever.
+        let page = match idx.page_loc(app.page()) {
+            Ok(l) if l.len > 0 => {
+                let start = l.offset as usize;
+                let end = start
+                    .checked_add(l.len as usize)
+                    .filter(|&end| end <= self.pages_bin.len())
+                    .ok_or_else(|| {
+                        format!(
+                            "page {} record at {}+{} lies outside pages.bin ({} bytes): incomplete pack on the card?",
+                            app.page(),
+                            l.offset,
+                            l.len,
+                            self.pages_bin.len()
+                        )
+                    })?;
+                PageData::parse(&self.pages_bin[start..end]).ok()
+            }
+            _ => None,
+        };
         let faces = self.fonts.faces();
         app.render(&idx, page.as_ref(), &faces, &mut self.canvas, &mut self.cache).map_err(|e| format!("{e:?}"))?;
         drop(faces);

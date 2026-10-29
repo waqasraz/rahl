@@ -91,8 +91,17 @@ void x4_log(const uint8_t* msg, size_t len) {
   char line[24];
   const int h = snprintf(line, sizeof line, "%6lu.%03lu ", static_cast<unsigned long>(t / 1000),
                          static_cast<unsigned long>(t % 1000));
-  if (logLen + h + len + 1 >= sizeof logBuf) midad_log_flush(true);
   if (h + len + 1 >= sizeof logBuf) return;
+  if (logLen + h + len + 1 >= sizeof logBuf) {
+    midad_log_flush(true);
+    // The flush is a no-op while the host owns the card, when the card is
+    // not ready or the file cannot be opened: the buffer is then still
+    // full. Drop the buffered lines rather than write past the buffer.
+    if (logLen + h + len + 1 >= sizeof logBuf) {
+      logLen = 0;
+      logDirty = false;
+    }
+  }
   memcpy(logBuf + logLen, line, h);
   logLen += h;
   memcpy(logBuf + logLen, msg, len);
