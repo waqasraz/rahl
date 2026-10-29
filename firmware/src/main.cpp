@@ -21,6 +21,13 @@
 // Config keys read here (/midad/midad.cfg): rotate=1|2 (CW default),
 // idle_sleep_min=10, usb_auto_s=20, log=1, antialias=1, touch_mirror_x,
 // touch_mirror_y (0/1).
+// USB PHY selection registers: the OTG stack (USB drive mode) takes the
+// internal PHY, and the choice lives in the RTC domain, so it survives
+// esp_restart. See usbPhyToSerialJtag().
+#include <soc/rtc_cntl_reg.h>
+#include <soc/soc.h>
+
+static void usbPhyToSerialJtag();  // defined above setup()
 #include <Arduino.h>
 #include <BatteryMonitor.h>
 #include <BoardConfig.h>
@@ -330,6 +337,7 @@ static void usbDrive() {
   usbMsc.end();
   panel_message("USB DRIVE ENDED", "restarting", nullptr);
   delay(500);
+  usbPhyToSerialJtag();  // or the restarted firmware has no USB at all
   esp_restart();
 }
 #endif
@@ -389,9 +397,30 @@ static void haltWithMessage(const char* l1, const char* l2) {
   freeink::PowerManager::deepSleepUntilPowerButton();
 }
 
+// Hand the internal USB PHY back to USB-Serial/JTAG. USB.begin() (the OTG
+// stack behind the drive mode) sets RTC_CNTL_SW_HW_USB_PHY_SEL and
+// RTC_CNTL_SW_USB_PHY_SEL to route the PHY to OTG; both bits survive
+// esp_restart and deep sleep, and the Arduino core only clears them on its
+// own "restart into bootloader" path. Without this the unit vanishes from
+// the bus after the first drive session until the battery is cut (seen
+// 2026-10-29 on the first device run). Same register writes as the core's
+// usb_switch_to_cdc_jtag().
+static void usbPhyToSerialJtag() {
+  CLEAR_PERI_REG_MASK(RTC_CNTL_USB_CONF_REG,
+                      RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE);
+}
+
 void setup() {
   BoardConfig::holdPowerRails();
   bootMs = millis();
+  usbPhyToSerialJtag();
+  // A host that has the CDC port enumerated but nobody reading it (a Mac
+  // with no terminal open, a charger that enumerates) makes every write
+  // block for up to 20 x the timeout once the 256-byte ring fills. The
+  // default 100 ms stretched the first boot's panel probe to 23 s; keep
+  // the bound at ~40 ms per line and give the ring a boot's worth of log.
+  Serial.setTxBufferSize(4096);
+  Serial.setTxTimeoutMs(2);
   Serial.begin(115200);
   delay(50);
 
