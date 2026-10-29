@@ -353,6 +353,9 @@ pub struct Reader {
     /// Rendered reading frames for the current page and its neighbours, so
     /// a turn in either direction (and a turn back) costs no render.
     frames: Vec<(FrameKey, Frame)>,
+    /// Neighbours whose render failed (a record outside a truncated
+    /// pages.bin, a card read error): not retried until a turn moves on.
+    failed: Vec<FrameKey>,
     cards: Option<SleepCards>,
     dirty: bool,
 }
@@ -425,6 +428,7 @@ impl Reader {
             width,
             height,
             frames: Vec::new(),
+            failed: Vec::new(),
             cards,
             dirty: false,
         })
@@ -543,6 +547,7 @@ impl Reader {
     fn trim_frames(&mut self) {
         let keep = self.wanted_keys();
         self.frames.retain(|(k, _)| keep.contains(k));
+        self.failed.retain(|k| keep.contains(k));
     }
 
     /// Render what a forward turn from the current position would show.
@@ -558,7 +563,7 @@ impl Reader {
         for ev in [Event::Next, Event::Prev] {
             let tmp = self.turned(ev);
             let key = Self::key(&tmp);
-            if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) {
+            if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) || self.failed.contains(&key) {
                 continue;
             }
             // The current page's neighbours are exactly the fonts the two
@@ -566,10 +571,17 @@ impl Reader {
             // evict them again (three resident page fonts).
             self.ensure_fonts(self.app.page());
             match self.render_app(&tmp) {
-                Ok(frame) => self.frames.push((key, frame)),
-                Err(e) => log(&format!("prefetch error: {e}")),
+                Ok(frame) => {
+                    self.frames.push((key, frame));
+                    return true;
+                }
+                Err(e) => {
+                    // Remember the failure so the caller's "until nothing is
+                    // left" loop ends instead of retrying this page forever.
+                    log(&format!("prefetch error: {e}"));
+                    self.failed.push(key);
+                }
             }
-            return true;
         }
         false
     }

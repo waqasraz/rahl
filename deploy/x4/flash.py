@@ -234,6 +234,16 @@ def backup_pristine(path, meta, chip):
         return "midad" not in slot_kinds(f.read(), chip)
 
 
+def corrupt_backups(dev):
+    """Backups of this unit whose size or hash no longer match their sidecar."""
+    out = []
+    for path in sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin"))):
+        meta = backup_meta(path)
+        if meta and meta.get("mac") == dev.mac and meta.get("chip") == dev.chip and not backup_intact(path, meta):
+            out.append(path)
+    return out
+
+
 def latest_backup(dev, pristine=False):
     """The newest intact backup taken from this very unit (by MAC); with
     `pristine`, the newest one taken before Midad was ever installed, which
@@ -300,6 +310,12 @@ def do_backup(dev, baud, out=None):
 def do_install(dev, baud, env, backup):
     port, chip = dev.port, dev.chip
     if not backup:
+        # A corrupt backup is not the same as none: a fresh dump taken now
+        # could already hold Midad, and the pre-install state would be gone.
+        bad = corrupt_backups(dev)
+        if bad:
+            sys.exit("the backup of this unit is damaged (%s); move it away or name a good one with --backup before installing"
+                     % ", ".join(bad))
         backup, detected = do_backup(dev, baud)
     else:
         with open(backup, "rb") as f:
