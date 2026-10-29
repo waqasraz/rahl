@@ -333,7 +333,9 @@ pub const CAP_GRAY: u32 = 4;
 
 pub struct Reader {
     idx_bytes: Vec<u8>,
-    pages_bin: Vec<u8>,
+    /// Size of `quran/pages.bin`; page records are read from it on demand
+    /// (a few KB each) rather than holding 1.6 MB that a boot has to wait for.
+    pages_len: usize,
     fonts: FontStore,
     loader: SdLoader,
     cache: GlyphCache,
@@ -371,12 +373,12 @@ impl Reader {
         let (width, height) = (480usize, 800usize);
         let t = millis();
         let idx_bytes = read_whole(&format!("{PACK_DIR}/pack.idx"), 4 << 20).ok_or("NO PACK: quran/pack.idx")?;
-        let pages_bin = read_whole(&format!("{PACK_DIR}/pages.bin"), 8 << 20).ok_or("NO PAGES: quran/pages.bin")?;
+        let pages_len = file_size(&format!("{PACK_DIR}/pages.bin")).ok_or("NO PAGES: quran/pages.bin")?;
         let mut paths: Vec<(u16, String)> = match PackIndex::parse(&idx_bytes) {
             Ok(idx) => idx.fonts().map(|f| (f.id, f.path)).collect(),
             Err(e) => return Err(format!("BAD PACK: {e:?}")),
         };
-        log(&format!("pack read: idx {} KiB, pages {} KiB, {} fonts, {} ms", idx_bytes.len() / 1024, pages_bin.len() / 1024, paths.len(), millis().wrapping_sub(t)));
+        log(&format!("pack read: idx {} KiB, pages.bin {} KiB, {} fonts, {} ms", idx_bytes.len() / 1024, pages_len / 1024, paths.len(), millis().wrapping_sub(t)));
         let cards = if cfg.get_u32("sleep_card", 1) == 1 {
             SleepCards::open(width, height).map(|(c, fonts)| {
                 paths.extend(fonts);
@@ -407,7 +409,7 @@ impl Reader {
         let cache_kib = cfg.get_u32("cache_kib", 3072);
         Ok(Reader {
             idx_bytes,
-            pages_bin,
+            pages_len,
             fonts: FontStore::new(3),
             loader: SdLoader { paths },
             cache: GlyphCache::new(cache_kib as usize * 1024),
@@ -429,11 +431,18 @@ impl Reader {
         FrameKey { page: app.page(), view: app.state.settings.view, onebit: app.state.settings.onebit }
     }
 
-    /// Keep the shared fonts, the page font and its neighbours resident.
-    fn ensure_fonts(&mut self, p: u16) {
+    /// The shared fonts and the page's own font: what one frame needs.
+    fn ensure_page_font(&mut self, p: u16) {
         self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
         self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
         self.fonts.ensure(p, false, &mut self.loader);
+    }
+
+    /// Keep the shared fonts, the page font and its neighbours resident
+    /// (the prefetch's set; the first frame after a boot skips the
+    /// neighbours so the page shows sooner).
+    fn ensure_fonts(&mut self, p: u16) {
+        self.ensure_page_font(p);
         if p < PAGE_COUNT {
             self.fonts.ensure(p + 1, false, &mut self.loader);
         }
@@ -463,25 +472,26 @@ impl Reader {
         // points outside pages.bin (a partial card copy) is an error, not a
         // panic, so the firmware keeps the screen instead of restarting into
         // the same page forever.
-        let page = match idx.page_loc(app.page()) {
+        let record = match idx.page_loc(app.page()) {
             Ok(l) if l.len > 0 => {
                 let start = l.offset as usize;
-                let end = start
+                start
                     .checked_add(l.len as usize)
-                    .filter(|&end| end <= self.pages_bin.len())
+                    .filter(|&end| end <= self.pages_len)
                     .ok_or_else(|| {
                         format!(
                             "page {} record at {}+{} lies outside pages.bin ({} bytes): incomplete pack on the card?",
                             app.page(),
                             l.offset,
                             l.len,
-                            self.pages_bin.len()
+                            self.pages_len
                         )
                     })?;
-                PageData::parse(&self.pages_bin[start..end]).ok()
+                Some(read_range(&format!("{PACK_DIR}/pages.bin"), start, l.len as usize).ok_or("pages.bin: read failed")?)
             }
             _ => None,
         };
+        let page = record.as_deref().and_then(|b| PageData::parse(b).ok());
         let faces = self.fonts.faces();
         app.render(&idx, page.as_ref(), &faces, &mut self.canvas, &mut self.cache).map_err(|e| format!("{e:?}"))?;
         drop(faces);
@@ -499,7 +509,7 @@ impl Reader {
                 return Ok(f.clone());
             }
         }
-        self.ensure_fonts(self.app.page());
+        self.ensure_page_font(self.app.page());
         let app = App { state: self.app.state.clone(), screen: self.app.screen.clone(), turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
         let frame = self.render_app(&app)?;
         if reading {
