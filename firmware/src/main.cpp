@@ -327,7 +327,14 @@ static void goToSleep(const char* why) {
   if (frontlight.present()) frontlight.off();
   // A hadith card while asleep; the page stays when there are none.
   const int kind = midad_sleep_card(reader, planeBase, planeLsb, planeMsb, rotation);
-  if (kind >= 0) show(true, kind == 0 && antialias);
+  if (kind >= 0) {
+    show(true, kind == 0 && antialias);
+  } else {
+    // No card: leave the page on the panel, not whatever prompt was up
+    // (the lock is held, so not through redraw()).
+    const int k = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
+    if (k >= 0) show(true, k == 0 && antialias);
+  }
   midad_log_flush(true);
   display.deepSleep();
   SdMan.shutdown();
