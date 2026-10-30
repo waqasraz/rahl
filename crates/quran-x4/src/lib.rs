@@ -417,6 +417,7 @@ impl Reader {
             let idx = PackIndex::parse(&idx_bytes).map_err(|e| format!("{e:?}"))?;
             if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
                 state.page = (1..=PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).unwrap_or(1);
+                state.settings.third = 0;
             }
         }
         let mut app = App::new(state);
