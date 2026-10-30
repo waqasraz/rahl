@@ -46,7 +46,12 @@ def pack_fonts(src):
     paths = set()
     for i in range(count):
         raw = idx[off + i * 48 + 16: off + i * 48 + 48]
-        paths.add(os.path.normpath(raw.split(b"\0", 1)[0].decode("utf-8")))
+        rel = os.path.normpath(raw.split(b"\0", 1)[0].decode("utf-8"))
+        # Paths are relative to the pack; one that is absolute or climbs out
+        # (`../midad/midad.cfg`) would be written outside the card's quran/.
+        if os.path.isabs(rel) or os.path.splitdrive(rel)[0] or rel == os.pardir or rel.startswith(os.pardir + os.sep):
+            raise ValueError("pack.idx lists a font outside the pack: %r" % rel)
+        paths.add(rel)
     return paths
 
 
@@ -57,7 +62,7 @@ def card_files(src):
     names files directly, so a listed font is found below a symlinked folder
     too. Anything else in the directory (an older build's fonts, previews,
     macOS `._` files) is not part of the pack."""
-    files = ["pack.idx", "pages.bin", "ayahs.bin"] + sorted(pack_fonts(src))
+    files = ["pack.idx", "pages.bin", "ayahs.bin", *sorted(pack_fonts(src))]
     # The X4 reads its own 480x800 cards; the generic ones are the Kobo's 600x800.
     for cards in ("hadith_480x800.bin", "hadith.bin"):
         if os.path.isfile(os.path.join(src, cards)):
@@ -75,7 +80,7 @@ def missing_files(src):
     """Files the pack needs that `src` lacks: its data files and every font
     `pack.idx` lists. The card is left alone unless this is empty, or the
     cleanup would remove a working installation's copies."""
-    need = ["pages.bin", "ayahs.bin"] + sorted(pack_fonts(src))
+    need = ["pages.bin", "ayahs.bin", *sorted(pack_fonts(src))]
     return [rel for rel in need if not os.path.isfile(os.path.join(src, rel))]
 
 
@@ -162,7 +167,10 @@ def main():
     # Check everything before the first write to the card.
     if overlap(a.pack, os.path.join(root, "quran")):
         sys.exit("%s and %s overlap: build the pack outside the card" % (a.pack, os.path.join(root, "quran")))
-    missing = missing_files(a.pack)
+    try:
+        missing = missing_files(a.pack)
+    except (ValueError, struct.error, UnicodeDecodeError) as e:
+        sys.exit("%s: bad pack.idx (%s): the card was not changed" % (a.pack, e))
     if missing:
         sys.exit("%s is incomplete (%d files missing, e.g. %s): the card was not changed" % (a.pack, len(missing), ", ".join(missing[:3])))
     n = copy_tree(a.pack, os.path.join(root, "quran"))
