@@ -58,11 +58,18 @@ def check_index(src):
         raise ValueError("pack version %d (this reader takes %s)" % (version, VERSIONS))
     if (pages, ayahs, surahs, juzs) != (PAGES, AYAHS, SURAHS, JUZS) or fonts == 0:
         raise ValueError("counts %d pages, %d ayahs, %d surahs, %d juz, %d fonts" % (pages, ayahs, surahs, juzs, fonts))
-    for name, off, n, size in (("font", fonts_off, fonts, FONT_REC), ("surah", surahs_off, surahs, SURAH_REC),
-                               ("juz", juzs_off, juzs, JUZ_REC), ("page", pages_off, pages, PAGE_IDX),
-                               ("ayah", ayahs_off, ayahs, AYAH_IDX)):
+    tables = (("font", fonts_off, fonts, FONT_REC), ("surah", surahs_off, surahs, SURAH_REC),
+              ("juz", juzs_off, juzs, JUZ_REC), ("page", pages_off, pages, PAGE_IDX),
+              ("ayah", ayahs_off, ayahs, AYAH_IDX))
+    for name, off, n, size in tables:
         if off < HEADER_SIZE or off + n * size > len(idx):
             raise ValueError("%s table at %d (%d x %d bytes) is outside the %d-byte index" % (name, off, n, size, len(idx)))
+    # Each table has its own bytes: [off, off + n * size) ranges may touch
+    # but not intersect.
+    spans = sorted((off, off + n * size, name) for name, off, n, size in tables)
+    for (_, end, a), (start, _, b) in zip(spans, spans[1:]):
+        if start < end:
+            raise ValueError("%s and %s tables overlap" % (a, b))
     for name, off, n, size, data in (("pages.bin", pages_off, pages, PAGE_IDX, "pages.bin"),
                                      ("ayahs.bin", ayahs_off, ayahs, AYAH_IDX, "ayahs.bin")):
         have = os.path.getsize(os.path.join(src, data)) if os.path.isfile(os.path.join(src, data)) else 0
