@@ -50,6 +50,20 @@ def pack_fonts(src):
     return paths
 
 
+def missing_files(src):
+    """Files the pack needs that `src` lacks: its data files and every font
+    `pack.idx` lists. The card is left alone unless this is empty, or the
+    cleanup would remove a working installation's copies."""
+    need = ["pages.bin", "ayahs.bin"] + sorted(pack_fonts(src))
+    return [rel for rel in need if not os.path.isfile(os.path.join(src, rel))]
+
+
+def overlap(a, b):
+    """Whether one of two directories is, or lies inside, the other."""
+    a, b = os.path.realpath(a), os.path.realpath(b)
+    return a == b or a.startswith(b.rstrip(os.sep) + os.sep) or b.startswith(a.rstrip(os.sep) + os.sep)
+
+
 def wanted(src, rel, fonts):
     """Whether pack-directory file `rel` belongs on an X4 card: the pack's
     own files and the fonts it lists, and the sleep cards with their fonts.
@@ -129,6 +143,12 @@ def main():
         sys.exit("%s is not a mounted drive" % root)
     if not os.path.exists(os.path.join(a.pack, "pack.idx")):
         sys.exit("%s has no pack.idx: run quran-build build first" % a.pack)
+    # Check everything before the first write to the card.
+    if overlap(a.pack, os.path.join(root, "quran")):
+        sys.exit("%s and %s overlap: build the pack outside the card" % (a.pack, os.path.join(root, "quran")))
+    missing = missing_files(a.pack)
+    if missing:
+        sys.exit("%s is incomplete (%d files missing, e.g. %s): the card was not changed" % (a.pack, len(missing), ", ".join(missing[:3])))
     n = copy_tree(a.pack, os.path.join(root, "quran"))
     print("quran/: %d files copied" % n)
     if not a.keep_extra:
