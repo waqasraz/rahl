@@ -574,12 +574,22 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
     // Fonts an earlier build left in `out` that this pack does not use (the
     // 1421H pack's `fonts/qpc_v2/`, say) would end up on a card.
     let keep: BTreeSet<std::path::PathBuf> = used_fonts.iter().chain([&FONT_ID_ORNAMENTS]).map(|id| out.join(data::pack_font_path(*id))).collect();
+    // Never through a symlink, so nothing outside `out` is touched: a
+    // symlinked `fonts/` is left alone, and `DirEntry::file_type` does not
+    // follow links (a stale link is removed, not its target).
+    let fonts_root = out.join("fonts");
     let mut stale = 0;
-    let mut dirs = vec![out.join("fonts")];
+    let mut dirs = vec![];
+    if fs::symlink_metadata(&fonts_root)?.file_type().is_symlink() {
+        eprintln!("build: {} is a symlink; not removing fonts of earlier builds there", fonts_root.display());
+    } else {
+        dirs.push(fonts_root);
+    }
     while let Some(d) = dirs.pop() {
         for e in fs::read_dir(&d)? {
-            let p = e?.path();
-            if p.is_dir() {
+            let e = e?;
+            let p = e.path();
+            if e.file_type()?.is_dir() {
                 dirs.push(p);
             } else if !keep.contains(&p) {
                 fs::remove_file(&p)?;

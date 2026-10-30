@@ -15,8 +15,8 @@ Owned by the `quran-pack` crate. Produced by `quran-build build`, consumed by
   fonts/ornaments.ttf  surah header frame + ayah ring (from this repository)
 ```
 
-Version 3 (the 1441H Mushaf) added the basmalah and ornaments fonts, font
-kinds 3 and 4, and the page header's `word_gap`; the records are otherwise
+Version 3 (the 1441H Mushaf) added the basmalah, ornaments and page-companion
+fonts, font kinds 3 to 5, and the page header's `word_gap`; the records are otherwise
 those of version 2 (1421H, `fonts/qpc_v2/`, one surah-name glyph per header,
 HAFS basmalah), which readers still accept.
 
