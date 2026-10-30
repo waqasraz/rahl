@@ -85,6 +85,11 @@ impl GlyphBitmap {
 
     /// Composite onto `canvas` with the glyph origin at integer (`x`, `y`).
     pub fn blit(&self, canvas: &mut Canvas, x: i32, y: i32) {
+        self.blit_ink(canvas, x, y, 255);
+    }
+
+    /// [`blit`](Self::blit) with the coverage scaled by `ink` / 255.
+    pub fn blit_ink(&self, canvas: &mut Canvas, x: i32, y: i32, ink: u8) {
         let x0 = x + self.left as i32;
         let y0 = y + self.top as i32;
         let w = self.w as i32;
@@ -100,7 +105,10 @@ impl GlyphBitmap {
             let src_row = ((cy - y0) * w) as usize;
             let dst_row = cy as usize * canvas.width;
             for cx in cx0..cx1 {
-                let s = self.data[src_row + (cx - x0) as usize];
+                let mut s = self.data[src_row + (cx - x0) as usize];
+                if ink != 255 {
+                    s = ((s as u16 * ink as u16 + 127) / 255) as u8;
+                }
                 if s != 0 {
                     let d = &mut canvas.data[dst_row + cx as usize];
                     *d = d.saturating_add(s);
@@ -146,7 +154,14 @@ impl GlyphCache {
     }
 
     /// Draw a glyph through the cache; origin at (`x`, `y`) in device pixels.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, canvas: &mut Canvas, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32) {
+        self.draw_ink(canvas, face, font_id, glyph_id, scale, x, y, 255);
+    }
+
+    /// [`draw`](Self::draw) with the coverage scaled by `ink` / 255.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
         let (key, xi) = GlyphKey::new(font_id, glyph_id, scale, x);
         let yi = floor_i32(y + 0.5);
         self.clock += 1;
@@ -155,14 +170,14 @@ impl GlyphCache {
             e.last_used = clock;
             self.hits += 1;
             if let Some(b) = &e.bitmap {
-                b.blit(canvas, xi, yi);
+                b.blit_ink(canvas, xi, yi, ink);
             }
             return;
         }
         self.misses += 1;
         let bitmap = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(glyph_id), key.scale(), key.phase_offset());
         if let Some(b) = &bitmap {
-            b.blit(canvas, xi, yi);
+            b.blit_ink(canvas, xi, yi, ink);
         }
         let bytes = bitmap.as_ref().map(|b| b.bytes()).unwrap_or(32);
         self.evict_for(bytes);

@@ -92,6 +92,7 @@ pub fn reflow(glyphs: &[GlyphRec], cfg: &ReflowConfig, line_index: u8) -> Reflow
                     scale,
                     ayah: g.ayah,
                     line: line_index,
+                    ink: 255,
                 });
             }
         }

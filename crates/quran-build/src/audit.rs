@@ -4,7 +4,9 @@
 //! checks those cannot see:
 //!
 //! 1. Mode A text: every word of all 6236 ayahs appears exactly once, in
-//!    reading order, on the page and line the source data gives.
+//!    reading order, on the page and line the source data gives (the
+//!    quran.com words on QUL's 1441H lines), and every line starts and ends
+//!    where quran-qcf4's independent 1441H layout has it.
 //! 2. Surah openings: 114 headers in order, each followed by its basmalah
 //!    (all but surahs 1 and 9) and then the surah's first word.
 //! 3. Mode B: every ayah present with the right surah/ayah numbers and word
@@ -25,7 +27,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use quran_core::output::{ToneBands, ToneCurve};
 use quran_core::{layout_page, Canvas, GlyphRasterizer, LayoutConfig};
-use quran_pack::{AyahData, LineKind, PackIndex, PageData, AYAH_COUNT, FONT_ID_HAFS, NO_AYAH, PAGE_COUNT};
+use quran_pack::{AyahData, LineKind, PackIndex, PageData, AYAH_COUNT, FONT_ID_HAFS, GLYPH_AYAH_END, NO_AYAH, PAGE_COUNT};
 use ttf_parser::{Face, GlyphId};
 
 use crate::data::{DataDir, Verse};
@@ -72,7 +74,47 @@ fn all_verses(dir: &DataDir) -> Result<Vec<Verse>> {
             by_id.entry(v.id).or_insert(v);
         }
     }
-    Ok(by_id.into_values().collect())
+    let mut verses: Vec<Verse> = by_id.into_values().collect();
+    dir.assign_lines(&mut verses)?;
+    Ok(verses)
+}
+
+/// One Mode A line of quran-qcf4's page data, reduced to what both layouts
+/// share (their word numbering differs where one splits a word).
+#[derive(Debug, PartialEq, Eq)]
+enum Qcf4Line {
+    Header(u16),
+    Basmalah,
+    /// First and last verse key, whether the last item is an ayah-end
+    /// marker, and how many ayah-end markers the line has.
+    Ayah(String, String, bool, usize),
+}
+
+fn qcf4_lines(dir: &DataDir, page: u16) -> Result<Option<BTreeMap<u8, Qcf4Line>>> {
+    let path = dir.qcf4_json(page);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("parsing {}", path.display()))?;
+    let mut out = BTreeMap::new();
+    for line in v["lines"].as_array().context("lines")? {
+        let n = line["line"].as_u64().context("line")? as u8;
+        let words = line["words"].as_array().context("words")?;
+        let kind = |w: &serde_json::Value| w["type"].as_str().unwrap_or("").to_string();
+        let Some(first) = words.first() else { continue };
+        let l = match kind(first).as_str() {
+            "surah_header" => Qcf4Line::Header(first["sura"].as_u64().unwrap_or(0) as u16),
+            "bismillah" => Qcf4Line::Basmalah,
+            _ => {
+                let ws: Vec<&serde_json::Value> = words.iter().filter(|w| matches!(kind(w).as_str(), "word" | "end")).collect();
+                let key = |w: &serde_json::Value| w["verse_key"].as_str().unwrap_or("").to_string();
+                let (Some(a), Some(b)) = (ws.first(), ws.last()) else { continue };
+                Qcf4Line::Ayah(key(a), key(b), kind(b) == "end", ws.iter().filter(|w| kind(w) == "end").count())
+            }
+        };
+        out.insert(n, l);
+    }
+    Ok(Some(out))
 }
 
 fn verse_label(verses: &[Verse], ayah: u16) -> String {
@@ -132,9 +174,10 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
             let line = pd.line(li)?;
             match line.kind {
                 LineKind::SurahHeader => {
+                    // سورة + the surah's name.
                     let gs: Vec<_> = pd.line_glyphs(&line).collect();
-                    if gs.len() != 1 || gs[0].glyph_id == 0 {
-                        r.fail("headers", format!("page {p} line {}: surah {} name glyph missing", li + 1, line.surah));
+                    if gs.len() != 2 || gs.iter().any(|g| g.glyph_id == 0) {
+                        r.fail("headers", format!("page {p} line {}: surah {} name glyphs missing", li + 1, line.surah));
                     }
                     actual.push(Item::Header(line.surah));
                 }
@@ -182,10 +225,10 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
     let basmalahs = actual.iter().filter(|i| matches!(i, Item::Basmalah(..))).count();
     eprintln!("mode A: {words} words + {headers} headers + {basmalahs} basmalahs compared in reading order");
 
-    // ---- 1b: every line's glyphs vs QUL (Madinah V2, 1421H print) --------
-    // QUL is an independent, proofread layout of the same print and fonts.
-    // Its word numbering differs in places (it splits a few words that
-    // quran.com keeps whole), so compare each line's glyph sequence.
+    // ---- 1b: every line's glyphs vs QUL (KFGQPC V4, 1441H print) ---------
+    // The build puts words on QUL's lines; this checks the pack holds them
+    // glyph for glyph. QUL's word numbering differs in places (it splits a
+    // few words that quran.com keeps whole), so compare glyph sequences.
     let mut qul_lines = 0;
     for p in 1..=PAGE_COUNT {
         let Some(pd) = page_data(p) else { continue };
@@ -194,16 +237,25 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
             continue;
         };
         let face = fonts.faces.get(&p).context("page font")?;
+        let companion = fonts.faces.get(&quran_pack::companion_font_id(p));
+        // What a QUL glyph code should become: the page font's glyph, or the
+        // companion font's (see `build::companion_glyphs`).
+        let expect = |c: char| -> Vec<(u16, u16)> {
+            if let Some(g) = face.glyph_index(c) {
+                return vec![(p, g.0)];
+            }
+            match companion.and_then(|f| crate::build::companion_glyphs(f, c)) {
+                Some((_, gs)) => gs.into_iter().map(|g| (quran_pack::companion_font_id(p), g)).collect(),
+                None => vec![(p, 0)],
+            }
+        };
         for li in 0..pd.line_count() {
             let line = pd.line(li)?;
             if line.kind != LineKind::Ayah {
                 continue;
             }
-            let ours: Vec<u16> = pd.line_glyphs(&line).map(|g| g.glyph_id).collect();
-            let theirs: Vec<u16> = qul
-                .get(&(li + 1))
-                .map(|codes| codes.chars().map(|c| face.glyph_index(c).map(|g| g.0).unwrap_or(0)).collect())
-                .unwrap_or_default();
+            let ours: Vec<(u16, u16)> = pd.line_glyphs(&line).map(|g| (g.font_id, g.glyph_id)).collect();
+            let theirs: Vec<(u16, u16)> = qul.get(&(li + 1)).map(|codes| codes.chars().flat_map(expect).collect()).unwrap_or_default();
             if ours == theirs {
                 qul_lines += 1;
             } else {
@@ -218,7 +270,40 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
             }
         }
     }
-    eprintln!("QUL V2 layout: {qul_lines} lines match glyph for glyph");
+    eprintln!("QUL 1441H layout: {qul_lines} lines match glyph for glyph");
+
+    // ---- 1c: every line vs quran-qcf4 (an independent 1441H layout) ------
+    let key = |ayah: u16| verses.get(ayah as usize).map(|v| v.verse_key.clone()).unwrap_or_default();
+    let mut qcf4_match = 0;
+    for p in 1..=PAGE_COUNT {
+        let Some(pd) = page_data(p) else { continue };
+        let Some(theirs) = qcf4_lines(&dir, p)? else {
+            r.fail("qcf4-missing", format!("page {p}: no quran-qcf4 data cached; run `quran-build fetch`"));
+            continue;
+        };
+        for li in 0..pd.line_count() {
+            let line = pd.line(li)?;
+            let ours = match line.kind {
+                LineKind::Empty => None,
+                LineKind::SurahHeader => Some(Qcf4Line::Header(line.surah)),
+                LineKind::Basmalah => Some(Qcf4Line::Basmalah),
+                LineKind::Ayah => {
+                    let words: Vec<_> = pd.line_glyphs(&line).filter(|g| g.is_word_start()).collect();
+                    match (words.first(), words.last()) {
+                        (Some(a), Some(b)) => Some(Qcf4Line::Ayah(key(a.ayah), key(b.ayah), b.flags & GLYPH_AYAH_END != 0, words.iter().filter(|g| g.flags & GLYPH_AYAH_END != 0).count())),
+                        _ => None,
+                    }
+                }
+            };
+            let theirs = theirs.get(&(li + 1));
+            if ours.as_ref() == theirs {
+                qcf4_match += ours.is_some() as usize;
+            } else {
+                r.fail("qcf4-line", format!("page {p} line {}: pack {ours:?}, quran-qcf4 {theirs:?}", li + 1));
+            }
+        }
+    }
+    eprintln!("quran-qcf4 1441H layout: {qcf4_match} lines agree");
 
     // ---- 3: Mode B -------------------------------------------------------
     let hafs = fonts.faces.get(&FONT_ID_HAFS).context("HAFS font")?;
@@ -257,7 +342,11 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
         let Some(pd) = page_data(p) else { continue };
         for line in pd.lines().filter(|l| l.kind == LineKind::Basmalah) {
             for g in pd.line_glyphs(&line) {
-                check_dotted(&mut r, g.glyph_id, format!("page {p} basmalah"));
+                if g.font_id == FONT_ID_HAFS {
+                    check_dotted(&mut r, g.glyph_id, format!("page {p} basmalah"));
+                } else if g.glyph_id == 0 {
+                    r.fail("notdef", format!("page {p} basmalah"));
+                }
             }
         }
     }
@@ -288,7 +377,7 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
     let onebit_lut = onebit_curve.lut();
     let mut raster = GlyphRasterizer::new();
     let mut stats = MarkStats::default();
-    let mut overhang = 0.0f32;
+    let mut overhang = (0.0f32, String::new());
     let mut crops: BTreeMap<&'static str, usize> = BTreeMap::new();
     for (vname, cfg) in &views {
         let (w, h) = (cfg.width as usize, cfg.height as usize);
@@ -312,12 +401,15 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
                     } else if x0 < col.0 || x1 > col.1 {
                         let (side, by) = if x0 < col.0 { ("left", col.0 + 1.0 - x0) } else { ("right", x1 - col.1 + 1.0) };
                         r.note("into-margin", format!("{vname} page {p} line {}: ink {by:.1} px into the {side} margin", g.line + 1));
-                        overhang = overhang.max(by);
+                        if by > overhang.0 {
+                            overhang = (by, format!("{vname} page {p} line {}, {side}, font {} glyph {}", g.line + 1, g.font_id, g.glyph_id));
+                        }
                     }
                 }
-                raster.draw(&mut page, face, GlyphId(g.glyph_id), g.scale, g.x, g.y);
+                // At the glyph's own ink (the chrome is lighter), as the device draws it.
+                raster.draw_ink(&mut page, face, GlyphId(g.glyph_id), g.scale, g.x, g.y, g.ink);
                 let slot = (g.line - cfg.first_line) as usize;
-                raster.draw(&mut lines[slot], face, GlyphId(g.glyph_id), g.scale, g.x, g.y);
+                raster.draw_ink(&mut lines[slot], face, GlyphId(g.glyph_id), g.scale, g.x, g.y, g.ink);
             }
             // Ink of adjacent lines touching (both ≥ 25 % coverage on one pixel).
             for i in 1..lines.len() {
@@ -339,7 +431,7 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
             }
         }
     }
-    eprintln!("largest overhang into a side margin: {overhang:.1} px");
+    eprintln!("largest overhang into a side margin: {:.1} px ({})", overhang.0, overhang.1);
     eprintln!(
         "marks (full view): {} ink shapes; 4-tone: {} only light gray; 1-bit: {} vanish, {} break apart",
         stats.shapes, stats.x4_faint, stats.onebit_lost, stats.onebit_split

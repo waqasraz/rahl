@@ -46,7 +46,7 @@ use quran_core::hadith::{Card, Cards};
 use quran_core::output::{finish, to_gray, ToneCurve};
 use quran_core::uifont;
 use quran_core::{Canvas, GlyphCache, LayoutConfig};
-use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_COUNT};
+use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
 use fb::Framebuffer;
 use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_POWER};
@@ -214,14 +214,15 @@ impl Reader {
 
     /// Keep the shared fonts, the page font and its neighbours resident.
     fn ensure_fonts(&mut self, p: u16) {
-        self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
-        self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
-        self.fonts.ensure(p, false, &mut self.loader);
+        for id in quran_pack::SHARED_FONTS {
+            self.fonts.ensure(id, true, &mut self.loader);
+        }
+        self.fonts.ensure_page(p, &mut self.loader);
         if p < PAGE_COUNT {
-            self.fonts.ensure(p + 1, false, &mut self.loader);
+            self.fonts.ensure_page(p + 1, &mut self.loader);
         }
         if p > 1 {
-            self.fonts.ensure(p - 1, false, &mut self.loader);
+            self.fonts.ensure_page(p - 1, &mut self.loader);
         }
     }
 
@@ -1004,7 +1005,7 @@ fn main() {
     let mut reader = Reader {
         idx_bytes,
         pages_bin,
-        fonts: FontStore::new(3),
+        fonts: FontStore::new(4),
         loader: DiskLoader { dir: pack_dir, paths },
         cache: GlyphCache::new(cfg.get_u32("cache_kib", 16384) as usize * 1024),
         app,

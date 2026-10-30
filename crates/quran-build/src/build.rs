@@ -7,8 +7,8 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use quran_pack::{
     AyahModel, FontKind, FontRec, GlyphRec, JuzRec, LineAlign, LineKind, LineRec, PackModel, PageModel, SurahRec,
-    FONT_ID_HAFS, FONT_ID_SURAH_NAMES, GLYPH_AYAH_END, GLYPH_BREAK_BEFORE, GLYPH_SPACE, GLYPH_WORD_START,
-    LINES_PER_PAGE, NO_AYAH,
+    FONT_ID_BASMALAH, FONT_ID_HAFS, FONT_ID_ORNAMENTS, FONT_ID_SURAH_NAMES, GLYPH_AYAH_END, GLYPH_BREAK_BEFORE,
+    GLYPH_SPACE, GLYPH_WORD_START, LINES_PER_PAGE, NO_AYAH, SURAH_WORD_CODEPOINT,
 };
 use rustybuzz::ttf_parser;
 
@@ -18,6 +18,26 @@ use crate::shape::{to_logical, ShapedGlyph, Shaper};
 /// Basmalah in the KFGQPC HAFS encoding (identical to quran.com's
 /// `text_qpc_hafs` for 1:1 without the ayah number).
 pub const BASMALAH_HAFS: &str = "بِسۡمِ ٱللَّهِ ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ";
+
+/// The 1441H basmalah in the basmalah font, in reading order: بِسۡمِ ٱللَّهِ
+/// ٱلرَّحۡمَٰنِ ٱلرَّحِيمِ, the long forms whose kashidas meet, as printed above
+/// each surah. (U+FB57 U+FC9B U+FC9E U+FCA4 are a shorter set.)
+pub const BASMALAH_V4: [char; 4] = ['\u{FCAA}', '\u{FCAB}', '\u{FCAE}', '\u{FCB4}'];
+
+/// The ornaments font (surah header frame and ayah number ring), traced from
+/// quran-ios by `tools/make_ornaments.py`; see `assets/NOTICE`.
+pub const ORNAMENTS_TTF: &[u8] = include_bytes!("../assets/ornaments.ttf");
+
+/// Space between سورة and the surah name, in names-font units (1024/em); the
+/// 1441H headers set the two words almost touching.
+const SURAH_WORD_GAP: i32 = 40;
+
+/// Inter-word gaps on a page's widest line, in thousandths of the text
+/// width. The V4 glyphs carry the print's word spacing in their side
+/// bearings (about twice V2's), so lines need only a little more; 2% makes
+/// the text the size quran-ios shows its 1441 pages at, relative to the
+/// line width.
+pub const WORD_GAP_PERMILLE: u16 = 20;
 
 /// `code_v2` with the space that separates a rub-el-hizb marker from its word
 /// removed (page fonts have no space glyph; the marker glyph carries its own
@@ -94,17 +114,142 @@ struct WordRef<'v> {
     word: &'v data::Word,
 }
 
+/// Header line: سورة then the surah name (reading order), placed by their
+/// ink boxes [`SURAH_WORD_GAP`] apart so the line's advance is its ink width
+/// (the names font's advances do not always cover the ink).
+pub fn surah_header_run(face: &ttf_parser::Face<'_>, surah: u16) -> Result<Vec<GlyphRec>> {
+    let glyph = |cp: u32| -> Result<(u16, ttf_parser::Rect)> {
+        let gid = char::from_u32(cp).and_then(|c| face.glyph_index(c)).with_context(|| format!("surah names font has no U+{cp:04X}"))?;
+        let bb = face.glyph_bounding_box(gid).with_context(|| format!("surah names glyph U+{cp:04X} is empty"))?;
+        Ok((gid.0, bb))
+    };
+    let (word, wb) = glyph(SURAH_WORD_CODEPOINT)?;
+    let (name, nb) = glyph(quran_pack::surah_name_codepoint(surah))?;
+    let rec = |glyph_id: u16, x_advance: i32, x_offset: i32| -> Result<GlyphRec> {
+        Ok(GlyphRec {
+            font_id: FONT_ID_SURAH_NAMES,
+            glyph_id,
+            x_advance: clamp_i16(x_advance, "header advance")?,
+            x_offset: clamp_i16(x_offset, "header offset")?,
+            y_offset: 0,
+            flags: GLYPH_WORD_START,
+            ayah: NO_AYAH,
+            cluster: 0,
+        })
+    };
+    // Pen moves right to left: سورة's ink ends at the line's right edge, the
+    // name's ink starts at its left edge.
+    let w_word = (wb.x_max - wb.x_min) as i32;
+    let w_name = (nb.x_max - nb.x_min) as i32;
+    Ok(vec![rec(word, w_word + SURAH_WORD_GAP, SURAH_WORD_GAP - wb.x_min as i32)?, rec(name, w_name, -(nb.x_min as i32))?])
+}
+
+/// Basmalah line: the four word glyphs of the 1441H basmalah.
+pub fn basmalah_run(face: &ttf_parser::Face<'_>) -> Result<Vec<GlyphRec>> {
+    BASMALAH_V4
+        .iter()
+        .map(|&c| {
+            let gid = face.glyph_index(c).with_context(|| format!("basmalah font has no U+{:04X}", c as u32))?;
+            let adv = face.glyph_hor_advance(gid).unwrap_or(0) as i32;
+            Ok(GlyphRec {
+                font_id: FONT_ID_BASMALAH,
+                glyph_id: gid.0,
+                x_advance: clamp_i16(adv, "basmalah advance")?,
+                x_offset: 0,
+                y_offset: 0,
+                flags: GLYPH_WORD_START,
+                ayah: NO_AYAH,
+                cluster: 0,
+            })
+        })
+        .collect()
+}
+
+/// Glyph codes the page uses that its plain V4 font lacks (QUL's plain set
+/// misses one glyph on page 307 and one on page 351; the tajweed set has
+/// both, see [`companion_glyphs`]).
+pub fn missing_page_codes(dir: &DataDir, page: u16) -> Result<Vec<char>> {
+    let verses = dir.load_page_merged(page)?;
+    let bytes = dir.load_font(page)?;
+    let face = ttf_parser::Face::parse(&bytes, 0)?;
+    Ok(missing_codes(&verses, page, &face))
+}
+
+fn missing_codes(verses: &[Verse], page: u16, face: &ttf_parser::Face<'_>) -> Vec<char> {
+    let mut out: Vec<char> = verses
+        .iter()
+        .flat_map(|v| v.words.iter())
+        .filter(|w| w.page_number == page)
+        .flat_map(|w| page_font_codes(&w.code_v2).chars().collect::<Vec<_>>())
+        .filter(|&c| face.glyph_index(c).is_none())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Layer glyphs of a colour (COLR) glyph, in painting order; empty for a
+/// plain glyph.
+fn colour_layers(face: &ttf_parser::Face<'_>, gid: ttf_parser::GlyphId) -> Vec<u16> {
+    use ttf_parser::colr::{ClipBox, CompositeMode, Paint, Painter};
+    struct Layers(Vec<u16>);
+    impl<'a> Painter<'a> for Layers {
+        fn outline_glyph(&mut self, g: ttf_parser::GlyphId) {
+            self.0.push(g.0);
+        }
+        fn paint(&mut self, _: Paint<'a>) {}
+        fn push_clip(&mut self) {}
+        fn push_clip_box(&mut self, _: ClipBox) {}
+        fn pop_clip(&mut self) {}
+        fn push_layer(&mut self, _: CompositeMode) {}
+        fn pop_layer(&mut self) {}
+        fn push_transform(&mut self, _: ttf_parser::Transform) {}
+        fn pop_transform(&mut self) {}
+    }
+    let mut layers = Layers(Vec::new());
+    if face.is_color_glyph(gid) {
+        face.paint_color_glyph(gid, 0, ttf_parser::RgbaColor::new(0, 0, 0, 255), &mut layers);
+    }
+    layers.0
+}
+
+/// How a page's companion (tajweed) font draws code `c`: its advance and the
+/// glyphs to draw at one origin, all black: a colour glyph's layers (its base
+/// outline lacks the coloured parts), else the glyph itself; glyphs without
+/// an outline are left out. On page 307 U+FCD9, the 1421H data's waqf mark
+/// after يَأۡتُونَنَا (19:38), is such a zero-width empty glyph: no 1441H font
+/// draws a mark there (quran-qcf4's has no such glyph either).
+pub fn companion_glyphs(face: &ttf_parser::Face<'_>, c: char) -> Option<(i32, Vec<u16>)> {
+    let gid = face.glyph_index(c)?;
+    let adv = face.glyph_hor_advance(gid).unwrap_or(0) as i32;
+    let mut glyphs = colour_layers(face, gid);
+    if glyphs.is_empty() {
+        glyphs.push(gid.0);
+    }
+    glyphs.retain(|&g| face.glyph_bounding_box(ttf_parser::GlyphId(g)).is_some());
+    Some((adv, glyphs))
+}
+
+/// The fonts one Mode-A page is built with.
+pub struct PageFonts<'a> {
+    /// The page's own (plain V4) font.
+    pub page: &'a Shaper<'a>,
+    /// Its tajweed font, when the plain one lacks a glyph.
+    pub companion: Option<&'a ttf_parser::Face<'a>>,
+    pub names: &'a ttf_parser::Face<'a>,
+    pub basmalah: &'a ttf_parser::Face<'a>,
+}
+
 /// Build one Mode-A page.
 pub fn build_page<'v>(
     page: u16,
     verses: &'v [Verse],
     chapters: &[Chapter],
-    page_shaper: &Shaper<'_>,
-    hafs_shaper: &Shaper<'_>,
-    names_face: &ttf_parser::Face<'_>,
-    last_ayah_of_surah: &BTreeMap<u16, u16>,
+    fonts: &PageFonts<'_>,
+    centred_lines: &BTreeSet<u8>,
     next_page: Option<&'v [Verse]>,
 ) -> Result<PageModel> {
+    let (page_shaper, names_face, basmalah_face, companion) = (fonts.page, fonts.names, fonts.basmalah, fonts.companion);
     // Words by line, in reading order.
     let mut by_line: BTreeMap<u8, Vec<WordRef>> = BTreeMap::new();
     // Only this page's words: an ayah spanning two pages appears in both
@@ -157,39 +302,14 @@ pub fn build_page<'v>(
         anyhow::ensure!(!by_line.contains_key(l), "page {page}: line {l} has words but is also a header/basmalah");
     }
 
-    let mut model = PageModel { page, font_id: page, lines: Vec::with_capacity(15), glyphs: Vec::new() };
+    let mut model = PageModel { page, font_id: page, word_gap: WORD_GAP_PERMILLE, lines: Vec::with_capacity(15), glyphs: Vec::new() };
 
     for li in 1..=LINES_PER_PAGE {
         let start = model.glyphs.len() as u16;
         if let Some(&(kind, surah)) = special.get(&li) {
             match kind {
                 LineKind::SurahHeader => {
-                    let gid = surah_name_glyph(names_face, surah);
-                    let adv = names_face.glyph_hor_advance(ttf_parser::GlyphId(gid)).unwrap_or(0) as i32;
-                    if gid != 0 {
-                        model.glyphs.push(GlyphRec {
-                            font_id: FONT_ID_SURAH_NAMES,
-                            glyph_id: gid,
-                            x_advance: clamp_i16(adv, "name advance")?,
-                            x_offset: 0,
-                            y_offset: 0,
-                            flags: GLYPH_WORD_START,
-                            ayah: NO_AYAH,
-                            cluster: 0,
-                        });
-                    }
-                    model.lines.push(LineRec {
-                        kind,
-                        align: LineAlign::Center,
-                        surah,
-                        glyph_start: start,
-                        glyph_count: (gid != 0) as u16,
-                        advance: if gid != 0 { adv } else { 0 },
-                        font_id: FONT_ID_SURAH_NAMES,
-                    });
-                }
-                LineKind::Basmalah => {
-                    let run = hafs_run(hafs_shaper, BASMALAH_HAFS, NO_AYAH)?;
+                    let run = surah_header_run(names_face, surah)?;
                     let adv: i32 = run.iter().map(|g| g.x_advance as i32).sum();
                     model.glyphs.extend(run);
                     model.lines.push(LineRec {
@@ -199,7 +319,21 @@ pub fn build_page<'v>(
                         glyph_start: start,
                         glyph_count: model.glyphs.len() as u16 - start,
                         advance: adv,
-                        font_id: FONT_ID_HAFS,
+                        font_id: FONT_ID_SURAH_NAMES,
+                    });
+                }
+                LineKind::Basmalah => {
+                    let run = basmalah_run(basmalah_face)?;
+                    let adv: i32 = run.iter().map(|g| g.x_advance as i32).sum();
+                    model.glyphs.extend(run);
+                    model.lines.push(LineRec {
+                        kind,
+                        align: LineAlign::Center,
+                        surah,
+                        glyph_start: start,
+                        glyph_count: model.glyphs.len() as u16 - start,
+                        advance: adv,
+                        font_id: FONT_ID_BASMALAH,
                     });
                 }
                 _ => unreachable!(),
@@ -223,8 +357,8 @@ pub fn build_page<'v>(
             continue;
         };
 
-        // Shape the whole line as one RTL run so GPOS kerning between word
-        // glyphs is applied exactly as a browser would.
+        // Shape the whole line as one RTL run, without the page fonts' bogus
+        // kerning (see `shape::PAGE_LINE_FEATURES`).
         let mut text = String::new();
         let mut char_to_word: Vec<usize> = Vec::new();
         for (wi, w) in words.iter().enumerate() {
@@ -237,8 +371,10 @@ pub fn build_page<'v>(
             }
             text.push_str(&code);
         }
-        let logical: Vec<ShapedGlyph> = to_logical(page_shaper.shape_rtl(&text));
+        let logical: Vec<ShapedGlyph> = to_logical(page_shaper.shape_rtl_with(&text, crate::shape::PAGE_LINE_FEATURES));
+        let chars: Vec<char> = text.chars().collect();
         let mut prev_word = usize::MAX;
+        let mut adv = 0i32;
         for g in &logical {
             let wi = *char_to_word.get(g.cluster as usize).with_context(|| format!("page {page}: cluster {} out of range", g.cluster))?;
             let w = &words[wi];
@@ -249,6 +385,33 @@ pub fn build_page<'v>(
             if w.word.char_type_name == "end" {
                 flags |= GLYPH_AYAH_END;
             }
+            let c = chars[g.cluster as usize];
+            if page_shaper.face().glyph_index(c).is_none() {
+                // The plain font lacks this glyph: draw it from the companion.
+                let face = companion.with_context(|| format!("page {page}: no glyph for U+{:04X} and no companion font", c as u32))?;
+                let (x_advance, glyphs) = companion_glyphs(face, c).with_context(|| format!("page {page}: companion font has no U+{:04X} either", c as u32))?;
+                if glyphs.is_empty() && x_advance == 0 {
+                    continue; // nothing to draw (see `companion_glyphs`)
+                }
+                anyhow::ensure!(!glyphs.is_empty(), "page {page}: companion glyph U+{:04X} has an advance but no outline", c as u32);
+                for (i, &gid) in glyphs.iter().enumerate() {
+                    model.glyphs.push(GlyphRec {
+                        font_id: quran_pack::companion_font_id(page),
+                        glyph_id: gid,
+                        // Layers share one origin: only the first advances.
+                        x_advance: if i == 0 { clamp_i16(x_advance, "x_advance")? } else { 0 },
+                        x_offset: 0,
+                        y_offset: 0,
+                        flags: if i == 0 { flags } else { flags & !GLYPH_WORD_START },
+                        ayah: w.verse.ayah_index(),
+                        cluster: w.word.position,
+                    });
+                }
+                adv += x_advance;
+                prev_word = wi;
+                continue;
+            }
+            adv += g.x_advance;
             model.glyphs.push(GlyphRec {
                 font_id: page,
                 glyph_id: u16::try_from(g.glyph_id)?,
@@ -261,14 +424,11 @@ pub fn build_page<'v>(
             });
             prev_word = wi;
         }
-        let adv: i32 = logical.iter().map(|g| g.x_advance).sum();
 
-        // Surah-final lines are centred, not justified. Pages 1–2 (the
-        // ornamental opening pages) are centred throughout, as on quran.com.
-        let last = words.last().unwrap();
-        let ends_surah = last.word.char_type_name == "end"
-            && last_ayah_of_surah.get(&last.verse.surah()) == Some(&last.verse.verse_number);
-        let centred = ends_surah || page <= 2;
+        // Lines the print sets short are centred, the rest justified: QUL's
+        // layout marks them (pages 1–2, and surah endings and the like that
+        // do not fill the line; a surah's last line that does is justified).
+        let centred = centred_lines.contains(&li);
         model.lines.push(LineRec {
             kind: LineKind::Ayah,
             align: if centred { LineAlign::Center } else { LineAlign::Justify },
@@ -290,14 +450,25 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
 
     let hafs_bytes = dir.load_font(FONT_ID_HAFS)?;
     let names_bytes = dir.load_font(FONT_ID_SURAH_NAMES)?;
+    let basmalah_bytes = dir.load_font(FONT_ID_BASMALAH)?;
     let hafs_shaper = Shaper::new(&hafs_bytes)?;
     let names_face = ttf_parser::Face::parse(&names_bytes, 0)?;
+    let basmalah_face = ttf_parser::Face::parse(&basmalah_bytes, 0)?;
+    let ornaments_face = ttf_parser::Face::parse(ORNAMENTS_TTF, 0)?;
+    for c in [quran_pack::ORNAMENT_FRAME, quran_pack::ORNAMENT_RING] {
+        anyhow::ensure!(ornaments_face.glyph_index(c).is_some(), "ornaments font has no U+{:04X}", c as u32);
+    }
 
-    let last_ayah_of_surah: BTreeMap<u16, u16> = chapters.iter().map(|c| (c.id, c.verses_count)).collect();
+    // The device numbers ayah rings from this table, so it must agree with the data.
+    for c in &chapters {
+        anyhow::ensure!(quran_pack::SURAH_AYAHS.get(c.id as usize - 1) == Some(&c.verses_count), "surah {}: {} ayahs, quran_pack::SURAH_AYAHS disagrees", c.id, c.verses_count);
+    }
 
     let mut model = PackModel::default();
     model.fonts.push(font_rec(FONT_ID_HAFS, FontKind::Hafs, hafs_shaper.face()));
     model.fonts.push(font_rec(FONT_ID_SURAH_NAMES, FontKind::SurahNames, &names_face));
+    model.fonts.push(font_rec(FONT_ID_BASMALAH, FontKind::Basmalah, &basmalah_face));
+    model.fonts.push(font_rec(FONT_ID_ORNAMENTS, FontKind::Ornaments, &ornaments_face));
 
     // Surah table.
     let mut first_ayah = 0u16;
@@ -319,7 +490,7 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
     let mut ayah_page: BTreeMap<u16, u16> = BTreeMap::new(); // ayah index → page
     let mut notdef = 0usize;
     let mut total_glyphs = 0usize;
-    let mut used_fonts: BTreeSet<u16> = [FONT_ID_HAFS, FONT_ID_SURAH_NAMES].into();
+    let mut used_fonts: BTreeSet<u16> = [FONT_ID_HAFS, FONT_ID_SURAH_NAMES, FONT_ID_BASMALAH].into();
 
     for &page in pages {
         let verses = dir.load_page_merged(page)?;
@@ -336,7 +507,28 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
         } else {
             None
         };
-        let pm = build_page(page, &verses, &chapters, &page_shaper, &hafs_shaper, &names_face, &last_ayah_of_surah, next_verses.as_deref())?;
+        let centred = dir.qul_centred_lines(page)?;
+        // A page whose plain font lacks a glyph also gets its tajweed font.
+        let companion_bytes = if missing_codes(&verses, page, page_shaper.face()).is_empty() {
+            None
+        } else {
+            let id = quran_pack::companion_font_id(page);
+            used_fonts.insert(id);
+            Some(dir.load_font(id).with_context(|| format!("page {page}'s font lacks glyphs; its tajweed font is needed"))?)
+        };
+        let companion = companion_bytes.as_deref().map(|b| ttf_parser::Face::parse(b, 0)).transpose()?;
+        if let Some(face) = &companion {
+            // Companion glyphs are drawn at the line's page-font scale.
+            anyhow::ensure!(
+                i32::from(face.units_per_em()) == page_shaper.face().units_per_em(),
+                "page {page}: the tajweed font has {} units per em, the page font {}; its glyphs would be drawn at the wrong size",
+                face.units_per_em(),
+                page_shaper.face().units_per_em()
+            );
+            model.fonts.push(font_rec(quran_pack::companion_font_id(page), FontKind::PageCompanion, face));
+        }
+        let fonts = PageFonts { page: &page_shaper, companion: companion.as_ref(), names: &names_face, basmalah: &basmalah_face };
+        let pm = build_page(page, &verses, &chapters, &fonts, &centred, next_verses.as_deref())?;
         notdef += pm.glyphs.iter().filter(|g| g.glyph_id == 0).count();
         total_glyphs += pm.glyphs.len();
         model.pages.push(pm);
@@ -373,7 +565,8 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
 
     // Write the pack.
     let bytes = model.serialize();
-    fs::create_dir_all(out.join("fonts/qpc_v2"))?;
+    fs::create_dir_all(out.join("fonts/qpc_v4"))?;
+    fs::create_dir_all(out.join("fonts/qpc_v4_tajweed"))?;
     fs::write(out.join("pack.idx"), &bytes.idx)?;
     fs::write(out.join("pages.bin"), &bytes.pages)?;
     fs::write(out.join("ayahs.bin"), &bytes.ayahs)?;
@@ -383,7 +576,46 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
             fs::copy(dir.font(*id), &dest)?;
         }
     }
+    // Written every time: it lives in this repository, not in the data cache.
+    fs::write(out.join(data::pack_font_path(FONT_ID_ORNAMENTS)), ORNAMENTS_TTF)?;
+    // Fonts an earlier build left in `out` that this pack does not use (the
+    // 1421H pack's `fonts/qpc_v2/`, say) would end up on a card.
+    let keep: BTreeSet<std::path::PathBuf> = used_fonts.iter().chain([&FONT_ID_ORNAMENTS]).map(|id| out.join(data::pack_font_path(*id))).collect();
+    // Never through a symlink, so nothing outside `out` is touched: a
+    // symlinked `fonts/` is left alone, and `DirEntry::file_type` does not
+    // follow links (a stale link is removed, not its target). A link the
+    // kept fonts are reached through (`fonts/qpc_v4` pointing at the data
+    // cache, say) stays.
+    let fonts_root = out.join("fonts");
+    let mut stale = 0;
+    let mut dirs = vec![];
+    if fs::symlink_metadata(&fonts_root)?.file_type().is_symlink() {
+        eprintln!("build: {} is a symlink; not removing fonts of earlier builds there", fonts_root.display());
+    } else {
+        dirs.push(fonts_root);
+    }
+    while let Some(d) = dirs.pop() {
+        for e in fs::read_dir(&d)? {
+            let e = e?;
+            let p = e.path();
+            let ft = e.file_type()?;
+            if ft.is_dir() {
+                dirs.push(p);
+            } else if ft.is_symlink() && keep.iter().any(|k| k.starts_with(&p)) {
+                continue;
+            } else if !keep.contains(&p) {
+                fs::remove_file(&p)?;
+                stale += 1;
+            }
+        }
+    }
+    for d in ["fonts/qpc_v2", "fonts/qpc_v4_tajweed"] {
+        let _ = fs::remove_dir(out.join(d)); // only when empty
+    }
 
+    if stale > 0 {
+        eprintln!("build: removed {stale} fonts of an earlier build from {}", out.join("fonts").display());
+    }
     eprintln!(
         "build: {} pages, {} ayahs, {} glyphs → {} (idx {} B, pages {} B, ayahs {} B)",
         model.pages.len(),

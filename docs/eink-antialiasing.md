@@ -112,6 +112,50 @@ measured on the panel.
    has an opt-in software fix (`fadingFix`), which also disables async base
    refresh. Keep in mind when measuring page turns.
 
+## Striped alifs and lams: error diffusion (2026-10-29)
+
+First reading on the X4 Pro (page 417, ink=normal): the alifs and lams looked
+striped, as if built from short segments with a gray notch between them.
+
+Cause: at the X4's text size these stems are only ~1.1 px wide and they lean
+(an alif drifts about 1 px in 12 rows, the lam of lam-alif 1 px in 5). Rows
+where the stem lands on one pixel come out as one black pixel; rows where it
+straddles two come out as a gray pair (dark + dark, or black + light). With
+fixed band edges every pixel is rounded on its own, so the stem alternates
+between a thin black segment and a wider gray one every few rows. The
+gamma 0.8 curve makes it worse: the straddling rows get ~1.33 px of ink
+against 1.0 px for the aligned ones. That periodic change of weight and
+position, at a period the eye is most sensitive to (~0.5 mm), is the stripe.
+It is ordinary aliasing ("jaggies"), made coarse by having only four tones.
+
+Fix (`quran_core::output::diffuse_planes`, the default; `diffuse=0` in
+`midad.cfg` goes back to the bands): Floyd–Steinberg error diffusion,
+serpentine, run on the ink after the tone curve. Each ink pixel takes the
+tone nearest its ink plus the error its neighbours gave it, and passes its
+own rounding error to its ink neighbours only (shares renormalised among
+them), so nothing leaks onto the paper around a glyph. The error a pixel
+takes is clamped to 26/255 so a flat dark-gray mark (the ayah rings, the
+header frame, drawn at `CHROME_INK`) never gains a black pixel.
+
+Measured on eight pages (2, 50, 187, 300, 417, 453, 520, 600) against the
+256-level rendering, after a Gaussian blur standing in for the eye at reading
+distance (RMS error ×1000, ink=normal):
+
+| | blur σ 1.0 px | blur σ 1.5 px | black px in the rings |
+|---|---|---|---|
+| bands 64/128/192 | 21.3 | 14.4 | 0 |
+| error diffusion | 12.4 | 6.5 | 0 |
+
+The gain holds for every stroke direction (near-vertical, near-horizontal,
+diagonal, curves). Variants tried and dropped: error pushed only along the
+row (perfect stem weight, but it shifts stems sideways and dithers flat
+edges), across-stroke diffusion by the local gradient, wider kernels
+(Jarvis–Judice–Ninke, Sierra), a dead zone instead of the clamp. Plain
+round-to-nearest bands sit in between (15.5 / 9.9).
+
+The error is computed against `TONE_LUM`, which is still a guess for the
+panel's two grays; measuring them would sharpen both methods.
+
 ## Other prior art
 
 - **Foulad eInk** (MIT, fork of CrossPoint, X4/X3): Arabic-first firmware

@@ -28,7 +28,7 @@ pub struct FontStore {
 
 impl FontStore {
     /// `max_page_fonts`: how many unpinned (page) fonts to keep; 3 covers the
-    /// current page and both neighbours.
+    /// current page and both neighbours, 4 also a page's companion font.
     pub fn new(max_page_fonts: usize) -> Self {
         FontStore { slots: Vec::new(), max_page_fonts, clock: 0 }
     }
@@ -63,6 +63,14 @@ impl FontStore {
         }
         self.slots.push(Slot { id, bytes, pinned, last_used: self.clock });
         true
+    }
+
+    /// Make sure page `p`'s font is loaded, and its companion font when the
+    /// pack has one (see [`quran_pack::companion_font_id`]).
+    pub fn ensure_page(&mut self, p: u16, loader: &mut dyn FontLoader) -> bool {
+        let ok = self.ensure(p, false, loader);
+        self.ensure(quran_pack::companion_font_id(p), false, loader);
+        ok
     }
 
     pub fn loaded_ids(&self) -> impl Iterator<Item = u16> + '_ {
