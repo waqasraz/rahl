@@ -299,9 +299,10 @@ fn main() -> Result<()> {
         // A jump starts at the top of the page (as the reader's go-to does).
         state.settings.third = 0;
     }
-    // Fall back to the first page that is actually in the pack.
+    // Fall back to the first page that is actually in the pack, from its top.
     if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
         state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
+        state.settings.third = 0;
     }
     let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
     let mut sim = Sim {
@@ -431,6 +432,8 @@ fn main() -> Result<()> {
     let mut dirty = true;
     let mut last_ms = 0.0;
     let mut drag_start: Option<(f32, f32)> = None;
+    // The mouse button as it was last frame: a drag is decided at the press.
+    let mut was_down = false;
     let mut shots = 0;
     let mut flash_base = true;
     // Only page turns flash the base (menus and tuning redraw directly).
@@ -530,9 +533,13 @@ fn main() -> Result<()> {
         // Mouse: press/release → tap, horizontal swipe or vertical scroll.
         let down = win.get_mouse_down(MouseButton::Left);
         let pos = win.get_mouse_pos(MouseMode::Clamp);
+        let pressed = down && !was_down;
+        was_down = down;
         match (down, drag_start, pos) {
-            // Only on the screen: the window is square, the screen may not be.
-            (true, None, Some(p)) if (p.0 as usize) < sim.canvas.width && (p.1 as usize) < sim.canvas.height => drag_start = Some(p),
+            // Only a press on the screen (the window is square, the screen
+            // may not be): one in the gray margin is ignored until release,
+            // even if it then moves onto the screen.
+            (true, None, Some(p)) if pressed && (p.0 as usize) < sim.canvas.width && (p.1 as usize) < sim.canvas.height => drag_start = Some(p),
             (false, Some((sx, sy)), Some((x, y))) => {
                 drag_start = None;
                 let dx = x - sx;
