@@ -13,7 +13,7 @@ use ttf_parser::GlyphId;
 use crate::cache::GlyphCache;
 use crate::canvas::Canvas;
 use crate::fonts::FontSource;
-use crate::layout::{layout_page, LayoutConfig, LayoutError};
+use crate::layout::{layout_page, LayoutConfig, LayoutError, SIDEWAYS_LINES};
 use crate::ornament::Frame;
 use crate::output::Ink;
 
@@ -22,6 +22,17 @@ pub enum View {
     Full,
     TopHalf,
     BottomHalf,
+}
+
+/// Reading with the device on its side: a third of the page (five lines) a
+/// screen, the text as wide as the long side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sideways {
+    Off,
+    /// Turned counter-clockwise: the device's right edge is at the top.
+    Left,
+    /// Turned clockwise: the device's left edge is at the top.
+    Right,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +45,9 @@ pub enum Mode {
 pub struct Settings {
     pub mode: Mode,
     pub view: View,
+    pub sideways: Sideways,
+    /// Which third of the page a sideways screen shows (0..=2).
+    pub third: u8,
     pub onebit: bool,
     /// Swap the meaning of the next/previous buttons and tap zones.
     pub swap_direction: bool,
@@ -54,6 +68,8 @@ impl Default for Settings {
         Settings {
             mode: Mode::Mushaf,
             view: View::Full,
+            sideways: Sideways::Off,
+            third: 0,
             onebit: false,
             swap_direction: false,
             full_refresh_every: 6,
@@ -94,6 +110,8 @@ impl Persisted {
         let _ = writeln!(out);
         let _ = writeln!(out, "mode={}", if s.mode == Mode::Reflow { "reflow" } else { "mushaf" });
         let _ = writeln!(out, "view={}", match s.view { View::Full => "full", View::TopHalf => "top", View::BottomHalf => "bottom" });
+        let _ = writeln!(out, "sideways={}", match s.sideways { Sideways::Off => "off", Sideways::Left => "left", Sideways::Right => "right" });
+        let _ = writeln!(out, "third={}", s.third);
         let _ = writeln!(out, "onebit={}", s.onebit as u8);
         let _ = writeln!(out, "swap_direction={}", s.swap_direction as u8);
         let _ = writeln!(out, "full_refresh_every={}", s.full_refresh_every);
@@ -122,6 +140,8 @@ impl Persisted {
                 }
                 "mode" => p.settings.mode = if v == "reflow" { Mode::Reflow } else { Mode::Mushaf },
                 "view" => p.settings.view = match v { "top" => View::TopHalf, "bottom" => View::BottomHalf, _ => View::Full },
+                "sideways" => p.settings.sideways = match v { "left" => Sideways::Left, "right" => Sideways::Right, _ => Sideways::Off },
+                "third" => p.settings.third = num.map(|n| n.min(2) as u8).unwrap_or(0),
                 "onebit" => p.settings.onebit = num == Some(1),
                 "swap_direction" => p.settings.swap_direction = num == Some(1),
                 "full_refresh_every" => p.settings.full_refresh_every = num.map(|n| n.clamp(1, 50) as u8).unwrap_or(6),
@@ -190,17 +210,20 @@ pub struct Caps {
     pub frontlight: bool,
     /// Mode B (reflowed ayah runs) is rendered by this build.
     pub reflow: bool,
+    /// The frontend can show a sideways screen (see [`Sideways`]).
+    pub sideways: bool,
 }
 
 impl Default for Caps {
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
-        Caps { frontlight: true, reflow: false }
+        Caps { frontlight: true, reflow: false, sideways: false }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SettingId {
+    Sideways,
     View,
     Mode,
     Rendering,
@@ -212,7 +235,8 @@ enum SettingId {
     Ink,
 }
 
-const SETTINGS_ALL: [(SettingId, &str); 9] = [
+const SETTINGS_ALL: [(SettingId, &str); 10] = [
+    (SettingId::Sideways, "Sideways"),
     (SettingId::View, "View"),
     (SettingId::Mode, "Mode"),
     (SettingId::Rendering, "Rendering"),
@@ -224,7 +248,9 @@ const SETTINGS_ALL: [(SettingId, &str); 9] = [
     (SettingId::Ink, "Ink"),
 ];
 const UI_ZOOM: u32 = 3;
+/// List rows a screen shows: portrait, and on the short sideways screen.
 const ROWS: u16 = 14;
+const SIDEWAYS_ROWS: u16 = 9;
 
 pub struct App {
     pub state: Persisted,
@@ -248,6 +274,9 @@ impl App {
             .filter(|(id, _)| match id {
                 SettingId::FrontLight | SettingId::Warmth => self.caps.frontlight,
                 SettingId::Mode => self.caps.reflow,
+                SettingId::Sideways => self.caps.sideways,
+                // Full / half page does not apply to a sideways screen.
+                SettingId::View => self.sideways().is_none(),
                 _ => true,
             })
             .collect()
@@ -261,14 +290,49 @@ impl App {
         self.state.page
     }
 
+    /// `Some(left)` while the sideways view is on (and the device can show it).
+    pub fn sideways(&self) -> Option<bool> {
+        match self.state.settings.sideways {
+            Sideways::Left if self.caps.sideways => Some(true),
+            Sideways::Right if self.caps.sideways => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The screen's template for the current orientation: `cfg`, or `cfg`
+    /// turned on its side.
+    fn base(&self) -> LayoutConfig {
+        match self.sideways() {
+            Some(left) => self.cfg.sideways(left),
+            None => self.cfg,
+        }
+    }
+
+    /// List rows this screen shows (fewer sideways, so a row stays as tall
+    /// as the UI text needs).
+    fn rows(&self) -> u16 {
+        if self.sideways().is_some() {
+            SIDEWAYS_ROWS
+        } else {
+            ROWS
+        }
+    }
+
+    /// Width and height of the screen the app draws now, in pixels: the
+    /// frontend sizes its canvas to this (it swaps when sideways goes on).
+    pub fn screen_size(&self) -> (u32, u32) {
+        let c = self.base();
+        (c.width, c.height)
+    }
+
     pub fn layout_config(&self) -> LayoutConfig {
-        let mut c = self.cfg;
+        let mut c = self.base();
         // `chrome_ink` names the gray under Ink::Normal; keep that gray
         // when the ink setting steepens the tone curve.
         c.chrome_ink = self.state.settings.ink.chrome(c.chrome_ink);
         // The decorative frame needs room outside the text and the header /
-        // footer bands.
-        let frame = self.state.settings.frame;
+        // footer bands; a sideways screen has none to spare.
+        let frame = if self.sideways().is_some() { Frame::Off } else { self.state.settings.frame };
         // Frame proportions follow the visible width, the one it is drawn in.
         let visible = c.width - c.inset_left - c.inset_right;
         let m = frame.metrics(visible);
@@ -283,6 +347,11 @@ impl App {
             // band, as in the printed mushaf, so the text gets their rows.
             c.header_h = 0;
             c.footer_h = 0;
+        }
+        if self.sideways().is_some() {
+            c.first_line = self.state.settings.third.min(2) * SIDEWAYS_LINES;
+            c.line_count = SIDEWAYS_LINES;
+            return c;
         }
         match self.state.settings.view {
             View::Full => {}
@@ -317,12 +386,34 @@ impl App {
         if self.state.settings.view == View::BottomHalf {
             self.state.settings.view = View::TopHalf;
         }
+        self.state.settings.third = 0;
         Action::Save
     }
 
     /// Advance by one unit of reading (half page in half views).
     fn turn(&mut self, forward: bool) -> Action {
         let forward = forward != self.state.settings.swap_direction;
+        if self.sideways().is_some() {
+            let third = self.state.settings.third.min(2);
+            return match forward {
+                true if third < 2 => {
+                    self.state.settings.third = third + 1;
+                    Action::Save
+                }
+                false if third > 0 => {
+                    self.state.settings.third = third - 1;
+                    Action::Save
+                }
+                true if self.state.page < PAGE_COUNT => self.go_to(self.state.page + 1),
+                false if self.state.page > 1 => {
+                    let a = self.go_to(self.state.page - 1);
+                    // Land on the last third of the previous page.
+                    self.state.settings.third = 2;
+                    a
+                }
+                _ => Action::None,
+            };
+        }
         match (self.state.settings.view, forward) {
             (View::TopHalf, true) => {
                 self.state.settings.view = View::BottomHalf;
@@ -374,7 +465,7 @@ impl App {
                 // Reading is right-to-left: the left third of the screen is
                 // "forward", the right third "back", the middle opens the menu.
                 Event::Tap { x, .. } => {
-                    let w = self.cfg.width as u16;
+                    let w = self.base().width as u16;
                     if x < w / 3 {
                         self.turn(true)
                     } else if x > w * 2 / 3 {
@@ -550,25 +641,26 @@ impl App {
             // Page through the list: horizontal or vertical swipe, or the
             // footer band (left half = previous page, right half = next).
             Event::Swipe { dx } => {
-                self.screen = mk(list_page(cursor, len, dx < 0));
+                self.screen = mk(list_page(cursor, len, dx < 0, self.rows()));
                 Action::Redraw { full: false }
             }
             Event::Scroll { forward } => {
-                self.screen = mk(list_page(cursor, len, forward));
+                self.screen = mk(list_page(cursor, len, forward, self.rows()));
                 Action::Redraw { full: false }
             }
             Event::Tap { x, y } => {
-                let first = cursor - cursor % ROWS;
+                let rows = self.rows();
+                let first = cursor - cursor % rows;
                 let row = self.row_at(y);
                 if row == u16::MAX {
                     // Title band.
                     return self.back_to_reading();
                 }
-                if row >= ROWS {
-                    if len <= ROWS {
+                if row >= rows {
+                    if len <= rows {
                         return Action::None;
                     }
-                    self.screen = mk(list_page(cursor, len, x >= self.cfg.width as u16 / 2));
+                    self.screen = mk(list_page(cursor, len, x >= self.base().width as u16 / 2, rows));
                     return Action::Redraw { full: false };
                 }
                 let i = first.saturating_add(row);
@@ -619,6 +711,10 @@ impl App {
         match id {
             SettingId::View => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
             SettingId::Mode => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
+            SettingId::Sideways => {
+                s.sideways = match s.sideways { Sideways::Off => Sideways::Left, Sideways::Left => Sideways::Right, Sideways::Right => Sideways::Off };
+                s.third = 0;
+            }
             SettingId::Rendering => s.onebit = !s.onebit,
             SettingId::Direction => s.swap_direction = !s.swap_direction,
             SettingId::FullRefresh => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
@@ -633,7 +729,7 @@ impl App {
     /// The template with the bezel insets folded into the margins: what the
     /// list screens (menu, lists, settings) lay themselves out in.
     fn ui_cfg(&self) -> LayoutConfig {
-        let mut c = self.cfg;
+        let mut c = self.base();
         c.margin_left += c.inset_left;
         c.margin_right += c.inset_right;
         c.margin_top += c.inset_top;
@@ -682,10 +778,10 @@ impl App {
         if r < 0.0 { u16::MAX } else { r as u16 }
     }
 
-    /// Title band (1.2 rows), ROWS rows, and a footer row for list paging.
+    /// Title band (1.2 rows), `rows()` rows, and a footer row for list paging.
     fn row_h(&self) -> f32 {
         let c = self.ui_cfg();
-        (c.height - c.margin_top - c.margin_bottom) as f32 / (ROWS as f32 + 2.2)
+        (c.height - c.margin_top - c.margin_bottom) as f32 / (self.rows() as f32 + 2.2)
     }
 
     // ----------------------------------------------------------------- render
@@ -718,7 +814,7 @@ impl App {
                 }
                 if self.is_bookmarked() {
                     // Small ribbon at the top-left corner.
-                    let x = cfg.inset_left as i32 + self.cfg.margin_left as i32 / 2;
+                    let x = cfg.inset_left as i32 + self.base().margin_left as i32 / 2;
                     let y = cfg.inset_top as i32;
                     canvas.fill_rect(x, y, 10, 22, 255);
                     canvas.fill_rect(x + 3, y + 14, 4, 6, 0);
@@ -735,7 +831,21 @@ impl App {
                     self.draw_number(fonts, canvas, cache, self.state.page as u32, cx as f32, cy as f32 + 6.0, 16.0, 1);
                 } else {
                     let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
-                    self.draw_number(fonts, canvas, cache, self.state.page as u32, (cfg.inset_left + visible / 2) as f32, footer_mid + 6.0, 16.0, 1);
+                    let cx = (cfg.inset_left + visible / 2) as f32;
+                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cx, footer_mid + 6.0, 16.0, 1);
+                    if self.sideways().is_some() {
+                        // Which third of the page this is: three marks after
+                        // the number, the current one filled.
+                        let third = self.state.settings.third.min(2) as i32;
+                        for i in 0..3 {
+                            let (x, y) = (cx as i32 + 30 + i * 13, footer_mid as i32 - 4);
+                            if i == third {
+                                canvas.fill_rect(x, y, 8, 8, 255);
+                            } else {
+                                canvas.stroke_rect(x, y, 8, 8, 1, 255);
+                            }
+                        }
+                    }
                 }
             }
             Screen::Menu { cursor } => {
@@ -758,8 +868,9 @@ impl App {
                     ui.keypad();
                 }
                 let n: u32 = digits.parse().unwrap_or(0);
-                let cx = self.cfg.width as f32 / 2.0;
-                let cy = self.cfg.height as f32 * 0.3;
+                let base = self.base();
+                let cx = base.width as f32 / 2.0;
+                let cy = base.height as f32 * 0.3;
                 canvas.stroke_rect((cx - 100.0) as i32, (cy - 50.0) as i32, 200, 80, 2, 255);
                 if !digits.is_empty() {
                     self.draw_number(fonts, canvas, cache, n, cx, cy + 12.0, 44.0, 1);
@@ -768,8 +879,9 @@ impl App {
             Screen::SurahList { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Surah");
-                let first = cursor - cursor % ROWS;
-                for r in 0..ROWS {
+                let rows = self.rows();
+                let first = cursor - cursor % rows;
+                for r in 0..rows {
                     let i = first + r;
                     if i >= idx.surah_count() {
                         break;
@@ -783,8 +895,9 @@ impl App {
             Screen::JuzList { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Juz");
-                let first = cursor - cursor % ROWS;
-                for r in 0..ROWS {
+                let rows = self.rows();
+                let first = cursor - cursor % rows;
+                for r in 0..rows {
                     let i = first + r;
                     if i >= idx.juz_count() {
                         break;
@@ -805,8 +918,9 @@ impl App {
                 if self.state.bookmarks.is_empty() {
                     ui.label_row(0, "No bookmarks yet", None);
                 }
-                let first = cursor - cursor % ROWS;
-                for r in 0..ROWS {
+                let rows = self.rows();
+                let first = cursor - cursor % rows;
+                for r in 0..rows {
                     let i = first + r;
                     if i as usize >= self.state.bookmarks.len() {
                         break;
@@ -831,6 +945,7 @@ impl App {
                 let _ = write!(warm, "{}%", s.warmth);
                 let value = |id: SettingId| -> &str {
                     match id {
+                        SettingId::Sideways => match s.sideways { Sideways::Off => "off", Sideways::Left => "turned left", Sideways::Right => "turned right" },
                         SettingId::View => match s.view { View::Full => "full page", _ => "half page" },
                         SettingId::Mode => match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
                         SettingId::Rendering => if s.onebit { "1-bit" } else { "grayscale" },
@@ -954,14 +1069,14 @@ impl App {
 }
 
 /// First index of the previous / next page of a list, wrapping around.
-fn list_page(cursor: u16, len: u16, forward: bool) -> u16 {
-    let first = cursor - cursor % ROWS;
+fn list_page(cursor: u16, len: u16, forward: bool, rows: u16) -> u16 {
+    let first = cursor - cursor % rows;
     if forward {
-        if first + ROWS < len { first + ROWS } else { 0 }
+        if first + rows < len { first + rows } else { 0 }
     } else if first == 0 {
-        (len - 1) - (len - 1) % ROWS
+        (len - 1) - (len - 1) % rows
     } else {
-        first - ROWS
+        first - rows
     }
 }
 
@@ -1033,10 +1148,11 @@ impl<'a> Ui<'a> {
 
     /// Paging controls under the rows, only when the list has more than one page.
     fn footer(&mut self, first: u16, len: u16) {
-        if len <= ROWS {
+        let rows = self.app.rows();
+        if len <= rows {
             return;
         }
-        let (x, y, w, h) = self.row_rect(ROWS);
+        let (x, y, w, h) = self.row_rect(rows);
         let small = UI_ZOOM - 1;
         let ty = y + h / 2 - (7 * small as i32) / 2;
         self.canvas.fill_rect(x, y - 2, w, 1, 255);
@@ -1044,9 +1160,9 @@ impl<'a> Ui<'a> {
         let next = "NEXT >";
         let nw = crate::uifont::text_width(next, small) as i32;
         crate::uifont::draw_text(self.canvas, next, x + w - 14 - nw, ty, small, 255);
-        let pages = len.div_ceil(ROWS);
+        let pages = len.div_ceil(rows);
         let mut mid = String::new();
-        let _ = write!(mid, "{} OF {}", first / ROWS + 1, pages);
+        let _ = write!(mid, "{} OF {}", first / rows + 1, pages);
         crate::uifont::draw_text_centered(self.canvas, &mid, x + w / 2, ty, small, 200);
     }
 
@@ -1117,8 +1233,8 @@ impl<'a> Ui<'a> {
 impl App {
     /// Keypad geometry (shared by render and tap handling).
     pub fn keypad_rect(&self) -> (i32, i32, i32, i32) {
-        let w = self.cfg.width as i32;
-        let h = self.cfg.height as i32;
+        let base = self.base();
+        let (w, h) = (base.width as i32, base.height as i32);
         (w / 2 - 150, h / 2, 300, h / 2 - 40)
     }
 
@@ -1192,6 +1308,85 @@ mod tests {
         assert_eq!((app.page(), app.state.settings.view), (3, View::Full));
         app.turn(true);
         assert_eq!((app.page(), app.state.settings.view), (4, View::Full));
+    }
+
+    fn sideways_app(turn: Sideways) -> App {
+        let mut app = App::new(Persisted::default());
+        app.caps.sideways = true;
+        app.state.settings.sideways = turn;
+        app
+    }
+
+    #[test]
+    fn sideways_turns_by_thirds() {
+        let mut app = sideways_app(Sideways::Left);
+        app.state.page = 2;
+        assert_eq!(app.turn(true), Action::Save);
+        assert_eq!((app.page(), app.state.settings.third), (2, 1));
+        app.turn(true);
+        assert_eq!((app.page(), app.state.settings.third), (2, 2));
+        app.turn(true);
+        assert_eq!((app.page(), app.state.settings.third), (3, 0));
+        app.turn(false);
+        assert_eq!((app.page(), app.state.settings.third), (2, 2), "back lands on the previous page's last third");
+        // A jump starts at the top of the page.
+        app.go_to(100);
+        assert_eq!((app.page(), app.state.settings.third), (100, 0));
+        // The ends of the book stay put.
+        app.state.page = 1;
+        app.state.settings.third = 0;
+        assert_eq!(app.turn(false), Action::None);
+        app.state.page = PAGE_COUNT;
+        app.state.settings.third = 2;
+        assert_eq!(app.turn(true), Action::None);
+    }
+
+    #[test]
+    fn sideways_layout_turns_the_screen() {
+        let portrait = LayoutConfig::x4_full();
+        for (turn, left) in [(Sideways::Left, true), (Sideways::Right, false)] {
+            let mut app = sideways_app(turn);
+            app.state.settings.frame = Frame::Ornate; // ignored sideways
+            assert_eq!(app.screen_size(), (portrait.height, portrait.width));
+            for third in 0..3u8 {
+                app.state.settings.third = third;
+                let c = app.layout_config();
+                assert_eq!((c.width, c.height), (800, 480));
+                assert_eq!((c.first_line, c.line_count), (third * SIDEWAYS_LINES, SIDEWAYS_LINES));
+                // Turned left the device's right edge is on top.
+                let (top, right, bottom, left_inset) = if left {
+                    (portrait.inset_right, portrait.inset_bottom, portrait.inset_left, portrait.inset_top)
+                } else {
+                    (portrait.inset_left, portrait.inset_top, portrait.inset_right, portrait.inset_bottom)
+                };
+                assert_eq!(c.margin_top, top + 4, "{turn:?}");
+                assert_eq!(c.margin_right, right + 18);
+                assert_eq!(c.margin_bottom, bottom + 4);
+                assert_eq!(c.margin_left, left_inset + 18);
+            }
+        }
+        // A device that cannot turn its screen ignores the setting.
+        let mut app = sideways_app(Sideways::Left);
+        app.caps.sideways = false;
+        assert_eq!(app.sideways(), None);
+        assert_eq!(app.screen_size(), (portrait.width, portrait.height));
+    }
+
+    #[test]
+    fn sideways_setting_persists_and_hides_view() {
+        let mut p = Persisted::default();
+        p.settings.sideways = Sideways::Right;
+        p.settings.third = 2;
+        assert_eq!(Persisted::from_text(&p.to_text()), p);
+        assert_eq!(Persisted::from_text("third=9\n").settings.third, 2);
+        let mut app = sideways_app(Sideways::Off);
+        let ids = |app: &App| app.settings().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert!(ids(&app).contains(&SettingId::View));
+        app.state.settings.sideways = Sideways::Left;
+        assert!(!ids(&app).contains(&SettingId::View), "full / half page does not apply sideways");
+        assert_eq!(ids(&app)[0], SettingId::Sideways);
+        app.caps.sideways = false;
+        assert!(!ids(&app).contains(&SettingId::Sideways));
     }
 
     #[test]
