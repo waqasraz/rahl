@@ -18,7 +18,8 @@
 //!   F                                              X4: flash the B/W base before the gray pass
 //!   D                                              X4: error diffusion / fixed band edges
 //! Mouse: tap zones (left third = forward, right third = back, middle = menu),
-//! list rows, keypad; drag horizontally to swipe.
+//! list rows, keypad; drag horizontally to swipe. The window is square so a
+//! sideways screen (800×480) shows upright in it too.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -79,6 +80,10 @@ struct Cli {
     /// Simulate the Kobo Mini panel (600×800) with its layout preset.
     #[arg(long)]
     kobo: bool,
+    /// X4: start in the sideways view, the device turned `left` or `right`
+    /// (also a setting in the reader's Settings).
+    #[arg(long)]
+    sideways: Option<String>,
     /// Ink (0–255) of the surah header frame and the ayah rings; the layout
     /// preset's value when omitted.
     #[arg(long)]
@@ -179,6 +184,12 @@ impl Sim {
             .filter(|l| l.len > 0)
             .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
         let faces = fonts.faces();
+        let (sw, sh) = app.screen_size();
+        if (canvas.width, canvas.height) != (sw as usize, sh as usize) {
+            canvas.width = sw as usize;
+            canvas.height = sh as usize;
+            canvas.data.resize(canvas.width * canvas.height, 0);
+        }
         app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
         // Ink setting (normal / dark / bold), as `output::finish` does on the device.
         let ink = self.app.state.settings.ink;
@@ -218,7 +229,9 @@ impl Sim {
 
     /// Development packs hold a subset of pages: after a page turn, continue
     /// in the same direction to the nearest page that exists.
-    fn skip_missing(&mut self, before: u16) {
+    /// A turn that finds no page stays where it was, sideways third
+    /// included (the turn reset it on the way).
+    fn skip_missing(&mut self, before: u16, third: u8) {
         let now = self.app.page();
         if now == before || self.has_page(now) {
             return;
@@ -228,11 +241,16 @@ impl Sim {
         while (1..=quran_pack::PAGE_COUNT as i32).contains(&p) && !self.has_page(p as u16) {
             p += dir;
         }
-        self.app.state.page = if (1..=quran_pack::PAGE_COUNT as i32).contains(&p) { p as u16 } else { before };
+        if (1..=quran_pack::PAGE_COUNT as i32).contains(&p) {
+            self.app.state.page = p as u16;
+        } else {
+            self.app.state.page = before;
+            self.app.state.settings.third = third;
+        }
     }
 
     fn handle(&mut self, ev: Event) -> bool {
-        let before = self.app.page();
+        let (before, third) = (self.app.page(), self.app.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         // Keypad taps on the go-to-page screen become digit events.
         let ev = match (ev, &self.app.screen) {
@@ -240,7 +258,7 @@ impl Sim {
             _ => ev,
         };
         let action = self.app.handle(ev, &idx);
-        self.skip_missing(before);
+        self.skip_missing(before, third);
         match action {
             Action::None => false,
             Action::Redraw { .. } => true,
@@ -278,10 +296,13 @@ fn main() -> Result<()> {
     let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
     if let Some(p) = cli.page {
         state.page = p;
+        // A jump starts at the top of the page (as the reader's go-to does).
+        state.settings.third = 0;
     }
-    // Fall back to the first page that is actually in the pack.
+    // Fall back to the first page that is actually in the pack, from its top.
     if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
         state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
+        state.settings.third = 0;
     }
     let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
     let mut sim = Sim {
@@ -303,7 +324,16 @@ fn main() -> Result<()> {
     };
     if cli.kobo {
         sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
-        sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false };
+        sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false, sideways: false };
+    }
+    if !cli.kobo {
+        sim.app.caps.sideways = true;
+    }
+    match cli.sideways.as_deref() {
+        Some("left") => sim.app.state.settings.sideways = quran_core::app::Sideways::Left,
+        Some("right") => sim.app.state.settings.sideways = quran_core::app::Sideways::Right,
+        Some(other) => anyhow::bail!("--sideways takes left or right, not {other}"),
+        None => {}
     }
     if let Some(ink) = cli.chrome_ink {
         sim.app.cfg.chrome_ink = ink;
@@ -328,7 +358,7 @@ fn main() -> Result<()> {
         for (name, screen) in screens {
             sim.app.screen = screen;
             let (lum, ms) = sim.render()?;
-            save_png(&dir.join(format!("{name}.png")), w, h, lum)?;
+            save_png(&dir.join(format!("{name}.png")), sim.canvas.width, sim.canvas.height, lum)?;
             eprintln!("{name}: {ms:.2} ms");
         }
         return Ok(());
@@ -352,7 +382,7 @@ fn main() -> Result<()> {
             eprintln!("after {name}: page {} screen {:?}", sim.app.page(), sim.app.screen);
         }
         let (lum, ms) = sim.render()?;
-        save_png(&path, w, h, lum.clone())?;
+        save_png(&path, sim.canvas.width, sim.canvas.height, lum.clone())?;
         eprintln!("page {} rendered in {ms:.2} ms (cache {} glyphs, {} KiB) → {}", sim.app.page(), sim.cache.len(), sim.cache.used_bytes() / 1024, path.display());
         // Stage breakdown with a warm cache, to estimate device cost.
         let (lum2, ms2) = sim.render()?;
@@ -384,12 +414,26 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut win = Window::new("Midād", w, h, WindowOptions::default())?;
+    // Square, so the sideways screen (800×480) fits as well as the portrait one.
+    let side = w.max(h);
+    let mut win = Window::new("Midād", side, side, WindowOptions::default())?;
     win.set_target_fps(60);
-    let mut frame = vec![0u32; w * h];
+    let mut frame = vec![0u32; side * side];
+    // Draw a w×h luminance screen at the window's top-left, gray around it.
+    let blit = |frame: &mut [u32], lum: &[u8], sw: usize, sh: usize| {
+        frame.fill(0x0040_4040);
+        for y in 0..sh {
+            for x in 0..sw {
+                let l = lum[y * sw + x];
+                frame[y * side + x] = u32::from_be_bytes([0, l, l, l]);
+            }
+        }
+    };
     let mut dirty = true;
     let mut last_ms = 0.0;
     let mut drag_start: Option<(f32, f32)> = None;
+    // The mouse button as it was last frame: a drag is decided at the press.
+    let mut was_down = false;
     let mut shots = 0;
     let mut flash_base = true;
     // Only page turns flash the base (menus and tuning redraw directly).
@@ -473,7 +517,7 @@ fn main() -> Result<()> {
                     shots += 1;
                     let path = PathBuf::from(format!("out/sim_shot{shots}.png"));
                     let (lum, _) = sim.render()?;
-                    save_png(&path, w, h, lum)?;
+                    save_png(&path, sim.canvas.width, sim.canvas.height, lum)?;
                     eprintln!("saved {}", path.display());
                     None
                 }
@@ -489,16 +533,22 @@ fn main() -> Result<()> {
         // Mouse: press/release → tap, horizontal swipe or vertical scroll.
         let down = win.get_mouse_down(MouseButton::Left);
         let pos = win.get_mouse_pos(MouseMode::Clamp);
+        let pressed = down && !was_down;
+        was_down = down;
         match (down, drag_start, pos) {
-            (true, None, Some(p)) => drag_start = Some(p),
+            // Only a press on the screen (the window is square, the screen
+            // may not be): one in the gray margin is ignored until release,
+            // even if it then moves onto the screen.
+            (true, None, Some(p)) if pressed && (p.0 as usize) < sim.canvas.width && (p.1 as usize) < sim.canvas.height => drag_start = Some(p),
             (false, Some((sx, sy)), Some((x, y))) => {
                 drag_start = None;
                 let dx = x - sx;
                 let dy = y - sy;
                 // Same thresholds as the Kobo frontend: width/8 and height/10.
-                let ev = if dx.abs() > (w / 8) as f32 && dy.abs() < dx.abs() {
+                let (cw, ch) = (sim.canvas.width, sim.canvas.height);
+                let ev = if dx.abs() > (cw / 8) as f32 && dy.abs() < dx.abs() {
                     Event::Swipe { dx: dx as i16 }
-                } else if dy.abs() > (h / 10) as f32 && dx.abs() < dy.abs() {
+                } else if dy.abs() > (ch / 10) as f32 && dx.abs() < dy.abs() {
                     Event::Scroll { forward: dy < 0.0 }
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
@@ -514,17 +564,14 @@ fn main() -> Result<()> {
             let (lum, ms) = sim.render()?;
             last_ms = ms;
             // Mimic the panel: B/W base first, gray pass a moment later.
+            let (cw, ch) = (sim.canvas.width, sim.canvas.height);
             if let (true, true, Some(base)) = (flash_base, page_turned, sim.last_base.as_ref()) {
-                for (dst, &l) in frame.iter_mut().zip(base) {
-                    *dst = u32::from_be_bytes([0, l, l, l]);
-                }
-                win.update_with_buffer(&frame, w, h)?;
+                blit(&mut frame, base, cw, ch);
+                win.update_with_buffer(&frame, side, side)?;
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
             page_turned = false;
-            for (dst, &l) in frame.iter_mut().zip(&lum) {
-                *dst = u32::from_be_bytes([0, l, l, l]);
-            }
+            blit(&mut frame, &lum, cw, ch);
             dirty = false;
         }
         let mode = if sim.app.state.settings.onebit {
@@ -550,7 +597,7 @@ fn main() -> Result<()> {
             sim.cache.used_bytes() / 1024,
             sim.fonts.loaded_ids().collect::<Vec<_>>(),
         ));
-        win.update_with_buffer(&frame, w, h)?;
+        win.update_with_buffer(&frame, side, side)?;
     }
     sim.save_state();
     Ok(())

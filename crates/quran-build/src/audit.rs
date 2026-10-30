@@ -25,6 +25,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use quran_core::app::{App, Persisted, Sideways};
 use quran_core::output::{ToneBands, ToneCurve};
 use quran_core::{layout_page, Canvas, GlyphRasterizer, LayoutConfig};
 use quran_pack::{AyahData, LineKind, PackIndex, PageData, AYAH_COUNT, FONT_ID_HAFS, GLYPH_AYAH_END, NO_AYAH, PAGE_COUNT};
@@ -370,7 +371,28 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
     }
 
     // ---- 5: rendering ------------------------------------------------------
-    let views = [("full", LayoutConfig::x4_full()), ("top", LayoutConfig::x4_half(true)), ("bottom", LayoutConfig::x4_half(false))];
+    // The X4 sideways view shows a page in thirds of five lines, laid out
+    // as the device does it (the app folds the bezel insets, turned with the
+    // device, into the margins), in both directions.
+    let side = |turn: Sideways, third: u8| {
+        let mut app = App::new(Persisted::from_text("ink=normal\n"));
+        app.cfg = LayoutConfig::x4_full();
+        app.caps.sideways = true;
+        app.state.settings.sideways = turn;
+        app.state.settings.third = third;
+        app.layout_config()
+    };
+    let views = [
+        ("full", LayoutConfig::x4_full()),
+        ("top", LayoutConfig::x4_half(true)),
+        ("bottom", LayoutConfig::x4_half(false)),
+        ("left 1-5", side(Sideways::Left, 0)),
+        ("left 6-10", side(Sideways::Left, 1)),
+        ("left 11-15", side(Sideways::Left, 2)),
+        ("right 1-5", side(Sideways::Right, 0)),
+        ("right 6-10", side(Sideways::Right, 1)),
+        ("right 11-15", side(Sideways::Right, 2)),
+    ];
     let linear = ToneCurve { gamma: 1.0, contrast: 1.0 };
     let tone_lut = ToneBands::default().lut(&linear);
     let onebit_curve = ToneCurve::default();
