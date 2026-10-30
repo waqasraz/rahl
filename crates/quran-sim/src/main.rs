@@ -16,6 +16,7 @@
 //!   Minus / Equal                                  X4: tone-curve gamma −/+ 0.05
 //!   , / .                                          X4: tone-curve contrast −/+ 0.05
 //!   F                                              X4: flash the B/W base before the gray pass
+//!   D                                              X4: error diffusion / fixed band edges
 //! Mouse: tap zones (left third = forward, right third = back, middle = menu),
 //! list rows, keypad; drag horizontally to swipe.
 
@@ -28,7 +29,7 @@ use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use quran_core::app::{Action, App, Event, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
-use quran_core::output::{to_1bit, to_gray, to_planes, tones_to_lum, Ink, ToneBands, ToneCurve};
+use quran_core::output::{planes_by, to_1bit, to_gray, tones_to_lum, Ink, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{Canvas, GlyphCache};
 use quran_pack::{PackIndex, PageData};
 
@@ -71,6 +72,10 @@ struct Cli {
     /// X4: tone-curve contrast.
     #[arg(long, default_value_t = 1.0)]
     x4_contrast: f32,
+    /// X4: quantize each pixel by the band edges instead of error diffusion
+    /// (the device's `diffuse=0`).
+    #[arg(long)]
+    x4_bands: bool,
     /// Simulate the Kobo Mini panel (600×800) with its layout preset.
     #[arg(long)]
     kobo: bool,
@@ -140,6 +145,7 @@ struct Sim {
     /// Tone curve and bands for the X4 4-tone path.
     x4_curve: ToneCurve,
     bands: ToneBands,
+    method: ToneMethod,
     /// B/W base of the last X4 render (shown briefly on page turns).
     last_base: Option<Vec<u8>>,
 }
@@ -188,7 +194,7 @@ impl Sim {
         } else {
             // Go through the real panel buffers so the preview shows exactly
             // what the device would receive.
-            let planes = to_planes(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands);
+            let planes = planes_by(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands, self.method);
             let base = planes.base_lum();
             if self.preview == Preview::X4Base {
                 base
@@ -246,6 +252,13 @@ impl Sim {
     }
 }
 
+fn tone_label(method: ToneMethod, bands: &ToneBands) -> String {
+    match method {
+        ToneMethod::Diffuse => "diffusion".to_string(),
+        ToneMethod::Bands => format!("bands {:?}", bands.edges),
+    }
+}
+
 fn save_png(path: &Path, w: usize, h: usize, lum: Vec<u8>) -> Result<()> {
     image::GrayImage::from_raw(w as u32, h as u32, lum).context("image size")?.save(path)?;
     Ok(())
@@ -285,6 +298,7 @@ fn main() -> Result<()> {
         preview: cli.preview,
         x4_curve: ToneCurve { gamma: cli.x4_gamma, contrast: cli.x4_contrast },
         bands: ToneBands::from_gray_start(cli.gray_start),
+        method: if cli.x4_bands { ToneMethod::Bands } else { ToneMethod::Diffuse },
         last_base: None,
     };
     if cli.kobo {
@@ -359,13 +373,13 @@ fn main() -> Result<()> {
             let _ = to_gray(&sim.canvas, &sim.curve, 16);
             let t_out = t.elapsed().as_secs_f64() * 1e3;
             let t = Instant::now();
-            let planes = to_planes(&sim.canvas, &sim.x4_curve, &sim.bands);
+            let planes = planes_by(&sim.canvas, &sim.x4_curve, &sim.bands, sim.method);
             let t_planes = t.elapsed().as_secs_f64() * 1e3;
             let tones = planes.tones();
             let mut hist = [0usize; 4];
             tones.iter().for_each(|&t| hist[t as usize] += 1);
             eprintln!("warm render {ms2:.2} ms: layout {t_layout:.2} ms, cached blit {t_blit:.2} ms, output stage {t_out:.2} ms, X4 planes {t_planes:.2} ms, cache hits {} misses {}", sim.cache.hits, sim.cache.misses);
-            eprintln!("X4 tones (bands {:?}): white {} light {} dark {} black {}", sim.bands.edges, hist[0], hist[1], hist[2], hist[3]);
+            eprintln!("X4 tones ({}): white {} light {} dark {} black {}", tone_label(sim.method, &sim.bands), hist[0], hist[1], hist[2], hist[3]);
         }
         return Ok(());
     }
@@ -447,6 +461,14 @@ fn main() -> Result<()> {
                     flash_base = !flash_base;
                     None
                 }
+                Key::D => {
+                    sim.method = match sim.method {
+                        ToneMethod::Diffuse => ToneMethod::Bands,
+                        ToneMethod::Bands => ToneMethod::Diffuse,
+                    };
+                    dirty = true;
+                    None
+                }
                 Key::S => {
                     shots += 1;
                     let path = PathBuf::from(format!("out/sim_shot{shots}.png"));
@@ -511,9 +533,9 @@ fn main() -> Result<()> {
             sim.preview.label().to_string()
         } else {
             format!(
-                "{} (bands {:?}, γ {:.2}, contrast {:.2}{})",
+                "{} ({}, γ {:.2}, contrast {:.2}{})",
                 sim.preview.label(),
-                sim.bands.edges,
+                tone_label(sim.method, &sim.bands),
                 sim.x4_curve.gamma,
                 sim.x4_curve.contrast,
                 if flash_base { ", flash" } else { "" }
