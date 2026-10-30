@@ -9,8 +9,9 @@
     uv run --with uharfbuzz tools/verify_hb.py out/shaping.json data
 
 Each dumped item is reshaped with uharfbuzz (direction rtl, script Arab,
-language ar, default features) and glyph ids, clusters, advances and offsets
-are compared. Exit status 1 on any mismatch.
+language ar, default features plus the item's `features`, e.g. `-kern`) and
+glyph ids, clusters, advances and offsets are compared. Exit status 1 on any
+mismatch.
 """
 import json
 import sys
@@ -19,7 +20,23 @@ from pathlib import Path
 import uharfbuzz as hb
 
 
-def hb_shape(font_cache, font_path: Path, text: str):
+def hb_features(spec):
+    """HarfBuzz feature strings (`-kern`, `+liga`, `kern=0`) -> uharfbuzz dict."""
+    out = {}
+    for f in spec:
+        if f.startswith("-"):
+            out[f[1:]] = False
+        elif f.startswith("+"):
+            out[f[1:]] = True
+        elif "=" in f:
+            k, v = f.split("=", 1)
+            out[k] = int(v)
+        else:
+            out[f] = True
+    return out
+
+
+def hb_shape(font_cache, font_path: Path, text: str, features=()):
     font = font_cache.get(font_path)
     if font is None:
         blob = hb.Blob.from_file_path(str(font_path))
@@ -32,7 +49,7 @@ def hb_shape(font_cache, font_path: Path, text: str):
     buf.direction = "rtl"
     buf.script = "Arab"
     buf.language = "ar"
-    hb.shape(font, buf)
+    hb.shape(font, buf, hb_features(features))
     return [
         {
             "glyph_id": i.codepoint,
@@ -56,7 +73,7 @@ def main() -> int:
     bad = 0
     glyphs = 0
     for it in items:
-        ref = hb_shape(cache, data_dir / it["font"], it["text"])
+        ref = hb_shape(cache, data_dir / it["font"], it["text"], it.get("features", ()))
         got = it["glyphs"]
         glyphs += len(ref)
         if ref != got:

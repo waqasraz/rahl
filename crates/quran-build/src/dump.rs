@@ -18,6 +18,9 @@ struct Item {
     text: String,
     /// Visual order, as HarfBuzz emits.
     glyphs: Vec<ShapedGlyph>,
+    /// OpenType features set or cleared, HarfBuzz syntax.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    features: Vec<String>,
 }
 
 pub fn run(data_root: &Path, pages: &[u16], out: &Path) -> Result<()> {
@@ -31,6 +34,7 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path) -> Result<()> {
         label: "basmalah".into(),
         text: BASMALAH_HAFS.into(),
         glyphs: hafs.shape_rtl(BASMALAH_HAFS),
+        features: vec![],
     }];
 
     for &page in pages {
@@ -51,10 +55,18 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path) -> Result<()> {
                 label: format!("ayah {}", v.verse_key),
                 text: v.text_qpc_hafs.clone(),
                 glyphs: hafs.shape_rtl(&v.text_qpc_hafs),
+                features: vec![],
             });
         }
         for (line, text) in lines {
-            items.push(Item { font: font.clone(), label: format!("page {page} line {line}"), text: text.clone(), glyphs: shaper.shape_rtl(&text) });
+            let features = crate::shape::PAGE_LINE_FEATURES;
+            items.push(Item {
+                font: font.clone(),
+                label: format!("page {page} line {line}"),
+                text: text.clone(),
+                glyphs: shaper.shape_rtl_with(&text, features),
+                features: features.iter().map(|f| f.to_string()).collect(),
+            });
         }
     }
     if let Some(parent) = out.parent() {

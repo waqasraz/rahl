@@ -19,9 +19,10 @@
 //! ```text
 //! cache_kib=3072        glyph bitmap cache budget
 //! gamma=0.8 contrast=1.0  tone curve (see quran_core::output)
-//! gray_start=64         ink amount where light gray begins (ToneBands)
+//! diffuse=1             4 tones by error diffusion (0 = fixed band edges)
+//! gray_start=64         ink amount where light gray begins (ToneBands, diffuse=0)
 //! threshold=110         1-bit threshold
-//! sleep_card=1          show a hadith card while asleep (needs quran/hadith.bin)
+//! sleep_card=1          show a hadith card while asleep (quran/hadith_480x800.bin, else quran/hadith.bin)
 //! ```
 //!
 //! On the host (`--features std`, the default) the `x4_*` calls are backed by
@@ -47,9 +48,9 @@ use core::ffi::{c_char, CStr};
 use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
-use quran_core::output::{pack_1bpp, to_1bit, to_planes, Ink, Planes, ToneBands, ToneCurve};
+use quran_core::output::{pack_1bpp, planes_by, to_1bit, Ink, Planes, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig};
-use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_SURAH_NAMES, PAGE_COUNT};
+use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
 use rotate::{rotate_set, stride, Rotation};
 
@@ -346,6 +347,7 @@ pub struct Reader {
     canvas: Canvas,
     curve: ToneCurve,
     bands: ToneBands,
+    method: ToneMethod,
     threshold: u8,
     gray: bool,
     width: usize,
@@ -416,13 +418,14 @@ impl Reader {
         Ok(Reader {
             idx_bytes,
             pages_len,
-            fonts: FontStore::new(3),
+            fonts: FontStore::new(4),
             loader: SdLoader { paths },
             cache: GlyphCache::new(cache_kib as usize * 1024),
             app,
             canvas: Canvas::new(width, height),
             curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
             bands: ToneBands::from_gray_start(cfg.get_u32("gray_start", 64).clamp(1, 252) as u8),
+            method: if cfg.get_u32("diffuse", 1) == 0 { ToneMethod::Bands } else { ToneMethod::Diffuse },
             threshold: cfg.get_u32("threshold", 110).min(255) as u8,
             gray: caps & CAP_GRAY != 0,
             width,
@@ -441,9 +444,10 @@ impl Reader {
 
     /// The shared fonts and the page's own font: what one frame needs.
     fn ensure_page_font(&mut self, p: u16) {
-        self.fonts.ensure(FONT_ID_HAFS, true, &mut self.loader);
-        self.fonts.ensure(FONT_ID_SURAH_NAMES, true, &mut self.loader);
-        self.fonts.ensure(p, false, &mut self.loader);
+        for id in quran_pack::SHARED_FONTS {
+            self.fonts.ensure(id, true, &mut self.loader);
+        }
+        self.fonts.ensure_page(p, &mut self.loader);
     }
 
     /// Keep the shared fonts, the page font and its neighbours resident
@@ -452,10 +456,10 @@ impl Reader {
     fn ensure_fonts(&mut self, p: u16) {
         self.ensure_page_font(p);
         if p < PAGE_COUNT {
-            self.fonts.ensure(p + 1, false, &mut self.loader);
+            self.fonts.ensure_page(p + 1, &mut self.loader);
         }
         if p > 1 {
-            self.fonts.ensure(p - 1, false, &mut self.loader);
+            self.fonts.ensure_page(p - 1, &mut self.loader);
         }
     }
 
@@ -470,7 +474,7 @@ impl Reader {
             let lum = to_1bit(&self.canvas, &curve, self.threshold);
             Frame::Bw(pack_1bpp(&lum, self.width, self.height))
         } else {
-            Frame::Gray(to_planes(&self.canvas, &curve, &self.bands))
+            Frame::Gray(planes_by(&self.canvas, &curve, &self.bands, self.method))
         }
     }
 

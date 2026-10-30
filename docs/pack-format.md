@@ -1,4 +1,4 @@
-# Render pack format (version 2)
+# Render pack format (version 3)
 
 Owned by the `quran-pack` crate. Produced by `quran-build build`, consumed by
 `quran-core` on the simulator and the device. Lives at `/quran/` on the microSD:
@@ -8,10 +8,17 @@ Owned by the `quran-pack` crate. Produced by `quran-build build`, consumed by
   pack.idx            header, font/surah/juz tables, page + ayah offset tables
   pages.bin           Mode A: per page → 15 lines → glyph runs
   ayahs.bin           Mode B: per ayah → shaped glyph run with break flags
-  fonts/qpc_v2/p001.ttf … p604.ttf
+  fonts/qpc_v4/p001.ttf … p604.ttf   QPC V4 page fonts (1441H print)
   fonts/hafs.ttf      KFGQPC Uthmanic Script HAFS (v18)
-  fonts/surah_names.ttf
+  fonts/surah_names_v4.ttf
+  fonts/basmalah_v4.ttf
+  fonts/ornaments.ttf  surah header frame + ayah ring (from this repository)
 ```
+
+Version 3 (the 1441H Mushaf) added the basmalah, ornaments and page-companion
+fonts, font kinds 3 to 5, and the page header's `word_gap`; the records are otherwise
+those of version 2 (1421H, `fonts/qpc_v2/`, one surah-name glyph per header,
+HAFS basmalah), which readers still accept.
 
 All integers are little-endian. Records are fixed size so a reader seeks
 directly to `base + i * size` and parses in place; nothing is compressed.
@@ -22,9 +29,12 @@ Everything on the device is a slice view over the bytes (`PackIndex`,
 
 | id        | font                              | path                         |
 |-----------|-----------------------------------|------------------------------|
-| 0         | HAFS Unicode font (Mode B, basmalah) | `fonts/hafs.ttf`          |
-| 1..=604   | QPC V2 page font for that page    | `fonts/qpc_v2/pNNN.ttf`      |
-| 605       | surah names                       | `fonts/surah_names.ttf`      |
+| 0         | HAFS Unicode font (Mode B, ayah-ring digits) | `fonts/hafs.ttf`  |
+| 1..=604   | QPC V4 page font for that page    | `fonts/qpc_v4/pNNN.ttf`      |
+| 605       | surah names (V4: name of surah n at U+E000+n, سورة at U+E000) | `fonts/surah_names_v4.ttf` |
+| 606       | basmalah (1441H, four word glyphs) | `fonts/basmalah_v4.ttf`     |
+| 607       | ornaments: U+E000 header frame, U+E001 ayah ring | `fonts/ornaments.ttf` |
+| 1000+p    | page *p*'s companion: its QUL V4 tajweed font, only where the plain page font lacks a glyph (pages 307 and 351); its colour glyphs are stored as their layer glyphs, drawn black | `fonts/qpc_v4_tajweed/pNNN.ttf` |
 
 ## pack.idx
 
@@ -33,7 +43,7 @@ Everything on the device is a slice view over the bytes (`PackIndex`,
 | off | type   | field          |
 |-----|--------|----------------|
 | 0   | [u8;4] | magic `QRPK`   |
-| 4   | u16    | version = 2    |
+| 4   | u16    | version = 3 (2 is still read) |
 | 6   | u16    | flags (0)      |
 | 8   | u16    | page_count (604; the page table always has 604 slots) |
 | 10  | u16    | ayah_count (6236; the ayah table always has 6236 slots) |
@@ -53,7 +63,7 @@ Everything on the device is a slice view over the bytes (`PackIndex`,
 | off | type | field |
 |-----|------|-------|
 | 0   | u16  | id |
-| 2   | u8   | kind: 0 page, 1 hafs, 2 surah names |
+| 2   | u8   | kind: 0 page, 1 hafs, 2 surah names, 3 basmalah, 4 ornaments, 5 page companion |
 | 3   | u8   | pad |
 | 4   | u16  | units_per_em |
 | 6   | i16  | ascender |
@@ -94,10 +104,15 @@ this pack (partial builds during development).
 ## pages.bin — one PageRec per page, 16-byte aligned
 
 ```
-PageHeader (16 bytes): page u16, font_id u16, line_count u8, pad u8, glyph_count u16, reserved [8]
+PageHeader (16 bytes): page u16, font_id u16, line_count u8, pad u8, glyph_count u16, word_gap u16, reserved [6]
 LineRec   (16 bytes) × line_count (always 15)
 GlyphRec  (16 bytes) × glyph_count
 ```
+
+`word_gap`: share of the text width, in thousandths, left for inter-word
+gaps on the page's widest line (the rest sets the font size). 20 for the V4
+fonts, which carry the print's word spacing in their glyphs; 0 (version 2)
+means the reader's default, 14% for the V2 fonts.
 
 ### LineRec
 
@@ -118,8 +133,20 @@ Line kinds are inferred at build time: a surah whose first word is on line
 that carry no words and are not headers are `Empty` (pages 1–2 and the last
 lines of short pages).
 
-The ayah line that ends a surah (last word is the final ayah marker of its
-surah) is `Center`; every other ayah line is `Justify`.
+Ayah lines QUL's 1441H layout centres (`line--center`: pages 1–2, and lines
+the print sets short, such as most surah endings) are `Center`; every other
+ayah line is `Justify`. A centred line's words are spaced like the page's
+justified lines.
+
+A surah header line holds two glyphs of the surah-names font, سورة then the
+name, placed by their ink boxes so the line's advance is its ink width; the
+reader draws the ornaments font's frame (U+E000) around them. A basmalah
+line holds the four glyphs of the basmalah font at the page fonts' scale.
+
+Ayah-end glyphs (`AYAH_END`) are the page font's own medallion; a reader
+may draw instead the ornaments font's ring (U+E001) over the glyph's ink box
+with the ayah number in Arabic-Indic digits from the HAFS font, taking the
+number from the glyph's global ayah index (`quran_pack::ayah_number`).
 
 ### GlyphRec (16 bytes) — logical (reading) order
 
@@ -167,5 +194,7 @@ All runs are produced by `rustybuzz` (direction RTL, script `Arab`, language
 `ar`, default features). `tools/verify_hb.py` reshapes a dump of the same
 inputs with real HarfBuzz (`uharfbuzz`) and must report zero mismatches
 before a pack is trusted. Mode A lines are shaped as one run per line of
-`code_v2` characters so the page fonts' GPOS kerning between word glyphs is
-applied.
+`code_v2` characters with `kern` off: every QPC page font carries the same
+six kerning pairs from its first word glyph to the next five (a font-tool
+template, -229 to -851 units), which would pull a page's second word into
+its first.

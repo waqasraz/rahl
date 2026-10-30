@@ -34,14 +34,16 @@ No accounts, network, analytics or extras.
 ## 4. Rendering modes
 
 ### Mode A — Mushaf page mode (primary)
-- 604 pages × 15 lines, identical to the Madinah Mushaf.
-- Fonts: **QPC V2 page fonts** (one font per page; each word is one pre-composed glyph).
-- Data: per-word `code_v2`, `page_number`, `line_number` from quran.com API v4 or
-  Tarteel's Quranic Universal Library (QUL). Verify field names during data prep.
+- 604 pages × 15 lines, identical to the Madinah Mushaf, **1441H print** (the latest
+  King Fahd Complex edition; until 2026-10 the 1421H print with QPC V2 fonts).
+- Fonts: **QPC V4 page fonts** (QUL, plain black; one font per page; each word is one
+  pre-composed glyph). Look and feel of quran-ios's "Madani Mushaf (1441)".
+- Data: per-word `code_v2`, `page_number` from quran.com API v4; the line of every
+  word and which lines are centred from QUL's 1441H layout (layout 19).
 - Build tool maps codes → glyph IDs via each page font's cmap and stores advances.
 - Device lays each line out right-to-left and **justifies to the full line width** at runtime.
-- Surah header lines: frame + surah name (QUL surah-name font if available, else a simple box).
-  Basmalah lines from the appropriate font glyphs.
+- Surah header lines: quran-ios's frame + سورة and the name (QUL V4 surah-name font).
+  Basmalah lines from QUL's 1441H basmalah font. Ayah numbers in quran-ios's ring.
 - Views: full page (default) and half page (lines 1–8 / 8–15) for larger text on 4.3".
 
 ### Mode B — Reflowable ayah mode (secondary)
@@ -95,9 +97,12 @@ quran-reader/
   pack.idx            # header, version, offsets for pages/lines/ayahs, surah & juz tables
   pages.bin           # Mode A: per page → lines → glyph runs
   ayahs.bin           # Mode B: per ayah → shaped glyph run + break opportunities
-  fonts/qpc_v2/p001.ttf … p604.ttf
+  fonts/qpc_v4/p001.ttf … p604.ttf
+  fonts/qpc_v4_tajweed/pNNN.ttf   # only for pages whose plain V4 font lacks a glyph
   fonts/hafs.ttf
-  fonts/surah_names.ttf (optional)
+  fonts/surah_names_v4.ttf
+  fonts/basmalah_v4.ttf
+  fonts/ornaments.ttf          # header frame + ayah ring, traced from quran-ios
 ```
 - Little-endian, fixed-size records, direct-seek offsets; zero-copy parsing where possible.
 - Format documented in `docs/pack-format.md` and owned by `quran-pack`.

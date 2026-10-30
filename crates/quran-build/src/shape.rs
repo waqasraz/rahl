@@ -16,6 +16,14 @@ pub struct ShapedGlyph {
     pub y_offset: i32,
 }
 
+/// Features for Mode A lines. Every QPC page font (V2 and V4 alike) carries
+/// the same six `kern` pairs, from its first word glyph (U+FC41) to the next
+/// five, -229 to -851 units whatever the glyphs look like: a template left in
+/// by the font tool. Applied, they pull a page's second word into its first
+/// (page 416 line 1, page 418 line 3); quran.com and QUL draw every word as
+/// its own run, so they never apply them.
+pub const PAGE_LINE_FEATURES: &[&str] = &["-kern"];
+
 pub struct Shaper<'a> {
     face: Face<'a>,
 }
@@ -33,15 +41,21 @@ impl<'a> Shaper<'a> {
     /// Shape `text` right-to-left as Arabic. Output is in visual order
     /// (leftmost glyph first), exactly as HarfBuzz emits it.
     pub fn shape_rtl(&self, text: &str) -> Vec<ShapedGlyph> {
-        self.shape(text, Direction::RightToLeft, rustybuzz::script::ARABIC, "ar")
+        self.shape(text, Direction::RightToLeft, rustybuzz::script::ARABIC, "ar", &[])
+    }
+
+    /// [`shape_rtl`](Self::shape_rtl) with OpenType features set or cleared,
+    /// in HarfBuzz's syntax (`-kern`, `liga=0`, …).
+    pub fn shape_rtl_with(&self, text: &str, features: &[&str]) -> Vec<ShapedGlyph> {
+        self.shape(text, Direction::RightToLeft, rustybuzz::script::ARABIC, "ar", features)
     }
 
     /// Shape `text` left-to-right as Latin (translations, labels).
     pub fn shape_ltr(&self, text: &str) -> Vec<ShapedGlyph> {
-        self.shape(text, Direction::LeftToRight, rustybuzz::script::LATIN, "en")
+        self.shape(text, Direction::LeftToRight, rustybuzz::script::LATIN, "en", &[])
     }
 
-    fn shape(&self, text: &str, dir: Direction, script: rustybuzz::Script, lang: &str) -> Vec<ShapedGlyph> {
+    fn shape(&self, text: &str, dir: Direction, script: rustybuzz::Script, lang: &str, features: &[&str]) -> Vec<ShapedGlyph> {
         let mut buf = UnicodeBuffer::new();
         buf.push_str(text);
         buf.set_direction(dir);
@@ -49,7 +63,8 @@ impl<'a> Shaper<'a> {
         if let Ok(lang) = lang.parse::<Language>() {
             buf.set_language(lang);
         }
-        let out = rustybuzz::shape(&self.face, &[], buf);
+        let features: Vec<rustybuzz::Feature> = features.iter().map(|f| f.parse().unwrap_or_else(|_| panic!("bad feature {f}"))).collect();
+        let out = rustybuzz::shape(&self.face, &features, buf);
 
         // rustybuzz clusters are UTF-8 byte offsets; convert to char indices
         // so they can be compared with uharfbuzz (which uses char indices).
