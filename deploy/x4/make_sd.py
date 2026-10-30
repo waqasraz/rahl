@@ -36,6 +36,42 @@ DEFAULT_CFG = """# Midad on the Xteink X4 (see docs/x4.md). All keys optional.
 """
 
 
+# docs/pack-format.md: the header (64 bytes) and fixed-size tables.
+MAGIC, VERSIONS = b"QRPK", (2, 3)
+HEADER_SIZE, FONT_REC, SURAH_REC, JUZ_REC, PAGE_IDX, AYAH_IDX = 64, 48, 32, 8, 8, 16
+PAGES, AYAHS, SURAHS, JUZS = 604, 6236, 114, 30
+
+
+def check_index(src):
+    """Raise ValueError unless `pack.idx` is a pack index this reader can
+    open and agrees with `pages.bin` and `ayahs.bin`: magic and version, the
+    fixed counts, every table inside the file, and every page and ayah record
+    inside its data file. Run before the card is touched, so a truncated or
+    mismatched pack is never installed (or its cleanup run)."""
+    with open(os.path.join(src, "pack.idx"), "rb") as f:
+        idx = f.read()
+    if len(idx) < HEADER_SIZE or idx[:4] != MAGIC:
+        raise ValueError("not a pack index (%d bytes)" % len(idx))
+    version, _flags, pages, ayahs, surahs, juzs, fonts, _res, fonts_off, surahs_off, juzs_off, pages_off, ayahs_off = \
+        struct.unpack_from("<HHHHHHHHIIIII", idx, 4)
+    if version not in VERSIONS:
+        raise ValueError("pack version %d (this reader takes %s)" % (version, VERSIONS))
+    if (pages, ayahs, surahs, juzs) != (PAGES, AYAHS, SURAHS, JUZS) or fonts == 0:
+        raise ValueError("counts %d pages, %d ayahs, %d surahs, %d juz, %d fonts" % (pages, ayahs, surahs, juzs, fonts))
+    for name, off, n, size in (("font", fonts_off, fonts, FONT_REC), ("surah", surahs_off, surahs, SURAH_REC),
+                               ("juz", juzs_off, juzs, JUZ_REC), ("page", pages_off, pages, PAGE_IDX),
+                               ("ayah", ayahs_off, ayahs, AYAH_IDX)):
+        if off < HEADER_SIZE or off + n * size > len(idx):
+            raise ValueError("%s table at %d (%d x %d bytes) is outside the %d-byte index" % (name, off, n, size, len(idx)))
+    for name, off, n, size, data in (("pages.bin", pages_off, pages, PAGE_IDX, "pages.bin"),
+                                     ("ayahs.bin", ayahs_off, ayahs, AYAH_IDX, "ayahs.bin")):
+        have = os.path.getsize(os.path.join(src, data)) if os.path.isfile(os.path.join(src, data)) else 0
+        for i in range(n):
+            o, ln = struct.unpack_from("<II", idx, off + i * size)
+            if ln and o + ln > have:
+                raise ValueError("record %d reaches byte %d of %s, which has %d" % (i + 1, o + ln, name, have))
+
+
 def pack_fonts(src):
     """Font paths `pack.idx` lists (docs/pack-format.md: header u16 font_count
     at 16, u32 fonts_off at 20; 48-byte records, NUL-padded path at 16)."""
@@ -169,6 +205,8 @@ def main():
         sys.exit("%s and %s overlap: build the pack outside the card" % (a.pack, os.path.join(root, "quran")))
     try:
         missing = missing_files(a.pack)
+        if not missing:
+            check_index(a.pack)
     except (ValueError, struct.error, UnicodeDecodeError) as e:
         sys.exit("%s: bad pack.idx (%s): the card was not changed" % (a.pack, e))
     if missing:
