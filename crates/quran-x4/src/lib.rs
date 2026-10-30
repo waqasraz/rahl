@@ -22,7 +22,7 @@
 //! diffuse=1             4 tones by error diffusion (0 = fixed band edges)
 //! gray_start=64         ink amount where light gray begins (ToneBands, diffuse=0)
 //! threshold=110         1-bit threshold
-//! sleep_card=1          show a hadith card while asleep (needs quran/hadith.bin)
+//! sleep_card=1          show a hadith card while asleep (quran/hadith_480x800.bin, else quran/hadith.bin)
 //! ```
 //!
 //! On the host (`--features std`, the default) the `x4_*` calls are backed by

@@ -518,6 +518,13 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
         };
         let companion = companion_bytes.as_deref().map(|b| ttf_parser::Face::parse(b, 0)).transpose()?;
         if let Some(face) = &companion {
+            // Companion glyphs are drawn at the line's page-font scale.
+            anyhow::ensure!(
+                i32::from(face.units_per_em()) == page_shaper.face().units_per_em(),
+                "page {page}: the tajweed font has {} units per em, the page font {}; its glyphs would be drawn at the wrong size",
+                face.units_per_em(),
+                page_shaper.face().units_per_em()
+            );
             model.fonts.push(font_rec(quran_pack::companion_font_id(page), FontKind::PageCompanion, face));
         }
         let fonts = PageFonts { page: &page_shaper, companion: companion.as_ref(), names: &names_face, basmalah: &basmalah_face };
@@ -576,7 +583,9 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
     let keep: BTreeSet<std::path::PathBuf> = used_fonts.iter().chain([&FONT_ID_ORNAMENTS]).map(|id| out.join(data::pack_font_path(*id))).collect();
     // Never through a symlink, so nothing outside `out` is touched: a
     // symlinked `fonts/` is left alone, and `DirEntry::file_type` does not
-    // follow links (a stale link is removed, not its target).
+    // follow links (a stale link is removed, not its target). A link the
+    // kept fonts are reached through (`fonts/qpc_v4` pointing at the data
+    // cache, say) stays.
     let fonts_root = out.join("fonts");
     let mut stale = 0;
     let mut dirs = vec![];
@@ -589,8 +598,11 @@ pub fn run(data_root: &Path, pages: &[u16], out: &Path, with_ayahs: bool) -> Res
         for e in fs::read_dir(&d)? {
             let e = e?;
             let p = e.path();
-            if e.file_type()?.is_dir() {
+            let ft = e.file_type()?;
+            if ft.is_dir() {
                 dirs.push(p);
+            } else if ft.is_symlink() && keep.iter().any(|k| k.starts_with(&p)) {
+                continue;
             } else if !keep.contains(&p) {
                 fs::remove_file(&p)?;
                 stale += 1;

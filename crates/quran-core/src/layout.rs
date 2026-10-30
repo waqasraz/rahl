@@ -373,14 +373,26 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                     }
                     _ => (right - ((usable - natural) / 2.0).max(0.0), 0.0),
                 };
+                // The ayah-end word whose ring is drawn: its other glyphs (a
+                // companion glyph's colour layers, say) get no second ring.
+                let mut ringed = false;
                 for (i, g) in glyphs.iter().enumerate() {
                     if i > 0 && g.is_word_start() {
                         pen -= gap;
                     }
+                    if g.is_word_start() {
+                        ringed = false;
+                    }
                     pen -= g.x_advance as f32 * scale;
                     let (x, y) = (pen + g.x_offset as f32 * scale, baseline - g.y_offset as f32 * scale);
-                    if g.flags & GLYPH_AYAH_END != 0 && cfg.marker == MarkerStyle::Ring && ring_marker(&mut out.glyphs, fonts, g, x, y, scale, li, cfg.chrome_ink) {
-                        continue;
+                    if g.flags & GLYPH_AYAH_END != 0 && cfg.marker == MarkerStyle::Ring {
+                        if ringed {
+                            continue;
+                        }
+                        if ring_marker(&mut out.glyphs, fonts, g, x, y, scale, li, cfg.chrome_ink) {
+                            ringed = true;
+                            continue;
+                        }
                     }
                     out.glyphs.push(PlacedGlyph { font_id: g.font_id, glyph_id: g.glyph_id, x, y, scale, ayah: g.ayah, line: li, ink: 255 });
                 }

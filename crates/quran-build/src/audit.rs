@@ -406,9 +406,10 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
                         }
                     }
                 }
-                raster.draw(&mut page, face, GlyphId(g.glyph_id), g.scale, g.x, g.y);
+                // At the glyph's own ink (the chrome is lighter), as the device draws it.
+                raster.draw_ink(&mut page, face, GlyphId(g.glyph_id), g.scale, g.x, g.y, g.ink);
                 let slot = (g.line - cfg.first_line) as usize;
-                raster.draw(&mut lines[slot], face, GlyphId(g.glyph_id), g.scale, g.x, g.y);
+                raster.draw_ink(&mut lines[slot], face, GlyphId(g.glyph_id), g.scale, g.x, g.y, g.ink);
             }
             // Ink of adjacent lines touching (both ≥ 25 % coverage on one pixel).
             for i in 1..lines.len() {
