@@ -50,6 +50,27 @@ def pack_fonts(src):
     return paths
 
 
+def card_files(src):
+    """What goes to the card's `quran/`, as paths relative to the pack: the
+    pack's data files, every font `pack.idx` lists, and the sleep cards with
+    their fonts. The one list drives the check, the copy and the cleanup, and
+    names files directly, so a listed font is found below a symlinked folder
+    too. Anything else in the directory (an older build's fonts, previews,
+    macOS `._` files) is not part of the pack."""
+    files = ["pack.idx", "pages.bin", "ayahs.bin"] + sorted(pack_fonts(src))
+    # The X4 reads its own 480x800 cards; the generic ones are the Kobo's 600x800.
+    for cards in ("hadith_480x800.bin", "hadith.bin"):
+        if os.path.isfile(os.path.join(src, cards)):
+            files.append(cards)
+            break
+    hadith = os.path.join(src, "hadith")  # fonts of the sleep cards
+    for root, _dirs, names in os.walk(hadith, followlinks=True):
+        for f in sorted(names):
+            if not f.startswith("._"):
+                files.append(os.path.normpath(os.path.relpath(os.path.join(root, f), src)))
+    return files
+
+
 def missing_files(src):
     """Files the pack needs that `src` lacks: its data files and every font
     `pack.idx` lists. The card is left alone unless this is empty, or the
@@ -58,56 +79,51 @@ def missing_files(src):
     return [rel for rel in need if not os.path.isfile(os.path.join(src, rel))]
 
 
+def inside(path, root):
+    """Whether directory `path` is `root` or lies below it, by filesystem
+    identity: on a case-insensitive card `QURAN/staged` is inside `quran`
+    although the spellings differ."""
+    if not os.path.exists(root):
+        return False
+    p = os.path.abspath(path)
+    while True:
+        if os.path.exists(p) and os.path.samefile(p, root):
+            return True
+        parent = os.path.dirname(p)
+        if parent == p:
+            return False
+        p = parent
+
+
 def overlap(a, b):
     """Whether one of two directories is, or lies inside, the other."""
-    a, b = os.path.realpath(a), os.path.realpath(b)
-    return a == b or a.startswith(b.rstrip(os.sep) + os.sep) or b.startswith(a.rstrip(os.sep) + os.sep)
-
-
-def wanted(src, rel, fonts):
-    """Whether pack-directory file `rel` belongs on an X4 card: the pack's
-    own files and the fonts it lists, and the sleep cards with their fonts.
-    Anything else in the directory (an older build's fonts, previews) is not."""
-    if os.path.basename(rel).startswith("._") or rel.endswith(".png"):
-        return False
-    if rel in ("pack.idx", "pages.bin", "ayahs.bin", "hadith_480x800.bin") or rel in fonts:
-        return True
-    if rel.startswith("hadith" + os.sep):  # fonts of the sleep cards
-        return True
-    # The generic sleep cards are the Kobo's 600x800 ones; the X4 reads its own.
-    return rel == "hadith.bin" and not os.path.exists(os.path.join(src, "hadith_480x800.bin"))
+    return inside(a, b) or inside(b, a)
 
 
 def copy_tree(src, dst):
-    fonts = pack_fonts(src)
     copied = 0
-    for root, _dirs, files in os.walk(src):
-        rel = os.path.relpath(root, src)
-        out = os.path.join(dst, rel) if rel != "." else dst
-        os.makedirs(out, exist_ok=True)
-        for f in files:
-            if not wanted(src, os.path.normpath(os.path.join(rel, f)), fonts):
-                continue
-            s, d = os.path.join(root, f), os.path.join(out, f)
-            # Same size is not same content (a rebuilt pack.idx keeps its
-            # length): compare the bytes before leaving a file in place.
-            if os.path.exists(d) and filecmp.cmp(s, d, shallow=False):
-                continue
-            shutil.copy2(s, d)
-            copied += 1
+    for rel in card_files(src):
+        s, d = os.path.join(src, rel), os.path.join(dst, rel)
+        os.makedirs(os.path.dirname(d), exist_ok=True)
+        # Same size is not same content (a rebuilt pack.idx keeps its
+        # length): compare the bytes before leaving a file in place.
+        if os.path.exists(d) and filecmp.cmp(s, d, shallow=False):
+            continue
+        shutil.copy2(s, d)  # follows a symlinked source to its contents
+        copied += 1
     return copied
 
 
 def remove_extra(src, dst):
-    """Delete what `dst` holds beyond the wanted files of `src`; returns the
-    removed paths, relative to `dst`."""
-    fonts = pack_fonts(src)
+    """Delete what `dst` holds beyond `card_files(src)`; returns the removed
+    paths, relative to `dst`."""
+    keep = set(card_files(src))
     removed = []
     for root, dirs, files in os.walk(dst, topdown=False):
         rel_dir = os.path.relpath(root, dst)
         for f in files:
             rel = os.path.normpath(os.path.join(rel_dir, f))
-            if not (os.path.isfile(os.path.join(src, rel)) and wanted(src, rel, fonts)):
+            if rel not in keep:
                 try:
                     os.remove(os.path.join(root, f))
                 except FileNotFoundError:
