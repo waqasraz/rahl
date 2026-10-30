@@ -299,6 +299,15 @@ impl App {
         }
     }
 
+    /// The decorative frame in effect: a sideways screen has no room for one.
+    fn frame(&self) -> Frame {
+        if self.sideways().is_some() {
+            Frame::Off
+        } else {
+            self.state.settings.frame
+        }
+    }
+
     /// The screen's template for the current orientation: `cfg`, or `cfg`
     /// turned on its side.
     fn base(&self) -> LayoutConfig {
@@ -332,7 +341,7 @@ impl App {
         c.chrome_ink = self.state.settings.ink.chrome(c.chrome_ink);
         // The decorative frame needs room outside the text and the header /
         // footer bands; a sideways screen has none to spare.
-        let frame = if self.sideways().is_some() { Frame::Off } else { self.state.settings.frame };
+        let frame = self.frame();
         // Frame proportions follow the visible width, the one it is drawn in.
         let visible = c.width - c.inset_left - c.inset_right;
         let m = frame.metrics(visible);
@@ -799,7 +808,7 @@ impl App {
         match &self.screen {
             Screen::Reading => {
                 let cfg = self.layout_config();
-                let frame = self.state.settings.frame;
+                let frame = self.frame();
                 frame.draw(
                     canvas,
                     cfg.inset_left as i32,
@@ -980,7 +989,7 @@ impl App {
         let juz = (1..=idx.juz_count()).rev().find(|&j| idx.juz(j).map(|r| r.first_ayah <= first_ayah).unwrap_or(false)).unwrap_or(1);
         let zoom = 2;
         let text_h = 7 * zoom as i32;
-        let frame = self.state.settings.frame;
+        let frame = self.frame();
         // In the ornate frame the header sits in the top ornament band (surah
         // on the left, juz on the right, each in a cartouche that interrupts
         // the ornament); otherwise in the header band above the text.
@@ -1365,6 +1374,12 @@ mod tests {
                 assert_eq!(c.margin_left, left_inset + 18);
             }
         }
+        // A saved frame is kept for portrait but not drawn sideways.
+        let mut app = sideways_app(Sideways::Left);
+        app.state.settings.frame = Frame::Ornate;
+        assert_eq!(app.frame(), Frame::Off);
+        app.state.settings.sideways = Sideways::Off;
+        assert_eq!(app.frame(), Frame::Ornate);
         // A device that cannot turn its screen ignores the setting.
         let mut app = sideways_app(Sideways::Left);
         app.caps.sideways = false;
