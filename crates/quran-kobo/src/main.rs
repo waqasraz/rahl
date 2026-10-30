@@ -1001,7 +1001,7 @@ fn main() {
     layout.height = h as u32;
     app.cfg = layout;
     // The Mini has no front light; Mode B is not rendered by this build.
-    app.caps = Caps { frontlight: false, reflow: false };
+    app.caps = Caps { frontlight: false, reflow: false, sideways: false };
     let mut reader = Reader {
         idx_bytes,
         pages_bin,

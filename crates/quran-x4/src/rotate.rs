@@ -15,6 +15,8 @@ pub enum Rotation {
     Cw,
     /// 90° counter-clockwise: panel x = (H − 1) − y, panel y = x.
     Ccw,
+    /// 180°: panel x = (W − 1) − x, panel y = (H − 1) − y.
+    Half,
 }
 
 impl Rotation {
@@ -29,9 +31,35 @@ impl Rotation {
     /// Panel (width, height) for a `w`×`h` source.
     pub fn panel_size(self, w: usize, h: usize) -> (usize, usize) {
         match self {
-            Rotation::None => (w, h),
+            Rotation::None | Rotation::Half => (w, h),
             Rotation::Cw | Rotation::Ccw => (h, w),
         }
+    }
+
+    fn quarters(self) -> u8 {
+        match self {
+            Rotation::None => 0,
+            Rotation::Cw => 1,
+            Rotation::Half => 2,
+            Rotation::Ccw => 3,
+        }
+    }
+
+    fn from_quarters(q: u8) -> Rotation {
+        match q % 4 {
+            0 => Rotation::None,
+            1 => Rotation::Cw,
+            2 => Rotation::Half,
+            _ => Rotation::Ccw,
+        }
+    }
+
+    /// The mapping for the same unit held on its side: a quarter turn less
+    /// when the device is turned left (counter-clockwise), one more when it
+    /// is turned right. With the portrait mapping `Cw`, turned left is the
+    /// panel's own landscape scan (`None`).
+    pub fn turned(self, left: bool) -> Rotation {
+        Rotation::from_quarters(self.quarters() + if left { 3 } else { 1 })
     }
 }
 
@@ -60,6 +88,28 @@ pub fn rotate_set(src: &[u8], w: usize, h: usize, rot: Rotation, dst: &mut [u8])
         }
         return;
     }
+    if rot == Rotation::Half {
+        for y in 0..h {
+            let row = &src[y * sstride..y * sstride + sstride];
+            let drow = h - 1 - y;
+            for (bx, &b) in row.iter().enumerate() {
+                if b == 0 {
+                    continue;
+                }
+                for k in 0..8 {
+                    let x = bx * 8 + k;
+                    if x >= w {
+                        break;
+                    }
+                    if b & (0x80 >> k) != 0 {
+                        let dx = w - 1 - x;
+                        dst[drow * dstride + dx / 8] |= 0x80 >> (dx % 8);
+                    }
+                }
+            }
+        }
+        return;
+    }
     for y in 0..h {
         let row = &src[y * sstride..y * sstride + sstride];
         // Column of the destination byte and the bit inside it: both depend
@@ -68,6 +118,7 @@ pub fn rotate_set(src: &[u8], w: usize, h: usize, rot: Rotation, dst: &mut [u8])
             Rotation::Cw => (y / 8, 0x80u8 >> (y % 8)),
             _ => ((pw - 1 - y) / 8, 0x80u8 >> ((pw - 1 - y) % 8)),
         };
+        // (Only Cw and Ccw reach here.)
         for (bx, &b) in row.iter().enumerate() {
             if b == 0 {
                 continue;
@@ -122,6 +173,28 @@ mod tests {
         rotate_set(&src, w, h, Rotation::Ccw, &mut dst);
         assert!(bit(&dst, pw, h - 1 - 3, 5));
         assert_eq!(dst.iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+    }
+
+    #[test]
+    fn half_turns_upside_down() {
+        let (w, h) = (16, 24);
+        let mut src = vec![0u8; stride(w) * h];
+        src[3 * stride(w)] |= 0x80 >> 5; // (5, 3)
+        let mut dst = vec![0u8; stride(w) * h];
+        rotate_set(&src, w, h, Rotation::Half, &mut dst);
+        assert!(bit(&dst, w, w - 1 - 5, h - 1 - 3));
+        assert_eq!(dst.iter().map(|b| b.count_ones()).sum::<u32>(), 1);
+    }
+
+    #[test]
+    fn sideways_turns_compose() {
+        // The X4's portrait mapping turned left is the panel's own scan.
+        assert_eq!(Rotation::Cw.turned(true), Rotation::None);
+        assert_eq!(Rotation::Cw.turned(false), Rotation::Half);
+        // The inverted mount (portrait Ccw) the other way round.
+        assert_eq!(Rotation::Ccw.turned(true), Rotation::Half);
+        assert_eq!(Rotation::Ccw.turned(false), Rotation::None);
+        assert_eq!(Rotation::Half.panel_size(800, 480), (800, 480));
     }
 
     #[test]
