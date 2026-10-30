@@ -33,6 +33,23 @@ pub enum Ink {
     Bold,
 }
 
+impl Ink {
+    /// Coverage that shows, under this setting's curve, the ink `normal`
+    /// shows under [`Ink::Normal`] (both from the default curve). Marks drawn
+    /// lighter than the text on purpose (the header frame and ayah rings at
+    /// `CHROME_INK`) are dimmed before the curve, so without this the steeper
+    /// Dark and Bold curves would turn them black.
+    pub fn chrome(self, normal: u8) -> u8 {
+        if self == Ink::Normal {
+            return normal;
+        }
+        let base = ToneCurve::default();
+        let want = base.lut()[normal as usize];
+        let lut = base.with_ink(self).lut();
+        (0..=255u8).find(|&c| lut[c as usize] >= want).unwrap_or(normal)
+    }
+}
+
 impl ToneCurve {
     /// The curve to use for a given ink setting, derived from the base
     /// (device) curve.
@@ -539,6 +556,21 @@ mod tests {
         assert!(diffuse_tones(&c, &curve).iter().all(|&t| t == 2), "a dark-gray mark gained another tone");
         c.data.iter_mut().for_each(|p| *p = 255);
         assert!(diffuse_tones(&c, &curve).iter().all(|&t| t == 3));
+    }
+
+    #[test]
+    fn chrome_stays_dark_gray_under_every_ink_setting() {
+        let chrome = crate::layout::CHROME_INK;
+        let base = ToneCurve::default();
+        for ink in [Ink::Normal, Ink::Dark, Ink::Bold] {
+            let curve = base.with_ink(ink);
+            let mut c = Canvas::new(30, 30);
+            c.data.iter_mut().for_each(|p| *p = ink.chrome(chrome));
+            assert!(to_tones(&c, &curve, &ToneBands::default()).iter().all(|&t| t == 2), "{ink:?}: banded chrome is not dark gray");
+            assert!(diffuse_tones(&c, &curve).iter().all(|&t| t == 2), "{ink:?}: diffused chrome is not dark gray");
+        }
+        assert_eq!(Ink::Normal.chrome(chrome), chrome);
+        assert!(Ink::Bold.chrome(chrome) < Ink::Dark.chrome(chrome) && Ink::Dark.chrome(chrome) < chrome);
     }
 
     #[test]

@@ -263,6 +263,9 @@ impl App {
 
     pub fn layout_config(&self) -> LayoutConfig {
         let mut c = self.cfg;
+        // `chrome_ink` names the gray under Ink::Normal; keep that gray
+        // when the ink setting steepens the tone curve.
+        c.chrome_ink = self.state.settings.ink.chrome(c.chrome_ink);
         // The decorative frame needs room outside the text and the header /
         // footer bands.
         let frame = self.state.settings.frame;

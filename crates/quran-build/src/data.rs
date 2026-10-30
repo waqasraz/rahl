@@ -247,7 +247,7 @@ pub fn assign_lines(verses: &mut [Verse], maps: &LineMaps) -> Result<()> {
         for w in v.words.iter_mut() {
             let map = maps.get(&w.page_number).with_context(|| format!("no QUL layout for page {}", w.page_number))?;
             let mut line = None;
-            for c in w.code_v2.chars().filter(|c| *c != ' ') {
+            for c in crate::build::page_font_codes(&w.code_v2).chars() {
                 let l = *map.get(&c).with_context(|| format!("{} word {}: glyph U+{:04X} not in QUL's page {}", v.verse_key, w.position, c as u32, w.page_number))?;
                 if let Some(prev) = line.filter(|&p| p != l) {
                     anyhow::bail!("{} word {} spans lines {prev} and {l} on page {}", v.verse_key, w.position, w.page_number);
