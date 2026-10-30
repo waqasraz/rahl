@@ -52,6 +52,9 @@ const RING_DIGIT_W: f32 = 0.62;
 /// dark green chrome (#047857) against black text; the dark tone on the X4.
 pub const CHROME_INK: u8 = 170;
 
+/// Lines one sideways screen shows: a 15-line page is three such screens.
+pub const SIDEWAYS_LINES: u8 = 5;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutConfig {
     pub width: u32,
@@ -153,6 +156,38 @@ impl LayoutConfig {
             marker: MarkerStyle::Ring,
             chrome_ink: CHROME_INK,
         }
+    }
+
+    /// The same screen with the device turned on its side (`left`: turned
+    /// counter-clockwise, its right edge up; otherwise clockwise): width and
+    /// height swapped, the bezel insets turned with it, a slim header and
+    /// footer, and [`SIDEWAYS_LINES`] lines a screen. A Mushaf line then
+    /// spans the long side, so the text is as large as that width allows.
+    pub fn sideways(&self, left: bool) -> Self {
+        let mut c = *self;
+        c.width = self.height;
+        c.height = self.width;
+        (c.inset_top, c.inset_right, c.inset_bottom, c.inset_left) = if left {
+            (self.inset_right, self.inset_bottom, self.inset_left, self.inset_top)
+        } else {
+            (self.inset_left, self.inset_top, self.inset_right, self.inset_bottom)
+        };
+        c.margin_top = 4;
+        c.margin_bottom = 4;
+        // Wider side margins: letters that reach past the line (page 272's
+        // long kaf) grow with the text and must stay off the bezel.
+        c.margin_left = 18;
+        c.margin_right = 18;
+        c.header_h = 26;
+        c.footer_h = 20;
+        c.first_line = 0;
+        c.line_count = SIDEWAYS_LINES;
+        // At most 0.6 of the line pitch (the app folds the insets into the
+        // margins): pages 1 and 2 have short lines, and filling the width
+        // would make their text larger than the rest and their lines touch.
+        let used = c.inset_top + c.margin_top + c.inset_bottom + c.margin_bottom + c.header_h + c.footer_h;
+        c.max_em_px = c.height.saturating_sub(used) as f32 / SIDEWAYS_LINES as f32 * 0.6;
+        c
     }
 
     /// Half-page view: `top == true` shows lines 1–8, else lines 8–15.

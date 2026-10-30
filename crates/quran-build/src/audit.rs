@@ -370,7 +370,20 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
     }
 
     // ---- 5: rendering ------------------------------------------------------
-    let views = [("full", LayoutConfig::x4_full()), ("top", LayoutConfig::x4_half(true)), ("bottom", LayoutConfig::x4_half(false))];
+    // The X4 sideways view shows a page in thirds of five lines.
+    let side = |third: u8| {
+        let mut c = LayoutConfig::x4_full().sideways(true);
+        c.first_line = third * quran_core::layout::SIDEWAYS_LINES;
+        c
+    };
+    let views = [
+        ("full", LayoutConfig::x4_full()),
+        ("top", LayoutConfig::x4_half(true)),
+        ("bottom", LayoutConfig::x4_half(false)),
+        ("sideways 1-5", side(0)),
+        ("sideways 6-10", side(1)),
+        ("sideways 11-15", side(2)),
+    ];
     let linear = ToneCurve { gamma: 1.0, contrast: 1.0 };
     let tone_lut = ToneBands::default().lut(&linear);
     let onebit_curve = ToneCurve::default();

@@ -310,19 +310,32 @@ impl SleepCards {
 
 // ------------------------------------------------------------------ frames
 
-/// One rendered screen as the panel takes it (portrait, packed 1 bpp).
+/// One rendered screen as the panel takes it (packed 1 bpp, before the
+/// turn onto the panel), portrait or sideways.
 #[derive(Clone)]
 enum Frame {
     /// Four tones: B/W base plus the two gray masks (overlay encoding).
     Gray(Planes),
     /// 1 = white.
-    Bw(Vec<u8>),
+    Bw { width: usize, height: usize, bits: Vec<u8> },
+}
+
+impl Frame {
+    fn size(&self) -> (usize, usize) {
+        match self {
+            Frame::Gray(p) => (p.width, p.height),
+            Frame::Bw { width, height, .. } => (*width, *height),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FrameKey {
     page: u16,
     view: View,
+    /// Sideways off / left / right, and the third shown.
+    sideways: u8,
+    third: u8,
     onebit: bool,
     /// Frame style and ink weight, both baked into a rendered frame.
     frame: u8,
@@ -413,7 +426,7 @@ impl Reader {
         app.cfg.inset_right = cfg.get_u32("inset_right", app.cfg.inset_right).min(60);
         app.cfg.inset_bottom = cfg.get_u32("inset_bottom", app.cfg.inset_bottom).min(60);
         app.cfg.inset_left = cfg.get_u32("inset_left", app.cfg.inset_left).min(60);
-        app.caps = Caps { frontlight: caps & CAP_FRONTLIGHT != 0, reflow: caps & CAP_REFLOW != 0 };
+        app.caps = Caps { frontlight: caps & CAP_FRONTLIGHT != 0, reflow: caps & CAP_REFLOW != 0, sideways: true };
         let cache_kib = cfg.get_u32("cache_kib", 3072);
         Ok(Reader {
             idx_bytes,
@@ -439,7 +452,7 @@ impl Reader {
 
     fn key(app: &App) -> FrameKey {
         let s = &app.state.settings;
-        FrameKey { page: app.page(), view: s.view, onebit: s.onebit, frame: s.frame as u8, ink: s.ink as u8 }
+        FrameKey { page: app.page(), view: s.view, sideways: s.sideways as u8, third: s.third, onebit: s.onebit, frame: s.frame as u8, ink: s.ink as u8 }
     }
 
     /// The shared fonts and the page's own font: what one frame needs.
@@ -472,7 +485,8 @@ impl Reader {
         let curve = self.curve.with_ink(ink);
         if self.app.state.settings.onebit || !self.gray {
             let lum = to_1bit(&self.canvas, &curve, self.threshold);
-            Frame::Bw(pack_1bpp(&lum, self.width, self.height))
+            let (width, height) = (self.canvas.width, self.canvas.height);
+            Frame::Bw { width, height, bits: pack_1bpp(&lum, width, height) }
         } else {
             Frame::Gray(planes_by(&self.canvas, &curve, &self.bands, self.method))
         }
@@ -504,10 +518,20 @@ impl Reader {
             _ => None,
         };
         let page = record.as_deref().and_then(|b| PageData::parse(b).ok());
+        let (w, h) = app.screen_size();
+        shape_canvas(&mut self.canvas, w as usize, h as usize);
         let faces = self.fonts.faces();
         app.render(&idx, page.as_ref(), &faces, &mut self.canvas, &mut self.cache).map_err(|e| format!("{e:?}"))?;
         drop(faces);
         Ok(self.finish())
+    }
+
+    /// A touch event as the app sees it (see [`turn_touch`]).
+    fn sideways_event(&self, ev: Event) -> Event {
+        match self.app.sideways() {
+            Some(left) => turn_touch(ev, left, self.width as i32, self.height as i32),
+            None => ev,
+        }
     }
 
     /// The frame for the current screen, using the prefetched one when it
@@ -652,6 +676,8 @@ impl Reader {
                 return Err(format!("card font {id} missing"));
             }
         }
+        // Cards are portrait whatever way the page is read.
+        shape_canvas(&mut self.canvas, self.width, self.height);
         self.canvas.clear();
         let faces = self.fonts.faces();
         card.draw(&faces, &mut self.canvas, &mut self.cache);
@@ -660,18 +686,47 @@ impl Reader {
     }
 }
 
+/// A touch on a sideways screen. The firmware reports touches in portrait
+/// coordinates (`w`×`h`): turned left, the portrait's top edge is the
+/// screen's left edge and its right edge the top; turned right, the other
+/// way. A swipe along the turned screen's long side arrives as a portrait
+/// scroll, and a portrait swipe runs along its short side.
+fn turn_touch(ev: Event, left: bool, w: i32, h: i32) -> Event {
+    match ev {
+        Event::Tap { x, y } => {
+            let (x, y) = (x as i32, y as i32);
+            let (sx, sy) = if left { (y, w - 1 - x) } else { (h - 1 - y, x) };
+            Event::Tap { x: sx.clamp(0, h - 1) as u16, y: sy.clamp(0, w - 1) as u16 }
+        }
+        Event::Scroll { forward } => Event::Swipe { dx: if forward == left { -100 } else { 100 } },
+        Event::Swipe { dx } => Event::Scroll { forward: (dx > 0) == left },
+        other => other,
+    }
+}
+
+/// Give `canvas` `w`×`h` pixels (portrait and sideways have the same count,
+/// so this only swaps the dimensions).
+fn shape_canvas(canvas: &mut Canvas, w: usize, h: usize) {
+    if (canvas.width, canvas.height) != (w, h) {
+        canvas.width = w;
+        canvas.height = h;
+        canvas.data.resize(w * h, 0);
+    }
+}
+
 /// Copy a frame into the three panel buffers. Returns 1 when the frame is
 /// B/W only (the gray buffers are untouched), else 0.
 ///
 /// # Safety
 /// Each non-null buffer must hold a full panel frame for `rot`.
-unsafe fn emit(frame: &Frame, w: usize, h: usize, rot: Rotation, base: *mut u8, lsb: *mut u8, msb: *mut u8) -> i32 {
+unsafe fn emit(frame: &Frame, rot: Rotation, base: *mut u8, lsb: *mut u8, msb: *mut u8) -> i32 {
+    let (w, h) = frame.size();
     let (pw, ph) = rot.panel_size(w, h);
     let n = stride(pw) * ph;
     let base = core::slice::from_raw_parts_mut(base, n);
     base.fill(0);
     match frame {
-        Frame::Bw(bits) => {
+        Frame::Bw { bits, .. } => {
             rotate_set(bits, w, h, rot, base);
             1
         }
@@ -769,6 +824,7 @@ pub const RESULT_FULL: i32 = 2;
 pub unsafe extern "C" fn midad_event(r: *mut Reader, ev: i32, a: i32, b: i32) -> i32 {
     let Some(reader) = r.as_mut() else { return 0 };
     let Some(ev) = event_from(ev, a, b) else { return 0 };
+    let ev = reader.sideways_event(ev);
     match reader.handle(ev) {
         None => 0,
         Some(full) => RESULT_REDRAW | if full { RESULT_FULL } else { 0 },
@@ -795,7 +851,12 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
     match reader.frame() {
         Ok(frame) => {
             let t_render = millis().wrapping_sub(t);
-            let kind = emit(&frame, reader.width, reader.height, Rotation::from_code(rotation), base, lsb, msb);
+            // A sideways screen goes onto the panel a quarter turn round.
+            let rot = match reader.app.sideways() {
+                Some(left) => Rotation::from_code(rotation).turned(left),
+                None => Rotation::from_code(rotation),
+            };
+            let kind = emit(&frame, rot, base, lsb, msb);
             log(&format!(
                 "page {} {:?} render {t_render} ms{} rotate {} ms {}",
                 reader.app.page(),
@@ -842,7 +903,7 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
     }
     reader.frames.clear();
     match reader.card_frame() {
-        Ok(frame) => emit(&frame, reader.width, reader.height, Rotation::from_code(rotation), base, lsb, msb),
+        Ok(frame) => emit(&frame, Rotation::from_code(rotation), base, lsb, msb),
         Err(e) => {
             log(&format!("sleep card: {e}"));
             -1
@@ -996,6 +1057,25 @@ pub unsafe extern "C" fn midad_message(base: *mut u8, rotation: i32, l1: *const 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sideways_touches_turn_with_the_screen() {
+        let (w, h) = (480, 800);
+        // Turned left: the portrait's top-right corner is the top-left one.
+        assert_eq!(turn_touch(Event::Tap { x: 479, y: 0 }, true, w, h), Event::Tap { x: 0, y: 0 });
+        assert_eq!(turn_touch(Event::Tap { x: 0, y: 799 }, true, w, h), Event::Tap { x: 799, y: 479 });
+        // Turned right: the portrait's bottom-left corner is the top-left one.
+        assert_eq!(turn_touch(Event::Tap { x: 0, y: 799 }, false, w, h), Event::Tap { x: 0, y: 0 });
+        assert_eq!(turn_touch(Event::Tap { x: 479, y: 0 }, false, w, h), Event::Tap { x: 799, y: 479 });
+        // Turned left, a finger moving up the portrait screen moves left on
+        // the turned one; turned right, right.
+        assert_eq!(turn_touch(Event::Scroll { forward: true }, true, w, h), Event::Swipe { dx: -100 });
+        assert_eq!(turn_touch(Event::Scroll { forward: true }, false, w, h), Event::Swipe { dx: 100 });
+        // A portrait swipe to the right is upwards turned left (forward).
+        assert_eq!(turn_touch(Event::Swipe { dx: 50 }, true, w, h), Event::Scroll { forward: true });
+        assert_eq!(turn_touch(Event::Swipe { dx: 50 }, false, w, h), Event::Scroll { forward: false });
+        assert_eq!(turn_touch(Event::Next, true, w, h), Event::Next);
+    }
 
     fn pack_present() -> bool {
         host::set_base(&std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
