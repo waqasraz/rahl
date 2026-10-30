@@ -229,7 +229,9 @@ impl Sim {
 
     /// Development packs hold a subset of pages: after a page turn, continue
     /// in the same direction to the nearest page that exists.
-    fn skip_missing(&mut self, before: u16) {
+    /// A turn that finds no page stays where it was, sideways third
+    /// included (the turn reset it on the way).
+    fn skip_missing(&mut self, before: u16, third: u8) {
         let now = self.app.page();
         if now == before || self.has_page(now) {
             return;
@@ -239,11 +241,16 @@ impl Sim {
         while (1..=quran_pack::PAGE_COUNT as i32).contains(&p) && !self.has_page(p as u16) {
             p += dir;
         }
-        self.app.state.page = if (1..=quran_pack::PAGE_COUNT as i32).contains(&p) { p as u16 } else { before };
+        if (1..=quran_pack::PAGE_COUNT as i32).contains(&p) {
+            self.app.state.page = p as u16;
+        } else {
+            self.app.state.page = before;
+            self.app.state.settings.third = third;
+        }
     }
 
     fn handle(&mut self, ev: Event) -> bool {
-        let before = self.app.page();
+        let (before, third) = (self.app.page(), self.app.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         // Keypad taps on the go-to-page screen become digit events.
         let ev = match (ev, &self.app.screen) {
@@ -251,7 +258,7 @@ impl Sim {
             _ => ev,
         };
         let action = self.app.handle(ev, &idx);
-        self.skip_missing(before);
+        self.skip_missing(before, third);
         match action {
             Action::None => false,
             Action::Redraw { .. } => true,
@@ -289,6 +296,8 @@ fn main() -> Result<()> {
     let mut state = fs::read_to_string(&state_path).map(|t| Persisted::from_text(&t)).unwrap_or_default();
     if let Some(p) = cli.page {
         state.page = p;
+        // A jump starts at the top of the page (as the reader's go-to does).
+        state.settings.third = 0;
     }
     // Fall back to the first page that is actually in the pack.
     if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
@@ -522,7 +531,8 @@ fn main() -> Result<()> {
         let down = win.get_mouse_down(MouseButton::Left);
         let pos = win.get_mouse_pos(MouseMode::Clamp);
         match (down, drag_start, pos) {
-            (true, None, Some(p)) => drag_start = Some(p),
+            // Only on the screen: the window is square, the screen may not be.
+            (true, None, Some(p)) if (p.0 as usize) < sim.canvas.width && (p.1 as usize) < sim.canvas.height => drag_start = Some(p),
             (false, Some((sx, sy)), Some((x, y))) => {
                 drag_start = None;
                 let dx = x - sx;

@@ -558,10 +558,11 @@ impl Reader {
     /// skipped the way `handle` skips them.
     fn turned(&self, ev: Event) -> App {
         let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
-        let before = tmp.page();
+        let (before, third) = (tmp.page(), tmp.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         tmp.handle(ev, &idx);
-        tmp.state.page = self.skipped(before, tmp.page());
+        let page = self.skipped(before, tmp.page());
+        Self::land(&mut tmp, before, third, page);
         tmp
     }
 
@@ -627,8 +628,19 @@ impl Reader {
     }
 
     /// Partial packs: continue in the same direction to the nearest page present.
-    fn skip_missing(&mut self, before: u16) {
-        self.app.state.page = self.skipped(before, self.app.page());
+    fn skip_missing(&mut self, before: u16, third: u8) {
+        let page = self.skipped(before, self.app.page());
+        Self::land(&mut self.app, before, third, page);
+    }
+
+    /// Put `app` on `page` after a move from (`before`, `third`): when the
+    /// move found no page to land on, it stays where it was, third included
+    /// (a turn past the end of a partial pack resets the third on the way).
+    fn land(app: &mut App, before: u16, third: u8, page: u16) {
+        if page == before && app.page() != before {
+            app.state.settings.third = third;
+        }
+        app.state.page = page;
     }
 
     /// Where a move from `before` to `now` lands once missing pages are skipped.
@@ -646,7 +658,7 @@ impl Reader {
 
     /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
     fn handle(&mut self, ev: Event) -> Option<bool> {
-        let before = self.app.page();
+        let (before, third) = (self.app.page(), self.app.state.settings.third);
         let from_menu = self.app.screen != Screen::Reading;
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         let ev = match (ev, &self.app.screen) {
@@ -654,7 +666,7 @@ impl Reader {
             _ => ev,
         };
         let action = self.app.handle(ev, &idx);
-        self.skip_missing(before);
+        self.skip_missing(before, third);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
         match action {
             Action::None => None,
@@ -1057,6 +1069,22 @@ pub unsafe extern "C" fn midad_message(base: *mut u8, rotation: i32, l1: *const 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_with_nowhere_to_land_keeps_its_third() {
+        let mut app = App::new(Persisted::default());
+        // Turned past the end of a partial pack: page 11 is missing and the
+        // turn reset the third on the way; the search found nothing.
+        app.state.page = 11;
+        app.state.settings.third = 0;
+        Reader::land(&mut app, 10, 2, 10);
+        assert_eq!((app.page(), app.state.settings.third), (10, 2));
+        // A turn that lands elsewhere keeps the third the turn chose.
+        app.state.page = 11;
+        app.state.settings.third = 0;
+        Reader::land(&mut app, 10, 2, 12);
+        assert_eq!((app.page(), app.state.settings.third), (12, 0));
+    }
 
     #[test]
     fn sideways_touches_turn_with_the_screen() {
