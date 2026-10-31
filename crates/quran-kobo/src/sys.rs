@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use quran_core::time::Tz;
@@ -37,8 +38,7 @@ pub struct Log {
     enabled: Cell<bool>,
     paused: Cell<bool>,
     dirty: Cell<bool>,
-    dev: bool,
-    tz: Cell<Tz>,
+    stamper: Stamper,
     /// Lines since the size was last checked.
     lines: Cell<u32>,
 }
@@ -51,8 +51,7 @@ impl Log {
             enabled: Cell::new(enabled),
             paused: Cell::new(false),
             dirty: Cell::new(false),
-            dev,
-            tz: Cell::new(Tz::UTC),
+            stamper: Stamper { dev, tz: Arc::new(Mutex::new(Tz::UTC)) },
             lines: Cell::new(0),
         };
         if enabled {
@@ -66,7 +65,7 @@ impl Log {
     }
 
     pub fn dev(&self) -> bool {
-        self.dev
+        self.stamper.dev
     }
 
     /// Whether the log goes to the card at all (`log=1`).
@@ -76,11 +75,13 @@ impl Log {
 
     /// The local time zone for the stamps (the app's).
     pub fn set_tz(&self, tz: Tz) {
-        self.tz.set(tz);
+        if let Ok(mut z) = self.stamper.tz.lock() {
+            *z = tz;
+        }
     }
 
     fn cap(&self) -> u64 {
-        if self.dev {
+        if self.stamper.dev {
             4 << 20
         } else {
             1 << 20
@@ -93,18 +94,8 @@ impl Log {
         let _ = fs::rename(&self.path, self.path.with_extension("1.log"));
     }
 
-    /// "MM-DD HH:MM:SS.mmm " in local time (developer log, clock set).
     fn stamp(&self) -> String {
-        if !self.dev {
-            return String::new();
-        }
-        let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) else { return String::new() };
-        let secs = d.as_secs() as i64;
-        if secs < midad_ota::TIME_FLOOR - 86_400 {
-            return String::new();
-        }
-        let l = self.tz.get().local(secs);
-        format!("{:02}-{:02} {:02}:{:02}:{:02}.{:03} ", l.date.month, l.date.day, l.hour, l.minute, l.second, d.subsec_millis())
+        self.stamper.stamp()
     }
 
     pub fn line(&self, msg: &str) {
@@ -128,7 +119,7 @@ impl Log {
 
     /// A line for the developer log only (not even formatted otherwise).
     pub fn dev_line(&self, f: impl FnOnce() -> String) {
-        if self.dev {
+        if self.stamper.dev {
             self.line(&f());
         }
     }
@@ -157,19 +148,45 @@ impl Log {
 
     /// Where the file is and when this process started: for a line written
     /// by another thread (the watchdog) in the same format.
-    pub fn path_and_start(&self) -> (PathBuf, Instant) {
-        (self.path.clone(), self.t0)
+    pub fn path_and_start(&self) -> (PathBuf, Instant, Stamper) {
+        (self.path.clone(), self.t0, self.stamper.clone())
+    }
+}
+
+/// The developer log's wall-clock stamp, shareable with other threads
+/// (the watchdog's lines carry it too). The zone follows [`Log::set_tz`].
+#[derive(Clone)]
+pub struct Stamper {
+    dev: bool,
+    tz: Arc<Mutex<Tz>>,
+}
+
+impl Stamper {
+    /// "MM-DD HH:MM:SS.mmm " in local time (developer log, clock set).
+    pub fn stamp(&self) -> String {
+        if !self.dev {
+            return String::new();
+        }
+        let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) else { return String::new() };
+        let secs = d.as_secs() as i64;
+        if secs < midad_ota::TIME_FLOOR - 86_400 {
+            return String::new();
+        }
+        let Ok(tz) = self.tz.lock().map(|z| *z) else { return String::new() };
+        let l = tz.local(secs);
+        format!("{:02}-{:02} {:02}:{:02}:{:02}.{:03} ", l.date.month, l.date.day, l.hour, l.minute, l.second, d.subsec_millis())
     }
 }
 
 /// One line in the log's format from any thread: to stderr, and to the
 /// card when `path` is given (`log=1`). Used by the watchdog, which must not
 /// touch the main thread's phase. Write errors are ignored (no panic).
-pub fn append_line(path: Option<&Path>, t0: Instant, msg: &str) {
+pub fn append_line(path: Option<&Path>, t0: Instant, stamper: &Stamper, msg: &str) {
     let t = t0.elapsed().as_secs_f64();
-    let _ = writeln!(io::stderr(), "[{t:9.3}] {msg}");
+    let stamp = stamper.stamp();
+    let _ = writeln!(io::stderr(), "{stamp}[{t:9.3}] {msg}");
     if let Some(Ok(mut f)) = path.map(|p| OpenOptions::new().create(true).append(true).open(p)) {
-        let _ = writeln!(f, "[{t:9.3}] {msg}");
+        let _ = writeln!(f, "{stamp}[{t:9.3}] {msg}");
     }
 }
 
