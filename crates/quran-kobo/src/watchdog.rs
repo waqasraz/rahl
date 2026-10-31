@@ -176,12 +176,12 @@ impl Fired {
         }
     }
 
-    /// For the log: `stuck 23 s in font read 444` or
-    /// `busy for 17 s of the last 20 s (in idle)`.
+    /// For the log: `stuck 23.0 s in font read 444` or
+    /// `busy for 17.2 s of the last 20.0 s (in idle)`.
     pub fn describe(&self) -> String {
         match self.cpu {
-            Some(cpu) => format!("busy for {} s of the last {} s (in {})", cpu.as_secs(), self.for_.as_secs(), self.what()),
-            None => format!("stuck {} s in {}", self.for_.as_secs(), self.what()),
+            Some(cpu) => format!("busy for {:.1} s of the last {:.1} s (in {})", cpu.as_secs_f64(), self.for_.as_secs_f64(), self.what()),
+            None => format!("stuck {:.1} s in {}", self.for_.as_secs_f64(), self.what()),
         }
     }
 

@@ -3,7 +3,7 @@
 .adds/midad/midad.log), written with or without the developer log
 (devlog=1 in midad.cfg; docs/x4.md and docs/kobo.md, "Developer log").
 
-    python3 tools/devlog.py midad.log [midad.1.log ...]
+    python3 tools/devlog.py [midad.1.log] midad.log   (oldest first)
     python3 tools/devlog.py midad.log --slowest 10 --context 5
 
 Sections: boots and crashes, wake-to-page times, page-turn latencies (median,
@@ -50,6 +50,7 @@ PATTERNS = {
     "wifi_on": re.compile(r"^wifi: joined (.*?)(?: in (\d+) ms)?(?:,|$)"),
     "wifi_off": re.compile(r"^wifi: off after (\d+) s on"),
     "failed": re.compile(r"^request failed: (.*)|^(\w+) failed: (.*)"),
+    "request": re.compile(r"^(Scan|Join|SyncTime|CheckUpdate|Install): ([\d.]+) s$"),
     "https": re.compile(r"^https (\S+): (-?\d+) after (\d+) ms"),
     "lost": re.compile(r"^\(log buffer overflowed (\d+) time"),
     "minute_wakes": re.compile(r"^clock: (\d+) minute wakes since the face went up, (\d+) without an RTC reading(?:, awake (\d+) ms each on average, (\d+) at most)?"),
@@ -140,7 +141,7 @@ def main():
             sleeps.append((line, int(m.group(1)) / 3600, m.group(2).rstrip("%"), m.group(3).rstrip("%")))
         if P["sleep"].match(msg):
             sleep_asks += 1
-        for key in ("upkeep", "drift", "wifi_on", "wifi_off", "failed", "https"):
+        for key in ("upkeep", "drift", "wifi_on", "wifi_off", "failed", "https", "request"):
             if P[key].match(msg):
                 net.append(line)
                 break

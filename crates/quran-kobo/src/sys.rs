@@ -69,6 +69,11 @@ impl Log {
         self.dev
     }
 
+    /// Whether the log goes to the card at all (`log=1`).
+    pub fn enabled(&self) -> bool {
+        self.enabled.get()
+    }
+
     /// The local time zone for the stamps (the app's).
     pub fn set_tz(&self, tz: Tz) {
         self.tz.set(tz);
@@ -82,13 +87,10 @@ impl Log {
         }
     }
 
-    /// `midad.log` → `midad.1.log` (the one before it goes).
+    /// `midad.log` → `midad.1.log` (the one before it goes). A rename that
+    /// fails leaves both files as they were.
     fn rotate(&self) {
-        let older = self.path.with_extension("1.log");
-        let _ = fs::remove_file(&older);
-        if fs::rename(&self.path, &older).is_err() {
-            let _ = fs::remove_file(&self.path);
-        }
+        let _ = fs::rename(&self.path, self.path.with_extension("1.log"));
     }
 
     /// "MM-DD HH:MM:SS.mmm " in local time (developer log, clock set).
