@@ -162,7 +162,22 @@ pub unsafe extern "C" fn midad_upkeep_due(r: *mut Reader) -> i32 {
     }
 }
 
+/// When the next daily upkeep is due (Unix seconds), for the sleep timer;
+/// 0 when there is none (no network set up, or the clock is not set).
+///
+/// # Safety
+/// `r` must come from `midad_open`.
+#[no_mangle]
+pub unsafe extern "C" fn midad_upkeep_at(r: *mut Reader) -> i64 {
+    let Some(r) = r.as_ref() else { return 0 };
+    match r.app.now {
+        Some(now) => r.app.upkeep_at(now).map(|t| t.max(1)).unwrap_or(0),
+        None => 0,
+    }
+}
+
 /// Queue the daily upkeep (no screen changes); serve it like any request.
+/// The try is remembered (`midad_save` writes it, whatever the outcome).
 ///
 /// # Safety
 /// `r` must come from `midad_open`.
@@ -170,6 +185,7 @@ pub unsafe extern "C" fn midad_upkeep_due(r: *mut Reader) -> i32 {
 pub unsafe extern "C" fn midad_start_upkeep(r: *mut Reader) {
     if let Some(r) = r.as_mut() {
         r.app.start_upkeep();
+        r.dirty = true;
     }
 }
 

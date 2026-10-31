@@ -120,7 +120,8 @@ without the card. `cargo run -p quran-sim --example clock_preview` renders
 it for the X4 and the Kobo.
 
 Wi-Fi is switched on only to set the clock and to fetch updates (Menu →
-Wi-Fi & updates; also once a day as the device goes to sleep). Every merge
+Wi-Fi & updates; also for a few seconds once a day while the reader
+sleeps, and not again for six hours when that fails). Every merge
 to `main` is tested, built, signed and published by CI; the readers check
 the signature, the build and the pack version before they install
 anything. docs/ota.md has the details, including the first install over USB.

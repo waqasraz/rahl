@@ -111,6 +111,12 @@ What the Midād part of the tarball contains:
   suspend:` with the interrupt lines that fired, because this kernel never
   says what woke it; on this Mini every suspend so far has come back by
   itself about a second in, and that line is how the cause gets named.
+- The daily upkeep (clock, update check; docs/ota.md) runs behind the sleep
+  screen when the clock was last set 20 hours ago or more. A slide of the
+  switch (after the first two seconds, which belong to the slide that asked
+  for sleep), a cable or a charger stops it between steps, switches Wi-Fi
+  off and brings the page back. One that fails or is stopped waits six
+  hours before the next try.
 - USB cable: a prompt appears (from Kobo's udev hook, or from the battery
   reporting a charger when that hook is missed). Tap the top half to connect
   now, the bottom half to keep reading; after `usb_auto_s` seconds (default

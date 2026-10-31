@@ -31,6 +31,7 @@ namespace {
 
 String gServer = MIDAD_UPDATE_SERVER;
 bool gOn = false;
+bool (*gCancel)() = nullptr;
 // Why the station last disconnected (WIFI_REASON_*), for the user's message.
 volatile int gDisconnectReason = 0;
 
@@ -62,6 +63,10 @@ void setServer(const char* base) {
   if (base && *base) gServer = base;
   while (gServer.endsWith("/")) gServer.remove(gServer.length() - 1);
 }
+
+void setCancel(bool (*cancel)()) { gCancel = cancel; }
+
+bool cancelled() { return gCancel && gCancel(); }
 
 bool on() {
   if (gOn) return true;
@@ -128,6 +133,12 @@ bool join(const char* ssid, const char* pass, char* why, size_t whyCap) {
   const uint32_t t = millis();
   WiFi.begin(ssid, (pass && *pass) ? pass : nullptr);
   while (millis() - t < 20000) {
+    if (cancelled()) {
+      midad_logf("wifi: join %s cancelled after %lu ms", ssid, static_cast<unsigned long>(millis() - t));
+      setWhy(why, whyCap, "Cancelled.");
+      WiFi.disconnect(false, true);
+      return false;
+    }
     const wl_status_t st = WiFi.status();
     if (st == WL_CONNECTED) {
       midad_logf("wifi: joined %s in %lu ms, %s, rssi %d", ssid, static_cast<unsigned long>(millis() - t),
@@ -165,7 +176,7 @@ int64_t sntpTime(uint32_t timeoutMs) {
   sntp_set_sync_status(SNTP_SYNC_STATUS_RESET);
   esp_sntp_init();
   const uint32_t t = millis();
-  while (millis() - t < timeoutMs) {
+  while (millis() - t < timeoutMs && !cancelled()) {
     if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
       esp_sntp_stop();
       const int64_t now = static_cast<int64_t>(time(nullptr));
@@ -183,10 +194,11 @@ namespace {
 
 constexpr uint32_t kStallMs = 15000;
 
-// Wait until `s` has data; false when it stalls or the connection ends.
+// Wait until `s` has data; false when it stalls, the connection ends or
+// the wait is cancelled.
 bool waitData(NetworkClient* s, const uint32_t& lastData) {
   while (!s->available()) {
-    if (!s->connected() || millis() - lastData > kStallMs) return false;
+    if (!s->connected() || millis() - lastData > kStallMs || cancelled()) return false;
     delay(2);
   }
   return true;
@@ -328,7 +340,10 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     }
   }
   http.end();
-  if (!ok) return -1;
+  if (!ok) {
+    if (cancelled()) setWhy(why, whyCap, "Cancelled.");
+    return -1;
+  }
   const size_t want = size > 0 ? static_cast<size_t>(size) : expect;
   if (want && done != want) {
     setWhy(why, whyCap, "The download ended early (%u of %u bytes).", static_cast<unsigned>(done),
@@ -361,6 +376,10 @@ int get(const char* path, char* buf, size_t cap, size_t* len, char* why, size_t 
     return -1;
   }
   for (int verify = 1; verify >= 0; verify--) {
+    if (cancelled()) {
+      setWhy(why, whyCap, "Cancelled.");
+      return -1;
+    }
     Buffer b{buf, cap, 0};
     buf[0] = 0;
     size_t got = 0;
@@ -379,11 +398,15 @@ long download(const char* path, size_t expect, Sink sink, Progress progress, voi
     setWhy(why, whyCap, "Not connected to Wi-Fi.");
     return -1;
   }
+  if (cancelled()) {
+    setWhy(why, whyCap, "Cancelled.");
+    return -1;
+  }
   size_t got = 0;
   int code = fetch(path, true, expect, sink, progress, ctx, &got, why, whyCap);
   // Retried unverified only when nothing reached the sink (the handshake
   // itself failed); the library's hash check guards the bytes.
-  if (code < 0 && got == 0) code = fetch(path, false, expect, sink, progress, ctx, &got, why, whyCap);
+  if (code < 0 && got == 0 && !cancelled()) code = fetch(path, false, expect, sink, progress, ctx, &got, why, whyCap);
   if (code != 200) return -1;
   return static_cast<long>(got);
 }

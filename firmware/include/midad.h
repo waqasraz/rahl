@@ -68,6 +68,10 @@ int midad_sleep_card(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb,
 void midad_invalidate(midad_reader* r);
 void midad_save(midad_reader* r);
 int midad_is_reading(midad_reader* r);
+// Fingerprint of everything the reading page depends on (never 0 on the
+// page, 0 off it): a frame kept under the same key is what midad_render
+// would draw now.
+uint64_t midad_wake_key(midad_reader* r);
 uint16_t midad_page(midad_reader* r);
 int midad_get(midad_reader* r, int key);
 
@@ -93,6 +97,8 @@ int midad_take_request(midad_reader* r);
 int midad_wifi_target(midad_reader* r, char* ssid, size_t ssid_cap, char* pass, size_t pass_cap);
 int midad_zone_auto(midad_reader* r);
 int midad_upkeep_due(midad_reader* r);
+// When the next daily upkeep is due (Unix seconds), 0 for none.
+int64_t midad_upkeep_at(midad_reader* r);
 void midad_start_upkeep(midad_reader* r);
 // Each reply returns MIDAD_RESULT_* bits.
 int midad_reply_networks(midad_reader* r, const char* list);  // "rssi\tsecure\tssid\n" lines

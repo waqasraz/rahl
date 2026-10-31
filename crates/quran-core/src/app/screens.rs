@@ -67,6 +67,11 @@ pub(super) enum Origin {
 /// "auto", or an IANA id from [`tzdb`].
 pub const ZONE_AUTO: &str = "auto";
 
+/// The automatic upkeep (clock, update check) runs once a day; one that
+/// failed waits this long before the next try.
+pub const UPKEEP_EVERY_S: i64 = 24 * 3600;
+pub const UPKEEP_RETRY_S: i64 = 6 * 3600;
+
 impl App {
     // ------------------------------------------------------------ helpers
 
@@ -115,15 +120,39 @@ impl App {
         core::mem::replace(&mut self.wifi_dirty, false)
     }
 
-    /// Daily upkeep is due: Wi-Fi is set up and the clock was last set
-    /// more than 20 hours ago (the update check rides along).
-    pub fn upkeep_due(&self, now: i64) -> bool {
-        self.caps.wifi && self.wifi.is_set() && now - self.state.time.last_sync >= 20 * 3600
+    /// When the next automatic upkeep is due (Unix seconds): a day after
+    /// the clock was last set, and no sooner than [`UPKEEP_RETRY_S`] after
+    /// the last try, so a reader out of reach of its network does not
+    /// switch Wi-Fi on over and over. None without a network to use. A
+    /// time stamp ahead of `now` (left by a clock that was wrong) counts
+    /// as long ago.
+    pub fn upkeep_at(&self, now: i64) -> Option<i64> {
+        if !(self.caps.wifi && self.wifi.is_set()) {
+            return None;
+        }
+        let t = &self.state.time;
+        let past = |at: i64| if at > now { 0 } else { at };
+        Some((past(t.last_sync) + UPKEEP_EVERY_S).max(past(t.last_try) + UPKEEP_RETRY_S))
     }
 
-    /// Start the daily upkeep (set the clock, then check for an update and,
-    /// when updates are automatic, install it) without changing the screen.
+    /// The upkeep may run before sleeping at `now` (the Kobo's way; the X4
+    /// wakes for it at [`App::upkeep_at`]): the clock was last set 20 hours
+    /// ago or more, so a reader picked up at about the same time each day
+    /// still sets it daily, and the last try is [`UPKEEP_RETRY_S`] back.
+    pub fn upkeep_due(&self, now: i64) -> bool {
+        let t = &self.state.time;
+        let since = |at: i64| if at > now { i64::MAX } else { now - at };
+        self.caps.wifi && self.wifi.is_set() && since(t.last_sync) >= 20 * 3600 && since(t.last_try) >= UPKEEP_RETRY_S
+    }
+
+    /// Start the automatic upkeep (set the clock, then check for an update
+    /// and, when updates are automatic, install it) without changing the
+    /// screen. The try is remembered for [`App::upkeep_at`]: the platform
+    /// saves the state afterwards, whatever the outcome.
     pub fn start_upkeep(&mut self) {
+        if let Some(now) = self.now {
+            self.state.time.last_try = now;
+        }
         self.origin = Origin::Background;
         self.request = Some(Request::SyncTime);
     }
@@ -899,9 +928,11 @@ impl App {
                 l.push_str(&self.ago(self.state.time.last_check));
                 l.push('.');
                 let mut notes: Vec<&str> = alloc::vec![v.as_str(), l.as_str()];
-                if !self.wifi.is_set() {
-                    notes.push("Wi-Fi is switched on only to set the clock and fetch updates, then off again.");
-                }
+                notes.push(if self.wifi.is_set() {
+                    "Wi-Fi stays off. Once a day, while the reader sleeps, it comes on for a few seconds to set the clock and check for updates."
+                } else {
+                    "Wi-Fi is switched on only to set the clock and fetch updates, then off again."
+                });
                 ui.notes(rows.len() as u16 + 1, &notes);
             }
             Screen::WifiList { networks, cursor } => {
@@ -1319,6 +1350,46 @@ mod tests {
     }
 
     #[test]
+    fn upkeep_waits_a_day_and_retries_after_six_hours() {
+        let t0 = 1_793_404_800;
+        let mut a = app();
+        assert_eq!(a.upkeep_at(t0), None, "no network, no upkeep");
+        a.wifi = WifiConfig { ssid: "Home".into(), password: "x".into() };
+        // Never set: due at once.
+        assert!(a.upkeep_at(t0).unwrap() <= t0);
+        // Set: the next one a day later.
+        a.now = Some(t0);
+        a.start_upkeep();
+        assert_eq!(a.state.time.last_try, t0);
+        assert_eq!(a.take_request(), Some(Request::SyncTime));
+        a.reply(Reply::Time { utc: t0, zone: None });
+        assert_eq!(a.upkeep_at(t0), Some(t0 + UPKEEP_EVERY_S));
+        assert!(!a.upkeep_due(t0 + 19 * 3600));
+        assert!(a.upkeep_due(t0 + 20 * 3600));
+        // A try that fails (no network in reach) waits six hours, before
+        // sleeping and for the timer alike.
+        let t1 = t0 + 2 * UPKEEP_EVERY_S;
+        a.now = Some(t1);
+        a.start_upkeep();
+        a.take_request();
+        a.reply(Reply::Failed("Home is not in reach.".into()));
+        assert_eq!(a.state.time.last_sync, t0);
+        assert!(!a.upkeep_due(t1 + 3600));
+        assert!(a.upkeep_due(t1 + UPKEEP_RETRY_S));
+        assert_eq!(a.upkeep_at(t1), Some(t1 + UPKEEP_RETRY_S));
+        // The try survives a restart.
+        let back = Persisted::from_text(&a.state.to_text());
+        assert_eq!(back.time.last_try, t1);
+        // Stamps from a clock that ran ahead do not hold the upkeep off.
+        let mut b = app();
+        b.wifi = a.wifi.clone();
+        b.state.time.last_sync = t0 + 10 * UPKEEP_EVERY_S;
+        b.state.time.last_try = t0 + 10 * UPKEEP_EVERY_S;
+        assert!(b.upkeep_due(t0));
+        assert!(b.upkeep_at(t0).unwrap() <= t0);
+    }
+
+    #[test]
     fn clock_settings_cycle_and_persist() {
         let mut a = app();
         a.screen = Screen::ClockSettings { cursor: 0 };
@@ -1340,7 +1411,7 @@ mod tests {
         press(&mut a, Event::Select);
         assert_eq!(a.state.time.zone, "Asia/Riyadh");
         assert_eq!(a.tz().offset_at(0).0, 3 * 3600);
-        let back = crate::app::Persisted::from_text(&a.state.to_text());
+        let back = Persisted::from_text(&a.state.to_text());
         assert_eq!(back.time, a.state.time);
         assert_eq!(back.settings, a.state.settings);
         // The face uses it: 2026-10-31 00:00 UTC is 03:00 in Makkah.

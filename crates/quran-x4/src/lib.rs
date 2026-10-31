@@ -392,6 +392,20 @@ pub struct Reader {
     manifest: Option<midad_ota::Manifest>,
     /// SHA-256 and byte count of an install download in progress.
     hasher: Option<(midad_ota::Hasher, u64)>,
+    /// Fingerprints of pack.idx and midad.cfg, for `midad_wake_key`.
+    pack_hash: u64,
+    cfg_hash: u64,
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a, 64 bit: a cheap fingerprint, not a security hash.
+fn fnv64(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 static mut LAST_ERROR: [u8; 128] = [0; 128];
@@ -462,6 +476,8 @@ impl Reader {
             .unwrap_or_default();
         let pack_version = PackIndex::parse(&idx_bytes).map(|i| i.version()).unwrap_or(0);
         let cache_kib = cfg.get_u32("cache_kib", 3072);
+        let pack_hash = fnv64(FNV_OFFSET, &idx_bytes);
+        let cfg_hash = fnv64(FNV_OFFSET, cfg.text.as_bytes());
         Ok(Reader {
             idx_bytes,
             pages_len,
@@ -485,6 +501,8 @@ impl Reader {
             pack_version,
             manifest: None,
             hasher: None,
+            pack_hash,
+            cfg_hash,
         })
     }
 
@@ -987,6 +1005,33 @@ pub unsafe extern "C" fn midad_save(r: *mut Reader) {
             reader.save_state();
         }
     }
+}
+
+/// A fingerprint of everything the reading page depends on: the page and
+/// its view, the look settings, the bookmark ribbon, the pack, midad.cfg
+/// and this build. A frame the platform kept under the same key (across a
+/// sleep or a restart) is the frame `midad_render` would draw now, so it
+/// can go on the panel before anything is rendered. 0 off the page.
+///
+/// # Safety
+/// `r` must come from `midad_open`.
+#[no_mangle]
+pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
+    let Some(reader) = r.as_ref() else { return 0 };
+    if reader.app.screen != Screen::Reading {
+        return 0;
+    }
+    let k = Reader::key(&reader.app);
+    let s = &reader.app.state.settings;
+    let mut h = fnv64(FNV_OFFSET, &k.page.to_le_bytes());
+    let looks = [k.view as u8, k.sideways, k.third, k.onebit as u8, k.frame, k.ink, s.mode as u8, s.reflow_em_px, reader.app.is_bookmarked() as u8, reader.gray as u8];
+    h = fnv64(h, &looks);
+    h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
+    h = fnv64(h, &reader.pack_hash.to_le_bytes());
+    h = fnv64(h, &reader.cfg_hash.to_le_bytes());
+    h = fnv64(h, midad_ota::VERSION.as_bytes());
+    h = fnv64(h, &midad_ota::BUILD.to_le_bytes());
+    h.max(1)
 }
 
 /// 1 while the page is on screen (not a menu or list).
