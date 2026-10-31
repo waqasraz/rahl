@@ -505,15 +505,16 @@ pub unsafe extern "C" fn midad_clock_minute(blob: *const u8, len: usize, utc_old
     let rot = Rotation::from_code(rotation);
     let (pw, ph) = rot.panel_size(w, h);
     let n = stride(pw) * ph;
+    let mut c = Canvas::new(w, h);
     for (t, out) in [(utc_old, old_base), (utc_new, new_base)] {
         let face = clock::face_at(t, &b.tz, &b.prefs, None, Some(b.page));
-        let mut c = Canvas::new(w, h);
+        // Only the time box is drawn and converted (as `clock::planes`
+        // would, black and white): this runs on every minute's wake.
         clock::draw_time(&mut c, &a, &face, &l);
-        // Thresholded exactly as `clock::planes` does inside the box.
-        let p = clock::planes(&c, &l);
+        let bits = clock::time_bits(&c, &l);
         let out = core::slice::from_raw_parts_mut(out, n);
         out.fill(0);
-        rotate_set(&p.base, w, h, rot, out);
+        rotate_set(&bits, w, h, rot, out);
     }
     0
 }
