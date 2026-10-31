@@ -12,7 +12,11 @@ crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pa
 crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
 crates/quran-kobo    Kobo kiosk frontend (framebuffer, e-ink refresh, touch); see docs/kobo.md
 crates/quran-x4      Xteink X4 family frontend as a C static library (no_std); see docs/x4.md
+crates/midad-ota     signed update manifests (Ed25519), build identity, `midad-release` signing tool
+crates/midad-net     HTTPS (pure-Rust TLS), SNTP and the update server's API for the Kobo and the simulator
 firmware/            PlatformIO project: FreeInk SDK (submodule) + C++ glue around quran-x4
+server/              the update server (Rust, on Railway); see server/README.md
+.github/workflows    CI: tests and builds on every pull request; on main, signs and publishes the builds
 deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
 deploy/x4            flash.py (backup / install / restore over USB), make_sd.py (card layout)
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
@@ -22,6 +26,7 @@ docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint)
 docs/kobo.md         building, installing and restoring the Kobo kiosk
 docs/x4.md           building, installing (without bricking) and restoring on the Xteink X4 family
 docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
+docs/ota.md          Wi-Fi, the clock and over-the-air updates: releases, keys, server, devices
 ```
 
 ## Build a pack and verify it
@@ -35,6 +40,7 @@ cargo run --release -p quran-build -- dump-shaping --pages 1-3
 uv run --with uharfbuzz tools/verify_hb.py out/shaping.json data
 python3 tools/check_text.py data                             # text vs Tanzil (letters + harakat)
 cargo run --release -p quran-build -- audit --pack out/pack_all   # needs a full pack
+cargo run --release -p quran-build -- clock-assets                # the sleep clock's type (committed)
 ```
 
 `--pages all` builds all 604 pages (one 50–170 KB font per page is downloaded
@@ -100,6 +106,24 @@ differences.
 (thresholded) and `pNNN_sheet.png` (both side by side), plus `ayahs_NNN.png`
 sheets of the Mode B reflow.
 
+## Clock, Wi-Fi and updates
+
+The sleep screen can show a clock instead of a hadith (Menu → Clock &
+sleep): the time inside a pointed arch on a tiled wall of eight-pointed
+stars, the day in Arabic and English, the Hijri date (Umm al-Qura, with a
+±2 day correction) in Arabic and English, the Gregorian date and a dhikr
+for the day. Its type is shaped on the PC from Amiri and Aref Ruqaa (SIL
+OFL) by `quran-build clock-assets` and embedded in the firmware
+(`crates/quran-core/assets/clock.bin`), so the X4 redraws it once a minute
+without the card. `cargo run -p quran-sim --example clock_preview` renders
+it for the X4 and the Kobo.
+
+Wi-Fi is switched on only to set the clock and to fetch updates (Menu →
+Wi-Fi & updates; also once a day as the device goes to sleep). Every merge
+to `main` is tested, built, signed and published by CI; the readers check
+the signature, the build and the pack version before they install
+anything. docs/ota.md has the details, including the first install over USB.
+
 ## Simulator
 
 ```sh
@@ -125,6 +149,7 @@ bitmap cache.
 | G | toggle 16-gray / 1-bit |
 | H | cycle full / top half / bottom half |
 | S | save `out/sim_shotN.png` |
+| Z | sleep (clock or hadith); any key wakes |
 
 Mouse: left third of the page turns forward, right third back, the middle
 opens the menu; drag horizontally to swipe; tap list rows and keypad keys.

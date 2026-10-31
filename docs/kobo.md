@@ -194,13 +194,33 @@ install again with `out/kobo/full/` and copy the pack back.
   `.kobo/KoboRoot.tgz` (during any USB session) and unplug. The official
   package restores everything.
 
-## Not done yet
+## Wi-Fi, clock and updates
 
-- Over-the-air updates: the reader could fetch `KoboRoot.tgz` and a new pack
-  from a small server (Railway) over Wi-Fi and drop them in place for the
-  next reboot. The device side needs the Wi-Fi module and `wpa_supplicant`
-  from the stock firmware brought up from `start.sh`; parked until the USB
-  path has proven stable.
+Menu → Wi-Fi & updates joins a network (scan, password on the keyboard),
+sets the clock, checks for and installs updates; Menu → Clock & sleep picks
+the sleep screen (hadith or clock), 12/24-hour time, digits, the time zone
+and a Hijri correction. docs/ota.md has the whole picture; Kobo specifics
+(`crates/quran-kobo/src/net.rs`, findings from Kobo's 3.19 firmware and
+KOReader):
+
+- Wi-Fi: `insmod /drivers/$PLATFORM/wifi/sdio_wifi_pwr.ko`, then the
+  `dhd` driver, `wlarm_le up`, the stock `wpa_supplicant` (0.7.1, `-D
+  wext`) on a private config driven through its control socket, `udhcpc`
+  with Kobo's script (then `dhcpcd`); afterwards everything is undone and
+  the modules removed: suspending with the driver loaded can hang the
+  kernel. The network is saved in `.adds/midad/wifi.txt`.
+- The clock: set by NTP (or the update server's clock), written to the
+  RTC with `RTC_SET_TIME`. While the clock shows, each suspend arms the RTC
+  for the next minute (`RTC_WKALM_SET` against the RTC's own time: the
+  Mini's MSP430 counts the alarm down in 16 bits; only `RTC_AIE_OFF`
+  disarms it). On the alarm's wake the system clock is re-read from the
+  RTC, the time box is redrawn with the fast two-level waveform (the whole
+  face with GC16 on the hour), and the device suspends again; the power key
+  press the kernel reports at every resume is not taken for the user's. When
+  suspend fails or no alarm can be set, the reader dozes and redraws on
+  the minute instead. The log gets a line an hour while the clock runs.
+- Updates: the signed `KoboRoot.tgz` is downloaded to `.kobo/` and the
+  reader exits with code 12, so the launcher reboots and rcS installs it.
 
 ## Panel specifics handled
 
