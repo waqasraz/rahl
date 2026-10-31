@@ -1,0 +1,10 @@
+clock.bin holds glyph outlines and pre-shaped strings taken from these fonts
+by `quran-build clock-assets` (crates/quran-build/src/clock.rs); only the
+glyphs the sleep clock draws are kept, and the outlines are unchanged.
+
+- Amiri Regular and Amiri Bold, Copyright 2010-2022 The Amiri Project
+  Authors (https://github.com/aliftype/amiri). SIL Open Font License 1.1:
+  OFL-Amiri.txt.
+- Aref Ruqaa Bold, Copyright 2015-2020 The Aref Ruqaa Project Authors
+  (https://github.com/alif-type/aref-ruqaa), with Reserved Font Name
+  EURM10 (not used here). SIL Open Font License 1.1: OFL-ArefRuqaa.txt.

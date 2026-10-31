@@ -15,8 +15,9 @@ crate-type = ["staticlib", "rlib"]
 # Host builds and tests: the platform calls (`x4_*`) are backed by std::fs
 # and the standard allocator. Device builds use `--no-default-features`.
 default = ["std"]
-std = ["quran-pack/std", "quran-core/std"]
+std = ["quran-pack/std", "quran-core/std", "midad-ota/std"]
 
 [dependencies]
 quran-pack = { workspace = true }
 quran-core = { workspace = true }
+midad-ota = { workspace = true }

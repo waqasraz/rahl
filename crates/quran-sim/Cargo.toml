@@ -9,6 +9,8 @@ description = "Desktop simulator: 480×800 window running quran-core on a render
 [dependencies]
 quran-pack = { workspace = true, features = ["std"] }
 quran-core = { workspace = true, features = ["std"] }
+midad-ota = { workspace = true, features = ["std"] }
+midad-net = { workspace = true }
 ttf-parser = { workspace = true, features = ["std"] }
 anyhow = { workspace = true }
 clap = { workspace = true }

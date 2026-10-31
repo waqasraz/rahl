@@ -3,7 +3,7 @@
 ## 1. Goal
 
 A personal, offline Quran reader whose **only job is correct, crisp, fast rendering of the Quran**.
-No accounts, network, analytics or extras.
+No accounts, analytics or extras; the network is used only to set the clock and fetch firmware updates.
 
 - **Device:** Xteink X4 Pro (ESP32-S3, 8 MB PSRAM, 4.3" 480×800 E Ink at 219 ppi,
   touchscreen + page buttons, warm/cool front light, microSD, 1100 mAh). Firmware is unlocked
@@ -64,7 +64,11 @@ No accounts, network, analytics or extras.
   full-refresh interval, page-turn direction.
 - Deep sleep after inactivity; wake on button; current page stays on screen while asleep.
 
-Out of scope for now: audio, translations, tafsir, search, tajweed colours, Wi-Fi/Bluetooth.
+- Sleep screen: a hadith or a clock (local time, Hijri and Gregorian dates).
+- Wi-Fi only on demand, for two things: setting the clock and signed
+  over-the-air firmware updates published by CI (docs/ota.md).
+
+Out of scope for now: audio, translations, tafsir, search, tajweed colours, Bluetooth.
 
 ## 6. Components
 

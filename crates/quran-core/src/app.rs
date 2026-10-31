@@ -2,7 +2,20 @@
 //! screens (go to page / surah / juz, bookmarks), settings and their
 //! persistence. The simulator and the firmware both drive this with
 //! [`Event`]s and call [`App::render`] to draw the current screen.
+//!
+//! The clock, Wi-Fi and update screens live in `screens`; work that needs
+//! the network goes to the platform as a [`Request`] (see `net`).
 
+mod keyboard;
+pub mod net;
+mod screens;
+
+pub use keyboard::{Keyboard, Purpose as KeyboardPurpose};
+pub use net::{parse_networks, Network, Reply, Request, UpdateInfo, WifiConfig};
+pub use screens::{Confirm, UPKEEP_EVERY_S, UPKEEP_RETRY_S, ZONE_AUTO};
+use screens::Origin;
+
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -41,6 +54,15 @@ pub enum Mode {
     Reflow,
 }
 
+/// What the panel shows while the device sleeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SleepScreen {
+    /// A hadith card from the pack.
+    Hadith,
+    /// The clock (time, Hijri and Gregorian dates), kept current.
+    Clock,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
     pub mode: Mode,
@@ -61,6 +83,15 @@ pub struct Settings {
     pub frame: Frame,
     /// Stroke weight on the panel.
     pub ink: Ink,
+    pub sleep_screen: SleepScreen,
+    /// 24-hour clock; else 12-hour with AM / PM.
+    pub clock_24h: bool,
+    /// Arabic-Indic digits for the clock's time.
+    pub arabic_digits: bool,
+    /// Days added to the calculated Hijri date, -2..=2 (local moon sighting).
+    pub hijri_adjust: i8,
+    /// Install updates found by the daily check without asking.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -79,6 +110,50 @@ impl Default for Settings {
             // A bare page, as quran-ios shows its 1441 pages.
             frame: Frame::Off,
             ink: Ink::Dark,
+            sleep_screen: SleepScreen::Hadith,
+            clock_24h: false,
+            arabic_digits: false,
+            hijri_adjust: 0,
+            auto_update: false,
+        }
+    }
+}
+
+/// Time keeping and update state that must survive restarts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimeState {
+    /// [`ZONE_AUTO`] (the update server's guess from the device's address)
+    /// or the IANA id of a zone in `tzdb`.
+    pub zone: String,
+    /// The POSIX TZ rule in effect ("" = UTC).
+    pub posix: String,
+    /// The zone the server last named (shown with "auto").
+    pub auto_zone: String,
+    /// Unix seconds of the last time the clock was set from the internet.
+    pub last_sync: i64,
+    /// Unix seconds of the last update check.
+    pub last_check: i64,
+    /// Unix seconds the last automatic upkeep started (worked or not), so
+    /// one that fails is not retried at once (see `App::upkeep_due`).
+    pub last_try: i64,
+    /// A newer release the last check found (build, version, notes).
+    pub update_build: u32,
+    pub update_version: String,
+    pub update_notes: String,
+}
+
+impl Default for TimeState {
+    fn default() -> Self {
+        TimeState {
+            zone: String::from(ZONE_AUTO),
+            posix: String::new(),
+            auto_zone: String::new(),
+            last_sync: 0,
+            last_check: 0,
+            last_try: 0,
+            update_build: 0,
+            update_version: String::new(),
+            update_notes: String::new(),
         }
     }
 }
@@ -89,11 +164,12 @@ pub struct Persisted {
     pub page: u16,
     pub bookmarks: Vec<u16>,
     pub settings: Settings,
+    pub time: TimeState,
 }
 
 impl Default for Persisted {
     fn default() -> Self {
-        Persisted { page: 1, bookmarks: Vec::new(), settings: Settings::default() }
+        Persisted { page: 1, bookmarks: Vec::new(), settings: Settings::default(), time: TimeState::default() }
     }
 }
 
@@ -120,6 +196,21 @@ impl Persisted {
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
         let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
+        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock" });
+        let _ = writeln!(out, "clock_24h={}", s.clock_24h as u8);
+        let _ = writeln!(out, "arabic_digits={}", s.arabic_digits as u8);
+        let _ = writeln!(out, "hijri_adjust={}", s.hijri_adjust);
+        let _ = writeln!(out, "auto_update={}", s.auto_update as u8);
+        let t = &self.time;
+        let _ = writeln!(out, "zone={}", t.zone);
+        let _ = writeln!(out, "posix={}", t.posix);
+        let _ = writeln!(out, "auto_zone={}", t.auto_zone);
+        let _ = writeln!(out, "last_sync={}", t.last_sync);
+        let _ = writeln!(out, "last_check={}", t.last_check);
+        let _ = writeln!(out, "last_try={}", t.last_try);
+        let _ = writeln!(out, "update_build={}", t.update_build);
+        let _ = writeln!(out, "update_version={}", t.update_version);
+        let _ = writeln!(out, "update_notes={}", t.update_notes.replace(['\n', '\r'], " "));
         out
     }
 
@@ -150,6 +241,20 @@ impl Persisted {
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
                 "frame" => p.settings.frame = match v { "ornate" => Frame::Ornate, "plain" => Frame::Plain, _ => Frame::Off },
                 "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
+                "sleep_screen" => p.settings.sleep_screen = if v == "clock" { SleepScreen::Clock } else { SleepScreen::Hadith },
+                "clock_24h" => p.settings.clock_24h = num == Some(1),
+                "arabic_digits" => p.settings.arabic_digits = num == Some(1),
+                "hijri_adjust" => p.settings.hijri_adjust = v.parse::<i8>().map(|n| n.clamp(-2, 2)).unwrap_or(0),
+                "auto_update" => p.settings.auto_update = num == Some(1),
+                "zone" => p.time.zone = if v == ZONE_AUTO || crate::tzdb::find(v).is_some() { String::from(v) } else { String::from(ZONE_AUTO) },
+                "posix" => p.time.posix = if crate::time::Tz::parse(v).is_some() { String::from(v) } else { String::new() },
+                "auto_zone" => p.time.auto_zone = String::from(v),
+                "last_sync" => p.time.last_sync = v.parse().unwrap_or(0),
+                "last_check" => p.time.last_check = v.parse().unwrap_or(0),
+                "last_try" => p.time.last_try = v.parse().unwrap_or(0),
+                "update_build" => p.time.update_build = v.parse().unwrap_or(0),
+                "update_version" => p.time.update_version = String::from(v),
+                "update_notes" => p.time.update_notes = String::from(v),
                 _ => {}
             }
         }
@@ -199,9 +304,47 @@ pub enum Screen {
     JuzList { cursor: u16 },
     Bookmarks { cursor: u16 },
     Settings { cursor: u8 },
+    /// Sleep screen, clock format, time zone, Hijri correction.
+    ClockSettings { cursor: u8 },
+    /// "Automatic", then the zones of `tzdb`.
+    Zones { cursor: u16 },
+    /// Wi-Fi & updates.
+    Network { cursor: u8 },
+    /// Networks in range, then "Other network…" and "Scan again".
+    WifiList { networks: Vec<Network>, cursor: u16 },
+    Keyboard(Keyboard),
+    /// The platform is doing `request`; `progress` = (done, total) bytes.
+    Working { request: Request, progress: Option<(u64, u64)> },
+    /// A result; any input goes to `back`.
+    Notice { title: String, lines: Vec<String>, back: Box<Screen> },
+    /// A question with Cancel and an action button.
+    Confirm { title: String, lines: Vec<String>, action: Confirm, back: Box<Screen> },
+    /// The sleep clock, full screen, until any input.
+    ClockPreview,
 }
 
-const MENU_ITEMS: [&str; 6] = ["Go to page", "Surah", "Juz", "Bookmarks", "Settings", "Toggle bookmark"];
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MenuId {
+    GoTo,
+    Surah,
+    Juz,
+    Bookmarks,
+    Settings,
+    Clock,
+    Network,
+    Bookmark,
+}
+
+const MENU_ALL: [(MenuId, &str); 8] = [
+    (MenuId::GoTo, "Go to page"),
+    (MenuId::Surah, "Surah"),
+    (MenuId::Juz, "Juz"),
+    (MenuId::Bookmarks, "Bookmarks"),
+    (MenuId::Settings, "Settings"),
+    (MenuId::Clock, "Clock & sleep"),
+    (MenuId::Network, "Wi-Fi & updates"),
+    (MenuId::Bookmark, "Toggle bookmark"),
+];
 /// What the device can do; settings that need a missing capability are not
 /// shown (a setting that does nothing is worse than no setting).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -212,12 +355,21 @@ pub struct Caps {
     pub reflow: bool,
     /// The frontend can show a sideways screen (see [`Sideways`]).
     pub sideways: bool,
+    /// Wi-Fi for setting the clock and fetching updates.
+    pub wifi: bool,
+    /// A clock that keeps time through sleep (an RTC), for the sleep clock.
+    pub clock: bool,
+    /// Installing an update replaces the stock firmware kept in the other
+    /// app slot (X4): the confirmation says so.
+    pub stock_slot: bool,
+    /// No touch screen: show the keyboard's cursor.
+    pub buttons_only: bool,
 }
 
 impl Default for Caps {
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
-        Caps { frontlight: true, reflow: false, sideways: false }
+        Caps { frontlight: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false }
     }
 }
 
@@ -252,6 +404,7 @@ const UI_ZOOM: u32 = 3;
 const ROWS: u16 = 14;
 const SIDEWAYS_ROWS: u16 = 9;
 
+#[derive(Clone)]
 pub struct App {
     pub state: Persisted,
     pub screen: Screen,
@@ -259,11 +412,53 @@ pub struct App {
     /// Layout config template (margins, frame…); `view` is applied on top.
     pub cfg: LayoutConfig,
     pub caps: Caps,
+    /// The saved Wi-Fi network (`wifi.txt`).
+    pub wifi: WifiConfig,
+    /// `wifi` changed since it was last written.
+    pub wifi_dirty: bool,
+    /// A network being joined, saved once the join succeeds.
+    pending_wifi: Option<WifiConfig>,
+    /// Unix seconds now, when the device's clock is set; the platform
+    /// keeps it current.
+    pub now: Option<i64>,
+    /// Battery charge in percent, when the platform knows it.
+    pub battery: Option<u8>,
+    /// This firmware: version and build (shown on Wi-Fi & updates).
+    pub firmware: (&'static str, u32),
+    request: Option<Request>,
+    origin: Origin,
 }
 
 impl App {
     pub fn new(state: Persisted) -> Self {
-        App { state, screen: Screen::Reading, turns_since_full: 0, cfg: LayoutConfig::x4_full(), caps: Caps::default() }
+        App {
+            state,
+            screen: Screen::Reading,
+            turns_since_full: 0,
+            cfg: LayoutConfig::x4_full(),
+            caps: Caps::default(),
+            wifi: WifiConfig::default(),
+            wifi_dirty: false,
+            pending_wifi: None,
+            now: None,
+            battery: None,
+            firmware: ("dev", 0),
+            request: None,
+            origin: Origin::Screen,
+        }
+    }
+
+    /// The menu this device shows.
+    fn menu(&self) -> Vec<(MenuId, &'static str)> {
+        MENU_ALL
+            .iter()
+            .copied()
+            .filter(|(id, _)| match id {
+                MenuId::Clock => self.caps.clock,
+                MenuId::Network => self.caps.wifi,
+                _ => true,
+            })
+            .collect()
     }
 
     /// The settings this device shows, in order.
@@ -466,6 +661,9 @@ impl App {
     }
 
     pub fn handle(&mut self, ev: Event, idx: &PackIndex<'_>) -> Action {
+        if let Some(a) = self.handle_extra(ev) {
+            return a;
+        }
         let screen = self.screen.clone();
         match screen {
             Screen::Reading => match ev {
@@ -500,16 +698,18 @@ impl App {
             },
             Screen::Menu { cursor } => match ev {
                 Event::Up | Event::Prev => {
-                    self.screen = Screen::Menu { cursor: (cursor + MENU_ITEMS.len() as u8 - 1) % MENU_ITEMS.len() as u8 };
+                    let n = self.menu().len() as u8;
+                    self.screen = Screen::Menu { cursor: (cursor + n - 1) % n };
                     Action::Redraw { full: false }
                 }
                 Event::Down | Event::Next => {
-                    self.screen = Screen::Menu { cursor: (cursor + 1) % MENU_ITEMS.len() as u8 };
+                    let n = self.menu().len() as u8;
+                    self.screen = Screen::Menu { cursor: (cursor + 1) % n };
                     Action::Redraw { full: false }
                 }
                 Event::Tap { y, .. } => {
                     let row = self.row_at(y);
-                    if row < MENU_ITEMS.len() as u16 {
+                    if row < self.menu().len() as u16 {
                         self.screen = Screen::Menu { cursor: row as u8 };
                         self.activate_menu(row as u8, idx)
                     } else {
@@ -605,6 +805,8 @@ impl App {
                 Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
                 _ => Action::None,
             },
+            // Handled by handle_extra above.
+            _ => Action::None,
         }
     }
 
@@ -692,24 +894,26 @@ impl App {
     }
 
     fn activate_menu(&mut self, item: u8, idx: &PackIndex<'_>) -> Action {
-        match item {
-            0 => self.screen = Screen::GoToPage { digits: String::new() },
-            1 => {
+        let Some(&(id, _)) = self.menu().get(item as usize) else { return Action::None };
+        match id {
+            MenuId::GoTo => self.screen = Screen::GoToPage { digits: String::new() },
+            MenuId::Surah => {
                 // Start the cursor on the surah containing the current page.
                 let cur = (1..=idx.surah_count()).rev().find(|&s| idx.surah(s).map(|r| r.first_page <= self.state.page).unwrap_or(false)).unwrap_or(1);
                 self.screen = Screen::SurahList { cursor: cur - 1 };
             }
-            2 => {
+            MenuId::Juz => {
                 let cur = (1..=idx.juz_count()).rev().find(|&j| idx.juz(j).map(|r| r.first_page != 0 && r.first_page <= self.state.page).unwrap_or(false)).unwrap_or(1);
                 self.screen = Screen::JuzList { cursor: cur - 1 };
             }
-            3 => self.screen = Screen::Bookmarks { cursor: 0 },
-            4 => self.screen = Screen::Settings { cursor: 0 },
-            5 => {
+            MenuId::Bookmarks => self.screen = Screen::Bookmarks { cursor: 0 },
+            MenuId::Settings => self.screen = Screen::Settings { cursor: 0 },
+            MenuId::Clock => self.screen = Screen::ClockSettings { cursor: 0 },
+            MenuId::Network => self.screen = Screen::Network { cursor: 0 },
+            MenuId::Bookmark => {
                 self.screen = Screen::Reading;
                 return self.toggle_bookmark();
             }
-            _ => {}
         }
         Action::Redraw { full: false }
     }
@@ -805,6 +1009,9 @@ impl App {
         cache: &mut GlyphCache,
     ) -> Result<(), LayoutError> {
         canvas.clear();
+        if self.render_extra(fonts, canvas, cache) {
+            return Ok(());
+        }
         match &self.screen {
             Screen::Reading => {
                 let cfg = self.layout_config();
@@ -860,14 +1067,20 @@ impl App {
             Screen::Menu { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Menu");
-                for (i, label) in MENU_ITEMS.iter().enumerate() {
+                for (i, (id, label)) in self.menu().into_iter().enumerate() {
                     ui.row(i as u16, i as u8 == *cursor);
-                    let label: String = if i == 5 {
-                        String::from(if self.is_bookmarked() { "Remove bookmark" } else { "Add bookmark" })
-                    } else {
-                        String::from(*label)
+                    let label: &str = match id {
+                        MenuId::Bookmark => {
+                            if self.is_bookmarked() {
+                                "Remove bookmark"
+                            } else {
+                                "Add bookmark"
+                            }
+                        }
+                        _ => label,
                     };
-                    ui.label_row(i as u16, &label, None);
+                    let value = (id == MenuId::Network && self.known_update().is_some()).then_some("update!");
+                    ui.label_row(i as u16, label, value);
                 }
             }
             Screen::GoToPage { digits } => {
@@ -975,6 +1188,16 @@ impl App {
                     }
                 }
             }
+            // Drawn by render_extra above.
+            Screen::ClockSettings { .. }
+            | Screen::Zones { .. }
+            | Screen::Network { .. }
+            | Screen::WifiList { .. }
+            | Screen::Keyboard(_)
+            | Screen::Working { .. }
+            | Screen::Notice { .. }
+            | Screen::Confirm { .. }
+            | Screen::ClockPreview => {}
         }
         Ok(())
     }
@@ -1137,10 +1360,23 @@ impl<'a> Ui<'a> {
     fn title(&mut self, text: &str) {
         let cx = self.cfg.width as i32 / 2;
         let y = (self.top - self.row_h * 0.85) as i32;
-        crate::uifont::draw_text_centered(self.canvas, text, cx, y, UI_ZOOM, 255);
         // Tapping anywhere in this band goes back (touch-only devices).
         let small = UI_ZOOM - 1;
-        crate::uifont::draw_text(self.canvas, "< BACK", self.cfg.margin_left as i32 + 14, y + (7 * (UI_ZOOM - small)) as i32 / 2, small, 200);
+        let back_x = self.cfg.margin_left as i32 + 14;
+        crate::uifont::draw_text(self.canvas, "< BACK", back_x, y + (7 * (UI_ZOOM - small)) as i32 / 2, small, 200);
+        // Centred, unless that runs into "< BACK": then centred in the room
+        // to its right, and smaller if it still does not fit.
+        let left = back_x + crate::uifont::text_width("< BACK", small) as i32 + 12;
+        let right = (self.cfg.width - self.cfg.margin_right) as i32 - 8;
+        let tw = crate::uifont::text_width(text, UI_ZOOM) as i32;
+        if cx - tw / 2 >= left {
+            crate::uifont::draw_text_centered(self.canvas, text, cx, y, UI_ZOOM, 255);
+        } else if tw <= right - left {
+            crate::uifont::draw_text_centered(self.canvas, text, (left + right) / 2, y, UI_ZOOM, 255);
+        } else {
+            let ty = y + (7 * (UI_ZOOM - small)) as i32 / 2;
+            crate::uifont::draw_text_centered(self.canvas, text, (left + right) / 2, ty, small, 255);
+        }
         self.canvas.fill_rect(self.cfg.margin_left as i32, (self.top - 2.0) as i32, (self.cfg.width - self.cfg.margin_left - self.cfg.margin_right) as i32, 2, 255);
     }
 

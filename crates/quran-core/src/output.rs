@@ -254,6 +254,15 @@ impl Planes {
         Planes { width, height, base, lsb: alloc::vec![0u8; stride * height], msb: alloc::vec![0u8; stride * height] }
     }
 
+    /// Planes showing `tones` (one per pixel, row by row).
+    pub fn from_tones(width: usize, height: usize, tones: &[Tone]) -> Planes {
+        let mut p = Planes::white(width, height);
+        for (i, &t) in tones.iter().enumerate().take(width * height) {
+            p.set(i % width, i / width, t);
+        }
+        p
+    }
+
     /// Give a pixel that is still white its tone.
     #[inline]
     fn set(&mut self, x: usize, y: usize, tone: Tone) {

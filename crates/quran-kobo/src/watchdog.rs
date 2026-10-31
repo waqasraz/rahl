@@ -60,11 +60,28 @@ pub enum Phase {
     Sync,
     /// Running an external command (dmesg, find).
     Exec,
+    /// One step of Wi-Fi or network work (a driver load, a DHCP lease, a
+    /// request, a chunk of a download). Has its own, longer budget.
+    Net,
 }
+
+/// The budget of a network step. The longest is setting the clock: three
+/// NTP servers (DNS and a 3 s wait each), then HTTPS to the update server
+/// for the time zone (DNS, a 20 s connect and 20 s reads), about two
+/// minutes on a network that answers nothing.
+const NET_BUDGET: Duration = Duration::from_secs(180);
 
 impl Phase {
     fn armed(self) -> bool {
         !matches!(self, Phase::Idle | Phase::Suspend | Phase::Usb)
+    }
+
+    /// How long an armed step may last.
+    fn budget(self, base: Duration) -> Duration {
+        match self {
+            Phase::Net => base.max(NET_BUDGET),
+            _ => base,
+        }
     }
 
     pub fn name(self) -> &'static str {
@@ -83,6 +100,7 @@ impl Phase {
             Phase::State => "state write",
             Phase::Sync => "sync",
             Phase::Exec => "exec",
+            Phase::Net => "network",
         }
     }
 
@@ -230,11 +248,12 @@ pub fn start(hooks: Hooks) {
             let (phase, detail, since) = current();
             let for_ = since.elapsed();
             if phase.armed() {
-                if for_ > budget {
+                let limit = phase.budget(budget);
+                if for_ > limit {
                     on_fire(Fired { phase, detail, for_, cpu: None });
                     return;
                 }
-                if for_ > budget / 4 && warned != Some((phase, detail, since)) {
+                if for_ > limit / 4 && warned != Some((phase, detail, since)) {
                     warned = Some((phase, detail, since));
                     on_slow(&Fired { phase, detail, for_, cpu: None });
                 }

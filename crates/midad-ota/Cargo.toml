@@ -1,0 +1,23 @@
+[package]
+name = "midad-ota"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Signed update manifests for Midad firmware: format, Ed25519 verification, build identity (no_std + alloc), and the release signing tool"
+
+[features]
+default = []
+std = []
+# The `midad-release` tool CI uses to sign manifests.
+cli = ["std", "dep:clap"]
+
+[dependencies]
+ed25519-compact = { version = "2.6", default-features = false, features = ["opt_size"] }
+sha2 = { version = "0.10", default-features = false }
+clap = { workspace = true, optional = true }
+
+[[bin]]
+name = "midad-release"
+path = "src/bin/midad-release.rs"
+required-features = ["cli"]
