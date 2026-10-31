@@ -584,6 +584,50 @@ pub unsafe extern "C" fn midad_clock_minute(blob: *const u8, len: usize, utc_old
     0
 }
 
+/// The panel rectangle the minute's refresh drives: the time box turned
+/// like the frame, widened to whole bytes along the panel's rows (the
+/// controllers address columns eight at a time). Only this window is
+/// refreshed, so the rest of the face (its grays included) is left exactly
+/// as the full refresh drew it; the layout keeps everything but the time
+/// out of it (tested below).
+pub(crate) fn clock_window(l: &Layout, rot: Rotation) -> (u16, u16, u16, u16) {
+    let (w, h) = (l.width as i32, l.height as i32);
+    let t = l.time;
+    let (x0, y0) = (t.x.max(0), t.y.max(0));
+    let (x1, y1) = ((t.x + t.w).min(w), (t.y + t.h).min(h));
+    // Panel x range [px0, px1), y range [py0, py1); see rotate.rs.
+    let (px0, px1, py0, py1) = match rot {
+        Rotation::Cw => (y0, y1, w - x1, w - x0),
+        Rotation::Ccw => (h - y1, h - y0, x0, x1),
+        Rotation::Half => (w - x1, w - x0, h - y1, h - y0),
+        Rotation::None => (x0, x1, y0, y1),
+    };
+    let (pw, _) = rot.panel_size(w as usize, h as usize);
+    let ax0 = px0 / 8 * 8;
+    let ax1 = ((px1 + 7) / 8 * 8).min(pw as i32);
+    (ax0 as u16, py0 as u16, (ax1 - ax0).max(0) as u16, (py1 - py0).max(0) as u16)
+}
+
+/// `clock_window` for a blob: x, y, w, h in panel pixels. Returns 0, or -1
+/// on a bad blob.
+///
+/// # Safety
+/// `blob` holds `len` bytes; the four outputs are valid.
+#[no_mangle]
+pub unsafe extern "C" fn midad_clock_window(blob: *const u8, len: usize, rotation: i32, x: *mut u16, y: *mut u16, w: *mut u16, h: *mut u16) -> i32 {
+    if blob.is_null() || x.is_null() || y.is_null() || w.is_null() || h.is_null() {
+        return -1;
+    }
+    let Some(b) = parse_blob(core::slice::from_raw_parts(blob, len)) else { return -1 };
+    let l = Layout::new(b.width, b.height, b.insets);
+    let (wx, wy, ww, wh) = clock_window(&l, Rotation::from_code(rotation));
+    *x = wx;
+    *y = wy;
+    *w = ww;
+    *h = wh;
+    0
+}
+
 /// 1 when moving the clock from `utc_old` to `utc_new` needs the whole face
 /// redrawn (a full refresh): the local date changed (the day name and both
 /// dates), or the local hour turned (a clean refresh against ghosting once
@@ -608,6 +652,68 @@ pub unsafe extern "C" fn midad_clock_needs_full(blob: *const u8, len: usize, utc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The minute refresh drives only `clock_window`: anything else of the
+    /// face inside it (the window is wider than the box, to whole bytes)
+    /// would be driven to white each minute and fade away.
+    #[test]
+    fn minute_window_holds_only_the_time() {
+        let a = clock::assets::embedded().expect("clock.bin");
+        let face = |h24: bool, arabic_digits: bool, battery: Option<u8>| clock::Face {
+            hour: 23,
+            minute: 58,
+            weekday: 3,
+            day: 30,
+            month: 9,
+            year: 2026,
+            hijri_day: 18,
+            hijri_month: 4,
+            hijri_year: 1448,
+            h24,
+            arabic_digits,
+            battery,
+            page: Some(604),
+        };
+        for insets in [
+            Insets { top: 10, right: 8, bottom: 4, left: 8 },
+            Insets { top: 9, right: 7, bottom: 3, left: 7 },
+            Insets { top: 0, right: 0, bottom: 0, left: 0 },
+            Insets { top: 24, right: 20, bottom: 16, left: 20 },
+            Insets { top: 60, right: 60, bottom: 60, left: 60 },
+        ] {
+            let l = Layout::new(480, 800, insets);
+            let t = l.time;
+            for f in [face(false, false, Some(80)), face(true, true, None), face(false, true, Some(5))] {
+                let mut c = Canvas::new(480, 800);
+                clock::draw(&mut c, &a, &f, &l);
+                for rot in [Rotation::Cw, Rotation::Ccw] {
+                    let (wx, wy, ww, wh) = clock_window(&l, rot);
+                    assert!(wx % 8 == 0 && ww % 8 == 0 && ww > 0 && wh > 0, "{insets:?} {rot:?}: {wx},{wy} {ww}x{wh}");
+                    let (pw, ph) = rot.panel_size(480, 800);
+                    assert!(wx as usize + ww as usize <= pw && wy as usize + wh as usize <= ph);
+                    for py in wy as i32..(wy + wh) as i32 {
+                        for px in wx as i32..(wx + ww) as i32 {
+                            // Back to portrait (the inverse of rotate.rs).
+                            let (x, y) = match rot {
+                                Rotation::Cw => (479 - py, px),
+                                _ => (py, 799 - px),
+                            };
+                            let in_box = x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h;
+                            assert!(in_box || c.get(x as usize, y as usize) == 0, "{insets:?} {rot:?}: face ink at {x},{y} in the window, outside the box {t:?}");
+                        }
+                    }
+                    // And the window holds the whole box.
+                    for (x, y) in [(t.x, t.y), (t.x + t.w - 1, t.y + t.h - 1)] {
+                        let (px, py) = match rot {
+                            Rotation::Cw => (y, 479 - x),
+                            _ => (799 - y, x),
+                        };
+                        assert!(px >= wx as i32 && px < (wx + ww) as i32 && py >= wy as i32 && py < (wy + wh) as i32, "{rot:?}: box corner {x},{y} outside the window");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn blob_round_trip_and_minute_frames() {
