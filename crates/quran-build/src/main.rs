@@ -7,10 +7,12 @@
 //! quran-build hadith --out out/pack --previews out/hadith     # sleep-screen cards
 //! quran-build dump-shaping --pages 1-3 --out out/shaping.json   # for tools/verify_hb.py
 //! quran-build audit  --pack out/pack_all --out out/audit       # completeness + rendering checks
+//! quran-build clock-assets                    # the sleep clock's type → crates/quran-core/assets/clock.bin
 //! ```
 
 mod audit;
 mod build;
+mod clock;
 mod data;
 mod dump;
 mod fetch;
@@ -93,6 +95,12 @@ enum Cmd {
         #[arg(long, default_value_t = 800)]
         height: u16,
     },
+    /// Shape the sleep clock's strings and keep the glyphs they use
+    /// (committed as crates/quran-core/assets/clock.bin).
+    ClockAssets {
+        #[arg(long, default_value = "crates/quran-core/assets/clock.bin")]
+        out: PathBuf,
+    },
     /// Dump rustybuzz shaping results as JSON for `tools/verify_hb.py`.
     DumpShaping {
         #[arg(long, default_value = "1-3")]
@@ -113,6 +121,7 @@ fn main() -> Result<()> {
         }
         Cmd::Audit { pack, out, onebit_threshold } => audit::run(&cli.data, &pack, &out, onebit_threshold),
         Cmd::Hadith { out, previews, max, width, height } => hadith::run(&cli.data, &out, previews.as_deref(), max, width, height),
+        Cmd::ClockAssets { out } => clock::run(&cli.data, &out),
         Cmd::DumpShaping { pages, out } => dump::run(&cli.data, &parse_pages(&pages)?, &out),
     }
 }
