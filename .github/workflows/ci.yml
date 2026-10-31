@@ -25,6 +25,10 @@ concurrency:
   # A newer push to a pull request replaces the run; main runs to the end.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The token can only read; no step pushes or comments.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -36,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Build identity
         run: tools/ci_identity.sh >> "$GITHUB_ENV"
@@ -83,6 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
           submodules: recursive
       - name: Build identity
@@ -137,6 +143,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
     # One release at a time, in merge order.
     concurrency:
       group: publish
@@ -144,6 +153,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
       - name: Build identity
         run: tools/ci_identity.sh >> "$GITHUB_ENV"
