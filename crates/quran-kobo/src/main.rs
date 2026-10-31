@@ -1037,7 +1037,9 @@ impl Online {
             Request::SyncTime => {
                 let (ms, source, st) = midad_net::sync_time(self.client()?, zone_auto).map_err(|e| format!("Could not reach a time server: {e}"))?;
                 log.line(&format!("clock: {ms} ms from {source:?}, zone {:?}", st.as_ref().and_then(|s| s.tz.clone())));
-                net::set_clock(log, ms);
+                if !net::set_clock(log, ms) {
+                    return Err("The clock chip did not take the time; try again.".into());
+                }
                 let zone = st.and_then(|s| Some((s.tz?, s.posix?)));
                 Done::Reply(Reply::Time { utc: ms / 1000, zone })
             }
