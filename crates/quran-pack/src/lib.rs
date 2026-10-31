@@ -543,6 +543,11 @@ impl<'a> PackIndex<'a> {
         Ok(idx)
     }
 
+    /// The pack format version (`MIN_VERSION..=VERSION`); an update names
+    /// the versions it reads, so a device checks this before installing.
+    pub fn version(&self) -> u16 {
+        u16_at(self.data, 4)
+    }
     pub fn page_count(&self) -> u16 {
         self.h.page_count
     }
