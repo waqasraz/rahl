@@ -37,7 +37,8 @@
 // USB PHY selection registers: the OTG stack (USB drive mode) takes the
 // internal PHY, and the choice lives in the RTC domain, so it survives
 // esp_restart. See usbPhyToSerialJtag().
-#include <soc/gpio_reg.h>
+#include <hal/gpio_ll.h>
+#include <soc/gpio_struct.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
 
@@ -146,8 +147,9 @@ static uint32_t watchLevel = 0;
 static void IRAM_ATTR onPowerKey() {
   // A press holds the line for tens of milliseconds; a glitch from a pin
   // being set up elsewhere is over by the time this runs.
-  const uint32_t in = watchPin < 32 ? REG_READ(GPIO_IN_REG) : REG_READ(GPIO_IN1_REG);
-  if (((in >> (watchPin & 31)) & 1) == watchLevel) powerKeyPressed = true;
+  if (static_cast<uint32_t>(gpio_ll_get_level(&GPIO, static_cast<gpio_num_t>(watchPin))) == watchLevel) {
+    powerKeyPressed = true;
+  }
 }
 
 static bool powerKeyDown() {
@@ -604,6 +606,9 @@ static int doRequest(int req, bool background) {
       }
       if (!background) messageLocked("UPDATE INSTALLED", "Restarting into the new version.", nullptr);
       delay(300);
+      // Woken while it installed (the upkeep runs behind the sleep screen):
+      // the new build comes up on the page rather than back to sleep.
+      if (background && wakeRequested()) ota::wakeAfterInstall();
       esp_restart();
     }
     default:
@@ -869,14 +874,19 @@ static void goToSleep(const char* why, bool keyAsked) {
   int64_t drawn = clockNow();
   int kind = showSleepScreen(drawn);
   if (keyAsked) {
-    // Up now: from here a press wakes it (a key held this long is stuck).
+    // Up now, and for 50 ms on end (a release bounces, and each bounce
+    // reads as a press): from here a press wakes it. A key down for ten
+    // seconds is stuck.
     const uint32_t t = millis();
-    bool held = false;
-    while (powerKeyDown() && millis() - t < 10000) {
-      held = true;
-      delay(10);
+    uint32_t up = t;
+    while (millis() - t < 10000) {
+      if (powerKeyDown()) {
+        up = millis();
+      } else if (millis() - up >= 50) {
+        break;
+      }
+      delay(5);
     }
-    if (held) delay(50);  // the contact settles: its bounce is not a press
     watchPowerKey(true);
   }
   {
@@ -935,6 +945,9 @@ static void goToSleep(const char* why, bool keyAsked) {
          static_cast<long long>(st.upkeepAt == INT64_MAX ? -1 : st.upkeepAt - now));
   } else {
     rtcclock::clear();
+    // Nothing to wake for: no timer either (one may be left armed by a
+    // sleep that was called off at the last moment).
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   }
   midad_log_flush(true);
   // The last moment the reader can simply carry on.
@@ -963,6 +976,7 @@ static void goToSleep(const char* why, bool keyAsked) {
 static void backToPage() {
   watchPowerKey(false);
   rtcclock::clear();
+  esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   usbPromptSince = 0;  // a USB prompt that was up is gone with the sleep screen
   applyFrontlight();
   if (!showWakeFrame()) redraw(true);
@@ -1238,6 +1252,9 @@ void setup() {
   }
   // A build installed over the air counts its boots until it draws a screen.
   ota::bootCheck(&sleepAfterInstall);
+  // One installed during sleep goes back to sleep: a press from here on
+  // brings the page up instead.
+  if (sleepAfterInstall) watchPowerKey(true);
   {
     char server[160];
     midad_cfg_str("update_server", nullptr, server, sizeof server);

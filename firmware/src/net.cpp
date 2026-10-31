@@ -253,6 +253,11 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
   // The body is read off the stream here, so the framing is ours to undo.
   static const char* kHeaders[] = {"Transfer-Encoding"};
   http.collectHeaders(kHeaders, 1);
+  if (cancelled()) {
+    setWhy(why, whyCap, "Cancelled.");
+    http.end();
+    return -1;
+  }
   const int code = http.GET();
   if (code <= 0) {
     setWhy(why, whyCap, "Could not reach the update server (%s).", http.errorToString(code).c_str());
@@ -277,6 +282,10 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
   // refuses (`why` set).
   auto pass = [&](size_t want) -> long {
     for (;;) {
+      if (cancelled()) {
+        setWhy(why, whyCap, "Cancelled.");
+        return -1;
+      }
       if (!waitData(stream, lastData)) {
         if (!stream->connected() && !stream->available()) return 0;
         setWhy(why, whyCap, "The download stalled.");
