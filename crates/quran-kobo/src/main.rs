@@ -1341,22 +1341,21 @@ fn start_watchdog(cfg: &Config, log: &Log) {
     let (log_path, t0) = log.path_and_start();
     let fb_path = cfg.get("fb", "/dev/fb0");
     let budget = Duration::from_secs(cfg.get_u32("watchdog_s", DEFAULT_WATCHDOG_S).max(5) as u64);
-    let slow_log = log_path.clone();
     // With log=0 the watchdog's lines go to stderr only, like the rest.
-    let card = log.enabled();
+    let log_path = log.enabled().then_some(log_path);
+    let slow_log = log_path.clone();
     watchdog::start(watchdog::Hooks {
         budget,
         // The developer log hears of every step over half a second.
         slow_after: log.dev().then(|| Duration::from_millis(500)),
         heartbeat: Some(PathBuf::from(HEARTBEAT)),
         on_slow: Box::new(move |f| {
-            // The watchdog thread never touches the card itself.
+            // The watchdog thread never writes anything itself: stderr may
+            // be a file on the card too.
             let (p, msg) = (slow_log.clone(), format!("watchdog: slow: {}", f.describe()));
-            if !card {
-                eprintln!("[{:9.3}] {msg}", t0.elapsed().as_secs_f64());
-                return;
-            }
-            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || sys::append_line(&p, t0, &msg));
+            let _ = std::thread::Builder::new()
+                .stack_size(32 * 1024)
+                .spawn(move || sys::append_line(p.as_deref(), t0, &msg));
         }),
         on_fire: Box::new(move |f| {
             // The log line and the sync run on a thread of their own: if
@@ -1365,11 +1364,7 @@ fn start_watchdog(cfg: &Config, log: &Log) {
             let msg = format!("watchdog: main thread {}; restarting", f.describe());
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-                if card {
-                    sys::append_line(&log_path, t0, &msg);
-                } else {
-                    eprintln!("[{:9.3}] {msg}", t0.elapsed().as_secs_f64());
-                }
+                sys::append_line(log_path.as_deref(), t0, &msg);
                 unsafe { libc::sync() };
                 let _ = tx.send(());
             });

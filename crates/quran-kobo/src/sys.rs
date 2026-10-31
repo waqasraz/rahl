@@ -162,12 +162,13 @@ impl Log {
     }
 }
 
-/// Append one line in the log's format from any thread. Used by the
-/// watchdog, which must not touch the main thread's phase.
-pub fn append_line(path: &Path, t0: Instant, msg: &str) {
+/// One line in the log's format from any thread: to stderr, and to the
+/// card when `path` is given (`log=1`). Used by the watchdog, which must not
+/// touch the main thread's phase. Write errors are ignored (no panic).
+pub fn append_line(path: Option<&Path>, t0: Instant, msg: &str) {
     let t = t0.elapsed().as_secs_f64();
-    eprintln!("[{t:9.3}] {msg}");
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+    let _ = writeln!(io::stderr(), "[{t:9.3}] {msg}");
+    if let Some(Ok(mut f)) = path.map(|p| OpenOptions::new().create(true).append(true).open(p)) {
         let _ = writeln!(f, "[{t:9.3}] {msg}");
     }
 }
