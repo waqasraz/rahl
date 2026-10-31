@@ -3,8 +3,8 @@
 The readers use Wi-Fi for two things only: to set the clock (for the sleep
 screen's clock) and to fetch firmware updates. The radio is off the rest of
 the time: it comes on when the user asks for something on the Wi-Fi &
-updates screen, and for a minute a day (the "upkeep") while the device goes
-to sleep.
+updates screen, and for a few seconds once a day (the "upkeep") while the
+device sleeps.
 
 ```
  merge to main ─▶ GitHub Actions ─────────────────────────▶ update server (Railway)
@@ -129,13 +129,17 @@ after a restart it fetches and checks the manifest again first).
 X4 whose other slot still holds the stock firmware: that first update is
 always confirmed by hand, since it replaces stock.
 
-The daily upkeep runs when the device goes to sleep and the clock was last
-set 20 hours ago or more: join, set the clock (NTP; the server's clock when
-UDP is blocked), check for updates, maybe install, Wi-Fi off. The sleep
-screen goes up first and does not change for it, except when the clock was
-not set before: the card shows during the upkeep and the clock face
-replaces it once the time is known. An upkeep that fails is not retried
-before the next sleep.
+The daily upkeep: join, set the clock (NTP; the server's clock when UDP is
+blocked), check for updates, maybe install, Wi-Fi off. It runs when the
+device goes to sleep and the clock was last set 20 hours ago or more, and
+on the X4 also from a timer wake a day after the clock was last set (so a
+reader left asleep keeps its clock). The sleep screen goes up first and
+does not change for it, except when the clock was not set before: the card
+shows during the upkeep and the clock face replaces it once the time is
+known. A press of the power key (the Kobo's switch) stops it at once and
+brings the page back. An upkeep that fails or is stopped (no network in
+reach, say) waits six hours before the next try (`last_try` in
+`state.txt`), so Wi-Fi does not come on at every sleep.
 
 ### X4
 

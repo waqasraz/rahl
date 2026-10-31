@@ -12,7 +12,7 @@ mod screens;
 
 pub use keyboard::{Keyboard, Purpose as KeyboardPurpose};
 pub use net::{parse_networks, Network, Reply, Request, UpdateInfo, WifiConfig};
-pub use screens::{Confirm, ZONE_AUTO};
+pub use screens::{Confirm, UPKEEP_EVERY_S, UPKEEP_RETRY_S, ZONE_AUTO};
 use screens::Origin;
 
 use alloc::boxed::Box;
@@ -133,6 +133,9 @@ pub struct TimeState {
     pub last_sync: i64,
     /// Unix seconds of the last update check.
     pub last_check: i64,
+    /// Unix seconds the last automatic upkeep started (worked or not), so
+    /// one that fails is not retried at once (see `App::upkeep_due`).
+    pub last_try: i64,
     /// A newer release the last check found (build, version, notes).
     pub update_build: u32,
     pub update_version: String,
@@ -147,6 +150,7 @@ impl Default for TimeState {
             auto_zone: String::new(),
             last_sync: 0,
             last_check: 0,
+            last_try: 0,
             update_build: 0,
             update_version: String::new(),
             update_notes: String::new(),
@@ -203,6 +207,7 @@ impl Persisted {
         let _ = writeln!(out, "auto_zone={}", t.auto_zone);
         let _ = writeln!(out, "last_sync={}", t.last_sync);
         let _ = writeln!(out, "last_check={}", t.last_check);
+        let _ = writeln!(out, "last_try={}", t.last_try);
         let _ = writeln!(out, "update_build={}", t.update_build);
         let _ = writeln!(out, "update_version={}", t.update_version);
         let _ = writeln!(out, "update_notes={}", t.update_notes.replace(['\n', '\r'], " "));
@@ -246,6 +251,7 @@ impl Persisted {
                 "auto_zone" => p.time.auto_zone = String::from(v),
                 "last_sync" => p.time.last_sync = v.parse().unwrap_or(0),
                 "last_check" => p.time.last_check = v.parse().unwrap_or(0),
+                "last_try" => p.time.last_try = v.parse().unwrap_or(0),
                 "update_build" => p.time.update_build = v.parse().unwrap_or(0),
                 "update_version" => p.time.update_version = String::from(v),
                 "update_notes" => p.time.update_notes = String::from(v),

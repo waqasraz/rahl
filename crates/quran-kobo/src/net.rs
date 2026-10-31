@@ -224,6 +224,9 @@ pub struct Wifi {
     joined: Option<String>,
 }
 
+/// Why a request stopped when `cancel` said so.
+pub const CANCELLED: &str = "Cancelled.";
+
 impl Wifi {
     pub fn from_env() -> Wifi {
         let get = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.to_string());
@@ -245,8 +248,10 @@ impl Wifi {
         format!("/drivers/{}/wifi/{}.ko", self.platform, name)
     }
 
-    /// Load the driver and start wpa_supplicant (no network yet).
-    pub fn up(&mut self, log: &Log) -> Result<(), String> {
+    /// Load the driver and start wpa_supplicant (no network yet). `cancel`
+    /// is asked between the steps (the daily upkeep stops when the reader
+    /// is woken): true ends it with "Cancelled.", and `down` undoes it.
+    pub fn up(&mut self, log: &Log, cancel: &mut dyn FnMut() -> bool) -> Result<(), String> {
         if self.ready {
             return Ok(());
         }
@@ -259,6 +264,9 @@ impl Wifi {
             run(log, "insmod", &[&self.driver("sdio_wifi_pwr")], Duration::from_secs(10)).map_err(|e| format!("Wi-Fi power driver: {e}"))?;
             std::thread::sleep(Duration::from_millis(250));
         }
+        if cancel() {
+            return Err(CANCELLED.into());
+        }
         if !module_loaded(&self.module) {
             let path = std::env::var("WIFI_MODULE_PATH").ok().filter(|p| Path::new(p).exists()).unwrap_or_else(|| self.driver(&self.module));
             run(log, "insmod", &[&path], Duration::from_secs(15)).map_err(|e| format!("Wi-Fi driver: {e}"))?;
@@ -270,6 +278,9 @@ impl Wifi {
         let dev = PathBuf::from(format!("/sys/class/net/{}", self.iface));
         let start = Instant::now();
         while !dev.exists() && start.elapsed() < Duration::from_secs(8) {
+            if cancel() {
+                return Err(CANCELLED.into());
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
         if !dev.exists() {
@@ -285,7 +296,7 @@ impl Wifi {
         run(log, "wpa_supplicant", &["-D", "wext", "-s", "-i", &self.iface, "-c", CONF, "-C", CTRL_DIR, "-B"], Duration::from_secs(10)).map_err(|e| format!("wpa_supplicant: {e}"))?;
         // Wait for its control socket.
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(6) {
+        while start.elapsed() < Duration::from_secs(6) && !cancel() {
             if Ctrl::open(&self.iface).and_then(|c| c.cmd("PING")).map(|r| r.starts_with("PONG")).unwrap_or(false) {
                 self.ready = true;
                 return Ok(());
@@ -296,7 +307,7 @@ impl Wifi {
     }
 
     pub fn scan(&mut self, log: &Log) -> Result<Vec<Network>, String> {
-        self.up(log)?;
+        self.up(log, &mut || false)?;
         let ctrl = Ctrl::open(&self.iface).map_err(|e| format!("Wi-Fi control: {e}"))?;
         let mut found = Vec::new();
         for attempt in 0..3 {
@@ -318,11 +329,12 @@ impl Wifi {
     }
 
     /// Join `w` and get an address. Errors are sentences for the user.
-    pub fn join(&mut self, log: &Log, w: &WifiConfig) -> Result<(), String> {
+    /// `cancel` as for [`Wifi::up`].
+    pub fn join(&mut self, log: &Log, w: &WifiConfig, cancel: &mut dyn FnMut() -> bool) -> Result<(), String> {
         if self.joined.as_deref() == Some(w.ssid.as_str()) {
             return Ok(());
         }
-        self.up(log)?;
+        self.up(log, cancel)?;
         write_conf(Some(w)).map_err(|e| format!("wpa config: {e}"))?;
         let ctrl = Ctrl::open(&self.iface).map_err(|e| format!("Wi-Fi control: {e}"))?;
         ctrl.cmd("RECONFIGURE").map_err(|e| format!("Wi-Fi control: {e}"))?;
@@ -330,6 +342,9 @@ impl Wifi {
         let mut last = String::new();
         loop {
             std::thread::sleep(Duration::from_millis(500));
+            if cancel() {
+                return Err(CANCELLED.into());
+            }
             let st = ctrl.status().unwrap_or_default();
             let state = st.lines().find_map(|l| l.strip_prefix("wpa_state=")).unwrap_or("").to_string();
             if state != last {
@@ -351,6 +366,9 @@ impl Wifi {
         // once it has one; Kobo's script (not busybox's default path) sets
         // the route and resolv.conf. dhcpcd, what nickel uses, if that fails.
         let script = ["/etc/udhcpc.d/default.script", "/usr/share/udhcpc/default.script"].into_iter().find(|p| Path::new(p).exists());
+        if cancel() {
+            return Err(CANCELLED.into());
+        }
         let mut args = vec!["-i", self.iface.as_str(), "-n", "-q", "-t", "5", "-T", "3"];
         if let Some(s) = script {
             args.extend(["-s", s]);

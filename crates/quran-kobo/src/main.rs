@@ -593,6 +593,43 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
     }
 }
 
+/// A reason to be awake that has arrived already (a power-switch press, a
+/// udev status line, a change of external power), without waiting and
+/// without a watchdog phase of its own: for checks between the steps of
+/// work done while the device looks asleep (the upkeep).
+fn wake_pending(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &mut Vec<String>, powered_before: Option<bool>) -> Wake {
+    let mut fds: Vec<libc::pollfd> = keys.iter().map(|k| libc::pollfd { fd: k.fd(), events: libc::POLLIN, revents: 0 }).collect();
+    let fifo_i = fds.len();
+    if let Some(f) = fifo.as_ref() {
+        fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
+    }
+    if poll(&mut fds, 0) > 0 {
+        let mut raw = Vec::new();
+        for (i, k) in keys.iter_mut().enumerate() {
+            // A dead descriptor (POLLERR alone) is left to the sleep loop.
+            if fds[i].revents & libc::POLLIN != 0 {
+                raw.clear();
+                k.read_events(&mut raw);
+                if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
+                    return Wake::Switch { after_ms: 0 };
+                }
+            }
+        }
+        if let Some(f) = fifo.as_mut() {
+            if fds[fifo_i].revents & libc::POLLIN != 0 {
+                f.read_lines(status_lines);
+                if !status_lines.is_empty() {
+                    return Wake::Status;
+                }
+            }
+        }
+    }
+    if sys::usb_powered() != powered_before {
+        return Wake::Power;
+    }
+    Wake::None
+}
+
 fn drain_inputs(keys: &mut [Device], touch: &mut Option<Touch>) {
     let mut raw = Vec::new();
     for k in keys.iter_mut() {
@@ -730,14 +767,24 @@ fn doze(
 
 /// Daily upkeep before sleeping: set the clock, check for an update and,
 /// when updates are automatic, stage it and reboot to install (the reader
-/// then goes straight back to sleep). Nothing shows on the panel.
-fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log) {
+/// then goes straight back to sleep). Nothing shows on the panel. `cancel`
+/// (the power switch, a cable) stops it between steps, Wi-Fi off; returns
+/// false when it did.
+fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log, cancel: &mut dyn FnMut() -> bool) -> bool {
     log.line("upkeep: setting the clock, checking for updates");
     reader.app.start_upkeep();
+    // The try, kept whatever comes of it: one that fails waits six hours.
+    reader.save_state(log);
+    let mut finished = true;
     while let Some(req) = reader.app.take_request() {
+        if cancel() {
+            while reader.app.take_request().is_some() {}
+            finished = false;
+            break;
+        }
         let target = reader.app.join_target().clone();
         let auto = reader.app.state.time.zone == quran_core::app::ZONE_AUTO;
-        match online.execute(req, &target, auto, log, &mut |_, _| {}) {
+        match online.execute(req, &target, auto, log, &mut |_, _| {}, &mut *cancel) {
             Done::Reply(r) => {
                 reader.app.now = net::now();
                 if reader.app.reply(r) == Action::Save {
@@ -754,8 +801,13 @@ fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log) {
             }
         }
     }
+    if !finished || cancel() {
+        log.line("upkeep: stopped, the reader is waking");
+        finished = false;
+    }
     online.wifi.down(log);
     reader.app.now = net::now();
+    finished
 }
 
 /// Show a card or the clock, suspend, and on wake-up put the page back.
@@ -778,6 +830,7 @@ fn sleep_cycle(
     online: &mut Online,
 ) {
     log.line(&format!("{why}: sleeping"));
+    let asleep_at = Instant::now();
     reader.save_state(log);
     fb.wait_previous();
     reader.app.now = net::now();
@@ -809,23 +862,42 @@ fn sleep_cycle(
             None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
         }
     }
+    let powered_before = sys::usb_powered();
+    // What ended the upkeep early: the switch (the user wants the page
+    // back), a cable or a charger. Then there is no suspend.
+    let mut woke = Wake::None;
     if due {
-        upkeep(reader, online, log);
-        match clock.as_mut() {
-            // The clock may have been corrected.
-            Some(c) => c.tick(&reader.app, fb, log),
-            // Or set for the first time: now the face can show.
-            None => clock = ClockSleep::start(&reader.app, fb, log),
+        let mut cancel = || {
+            if woke == Wake::None {
+                let w = wake_pending(keys, fifo, status_lines, powered_before);
+                // A press in the first two seconds is the slide that asked
+                // for sleep (its events can trail), as in the main loop.
+                if !(matches!(w, Wake::Switch { .. }) && asleep_at.elapsed() < Duration::from_secs(2)) {
+                    woke = w;
+                }
+            }
+            woke != Wake::None
+        };
+        if upkeep(reader, online, log, &mut cancel) {
+            match clock.as_mut() {
+                // The clock may have been corrected.
+                Some(c) => c.tick(&reader.app, fb, log),
+                // Or set for the first time: now the face can show.
+                None => clock = ClockSleep::start(&reader.app, fb, log),
+            }
         }
     }
     log.sync_if_dirty();
-    let powered_before = sys::usb_powered();
     let mut unexplained: u32 = 0;
     // Minute ticks since the last log line: every line is a write to the
     // card, so a clock that wakes 1440 times a day logs once an hour.
     let mut ticks: u32 = 0;
     let mut wifi_retried = false;
     loop {
+        if woke != Wake::None {
+            log.line(&format!("{woke:?} during the upkeep: awake again"));
+            break;
+        }
         // The switch, a USB cable and external power are honoured at every
         // stage: while the kernel winds down, right after a resume, and
         // while dozing between retries.
@@ -1023,13 +1095,13 @@ impl Online {
         self.client.as_ref().ok_or_else(|| "No update server is configured (update_server in midad.cfg).".to_string())
     }
 
-    fn run(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64)) -> Result<Done, String> {
+    fn run(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64), cancel: &mut dyn FnMut() -> bool) -> Result<Done, String> {
         let _phase = watchdog::enter(Phase::Net, 0);
         if req != Request::Scan {
             if !target.is_set() {
                 return Err("No Wi-Fi network is set up.".into());
             }
-            self.wifi.join(log, target)?;
+            self.wifi.join(log, target, cancel)?;
         }
         Ok(match req {
             Request::Scan => Done::Reply(Reply::Networks(self.wifi.scan(log)?)),
@@ -1060,8 +1132,8 @@ impl Online {
         })
     }
 
-    fn execute(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64)) -> Done {
-        match self.run(req, target, zone_auto, log, progress) {
+    fn execute(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64), cancel: &mut dyn FnMut() -> bool) -> Done {
+        match self.run(req, target, zone_auto, log, progress, cancel) {
             Ok(d) => d,
             Err(why) => {
                 log.line(&format!("{req:?} failed: {why}"));
@@ -1088,7 +1160,7 @@ fn serve_requests(reader: &mut Reader, fb: &mut Framebuffer, online: &mut Online
                     let _ = fb.refresh(false, waveform);
                 }
             };
-            online.execute(req, &target, auto, log, &mut progress)
+            online.execute(req, &target, auto, log, &mut progress, &mut || false)
         };
         match done {
             Done::Reply(r) => {

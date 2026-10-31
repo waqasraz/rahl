@@ -26,6 +26,12 @@ int64_t sntpTime(uint32_t timeoutMs);
 // The update server's base URL, e.g. "https://midad-ota-production.up.railway.app".
 void setServer(const char* base);
 
+// While set, joining, NTP and every transfer give up as soon as `cancel`
+// returns true ("Cancelled."): the daily upkeep stops when the reader is
+// woken. nullptr clears it.
+void setCancel(bool (*cancel)());
+bool cancelled();
+
 // GET a small resource from the update server into `buf` (NUL-terminated,
 // at most cap-1 bytes). Returns the HTTP status, or < 0 when the server
 // could not be reached (`why` says what happened).
