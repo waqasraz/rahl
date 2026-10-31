@@ -1040,17 +1040,25 @@ static void clockWake() {
       st.ticks = 0;
     } else if (midad_clock_minute(st.blob, st.blobLen, st.shown, minute, oldBase, planeBase, st.rotation) == 0) {
       // The controller's "previous frame" is the old time box and its "next"
-      // the new one, white elsewhere in both: a fast update drives only the
-      // digits that changed and leaves the rest of the face as it is.
-      // displayWindow, not displayBuffer: after a reset the SSD1677 driver
-      // turns the first displayBuffer into a non-differential clean (which
-      // would paint the whole face white), and skipInitialResync does not
-      // reach that flag; its window path always diffs. The UC controllers
-      // take their ordinary fast path here.
+      // the new one, white elsewhere in both, and only the time box's window
+      // is refreshed: the rest of the face, grays and all, is not driven at
+      // all. (A whole-panel fast update drives the pixels both frames hold
+      // as white toward white: on the UC8179 the face wore away a little
+      // each minute until only the time was left.) displayWindow, not
+      // displayBuffer: after a reset the SSD1677 driver turns the first
+      // displayBuffer into a non-differential clean, and skipInitialResync
+      // does not reach that flag; its window path always diffs.
+      uint16_t wx = 0, wy = 0, ww = 0, wh = 0;
+      if (midad_clock_window(st.blob, st.blobLen, st.rotation, &wx, &wy, &ww, &wh) != 0 || ww == 0 || wh == 0) {
+        wx = 0;
+        wy = 0;
+        ww = display.getDisplayWidth();
+        wh = display.getDisplayHeight();
+      }
       display.cleanupGrayscaleBuffers(oldBase);
       display.skipInitialResync();
       memcpy(display.getFrameBuffer(), planeBase, frameBytes());
-      display.displayWindow(0, 0, display.getDisplayWidth(), display.getDisplayHeight());
+      display.displayWindow(wx, wy, ww, wh);
       st.ticks++;
     }
     display.deepSleep();

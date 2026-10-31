@@ -123,6 +123,9 @@ int midad_sleep_screen(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* ms
 // memory, the whole face, or the two B/W frames of a minute change.
 size_t midad_clock_blob(midad_reader* r, uint8_t* out, size_t cap);
 int midad_clock_face(const uint8_t* blob, size_t len, int64_t utc, int battery, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
+// The panel rectangle a minute's update refreshes (the time box, turned,
+// widened to whole bytes along the columns). 0, or -1 on a bad blob.
+int midad_clock_window(const uint8_t* blob, size_t len, int rotation, uint16_t* x, uint16_t* y, uint16_t* w, uint16_t* h);
 int midad_clock_minute(const uint8_t* blob, size_t len, int64_t utc_old, int64_t utc_new, uint8_t* old_base, uint8_t* new_base, int rotation);
 // 1 when going from utc_old to utc_new needs the whole face (a new local day
 // or hour), 0 when the time box will do.
