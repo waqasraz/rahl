@@ -17,6 +17,12 @@
 //!   , / .                                          X4: tone-curve contrast −/+ 0.05
 //!   F                                              X4: flash the B/W base before the gray pass
 //!   D                                              X4: error diffusion / fixed band edges
+//!   Z                                              sleep (clock or "sleeping"); any key wakes
+//!
+//! Wi-Fi is simulated (a few made-up networks; any password but `wrong`
+//! joins), everything after it is real: the clock is set by NTP and the
+//! update server's /v1/time, and updates are checked and downloaded from
+//! the server (`--server`) and verified, but not installed.
 //! Mouse: tap zones (left third = forward, right third = back, middle = menu),
 //! list rows, keypad; drag horizontally to swipe. The window is square so a
 //! sideways screen (800×480) shows upright in it too.
@@ -28,7 +34,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
-use quran_core::app::{Action, App, Event, Persisted, Screen};
+use quran_core::app::{parse_networks, Action, App, Event, Persisted, Reply, Request, Screen, UpdateInfo, WifiConfig};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::output::{planes_by, to_1bit, to_gray, tones_to_lum, Ink, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{Canvas, GlyphCache};
@@ -92,6 +98,16 @@ struct Cli {
     /// the ring.
     #[arg(long)]
     font_markers: bool,
+    /// Update server for the time-zone guess and update checks.
+    #[arg(long, default_value = midad_net::DEFAULT_SERVER)]
+    server: String,
+    /// Device id the simulator checks updates for (default: kobo with
+    /// --kobo, else x4pro).
+    #[arg(long)]
+    update_device: Option<String>,
+    /// Start with the clock unset, as a device fresh from the box.
+    #[arg(long)]
+    clock_unset: bool,
 }
 
 /// How grayscale mode is shown on the desktop.
@@ -153,6 +169,22 @@ struct Sim {
     method: ToneMethod,
     /// B/W base of the last X4 render (shown briefly on page turns).
     last_base: Option<Vec<u8>>,
+    wifi_path: PathBuf,
+    net: SimNet,
+}
+
+/// The simulator's stand-in for the device's network side.
+struct SimNet {
+    client: midad_net::Client,
+    device: String,
+    /// The host clock counts as "set" once a sync succeeded (or from the start).
+    clock_set: bool,
+    /// The release the last check found.
+    manifest: Option<midad_ota::Manifest>,
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
 impl Sim {
@@ -217,9 +249,81 @@ impl Sim {
         Ok((lum, t0.elapsed().as_secs_f64() * 1e3))
     }
 
-    fn save_state(&self) {
+    fn save_state(&mut self) {
         if let Err(e) = fs::write(&self.state_path, self.app.state.to_text()) {
             eprintln!("could not save state: {e}");
+        }
+        if self.app.take_wifi_dirty() {
+            if let Err(e) = fs::write(&self.wifi_path, self.app.wifi.to_text()) {
+                eprintln!("could not save wifi.txt: {e}");
+            }
+        }
+    }
+
+    /// Do one request the app made; `progress` redraws while downloading.
+    fn execute(&mut self, req: Request, progress: &mut dyn FnMut(&mut Sim, u64, u64)) -> Reply {
+        match req {
+            Request::Scan => {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                Reply::Networks(parse_networks("-48\t1\tHome-5G\n-63\t0\tMasjid Guest\n-71\t1\tOffice\n-84\t1\tNeighbour\n"))
+            }
+            Request::Join => {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                if self.app.join_target().password == "wrong" {
+                    Reply::Failed("The network did not accept the password.".into())
+                } else {
+                    Reply::Joined
+                }
+            }
+            Request::SyncTime => match midad_net::sync_time(&self.net.client, true) {
+                Ok((ms, source, st)) => {
+                    eprintln!("clock: {ms} ms from {source:?}, zone {:?}", st.as_ref().and_then(|s| s.tz.clone()));
+                    self.net.clock_set = true;
+                    let zone = st.and_then(|s| Some((s.tz?, s.posix?)));
+                    Reply::Time { utc: ms / 1000, zone }
+                }
+                Err(e) => Reply::Failed(format!("Could not reach a time server: {e}")),
+            },
+            Request::CheckUpdate => match midad_net::latest(&self.net.client, &self.net.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, &[]) {
+                Ok(m) => {
+                    let pack = PackIndex::parse(&self.idx_bytes).map(|i| i.version()).unwrap_or(0);
+                    let info = match midad_ota::verdict(&m, &self.net.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, pack) {
+                        midad_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
+                        midad_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
+                        midad_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
+                        midad_ota::Verdict::Mismatch => return Reply::Failed("The server sent a release for another device.".into()),
+                    };
+                    self.net.manifest = Some(m);
+                    Reply::Update(info)
+                }
+                Err(e) => Reply::Failed(format!("{e}")),
+            },
+            Request::Install => {
+                let Some(m) = self.net.manifest.clone() else { return Reply::Failed("Check for updates first.".into()) };
+                let dir = PathBuf::from("out/sim_update");
+                let _ = fs::create_dir_all(&dir);
+                let mut data = Vec::new();
+                let mut last = Instant::now();
+                let client = self.net.client.clone();
+                let r = midad_net::download(&client, &m, |chunk| {
+                    data.extend_from_slice(chunk);
+                    Ok(())
+                }, |done, total| {
+                    if last.elapsed().as_millis() > 300 {
+                        last = Instant::now();
+                        progress(self, done, total);
+                    }
+                    true
+                });
+                match r {
+                    Ok(()) => {
+                        let path = dir.join(&m.file);
+                        let _ = fs::write(&path, &data);
+                        Reply::Failed(format!("Simulator: build {} downloaded and verified ({} KB, {}); not installed.", m.build, m.size / 1024, path.display()))
+                    }
+                    Err(e) => Reply::Failed(format!("{e}")),
+                }
+            }
         }
     }
 
@@ -257,8 +361,13 @@ impl Sim {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
         };
+        self.app.now = self.net.clock_set.then(now_unix);
         let action = self.app.handle(ev, &idx);
         self.skip_missing(before, third);
+        self.act(action)
+    }
+
+    fn act(&mut self, action: Action) -> bool {
         match action {
             Action::None => false,
             Action::Redraw { .. } => true,
@@ -267,6 +376,28 @@ impl Sim {
                 true
             }
         }
+    }
+
+    /// The sleep screen: the clock when chosen and set, else a notice.
+    fn sleep_screen(&mut self) -> Vec<u8> {
+        self.app.now = self.net.clock_set.then(now_unix);
+        let (w, h) = (self.app.cfg.width as usize, self.app.cfg.height as usize);
+        let mut c = Canvas::new(w, h);
+        if self.app.sleep_clock() {
+            if let (Some(a), Some(now)) = (quran_core::clock::assets::embedded(), self.app.now) {
+                let l = self.app.clock_layout();
+                quran_core::clock::draw(&mut c, &a, &self.app.clock_face(now, Some(82)), &l);
+                self.canvas = Canvas::new(w, h);
+                return if self.preview == Preview::Ideal || w == 600 {
+                    to_gray(&c, &ToneCurve::default(), 16)
+                } else {
+                    tones_to_lum(&quran_core::clock::planes(&c, &l).tones())
+                };
+            }
+        }
+        quran_core::uifont::draw_text_centered(&mut c, "SLEEPING (HADITH CARD)", w as i32 / 2, h as i32 / 2, 3, 255);
+        self.canvas = Canvas::new(w, h);
+        to_gray(&c, &ToneCurve::default(), 16)
     }
 }
 
@@ -305,6 +436,10 @@ fn main() -> Result<()> {
         state.settings.third = 0;
     }
     let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
+    let wifi_path = state_path.with_file_name("wifi.txt");
+    let wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
+    let device = cli.update_device.clone().unwrap_or_else(|| if cli.kobo { midad_ota::DEVICE_KOBO.into() } else { midad_ota::DEVICE_X4PRO.into() });
+    let client = midad_net::Client::new(&cli.server, &format!("midad-sim/{}", midad_ota::VERSION)).context("bad --server URL")?;
     let mut sim = Sim {
         idx_bytes,
         pages_bin,
@@ -321,10 +456,19 @@ fn main() -> Result<()> {
         bands: ToneBands::from_gray_start(cli.gray_start),
         method: if cli.x4_bands { ToneMethod::Bands } else { ToneMethod::Diffuse },
         last_base: None,
+        wifi_path,
+        net: SimNet { client, device, clock_set: !cli.clock_unset, manifest: None },
     };
+    sim.app.wifi = wifi;
+    sim.app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
+    sim.app.caps.wifi = true;
+    sim.app.caps.clock = true;
+    sim.app.battery = Some(82);
     if cli.kobo {
         sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
-        sim.app.caps = quran_core::app::Caps { frontlight: false, reflow: false, sideways: false };
+        sim.app.caps.frontlight = false;
+        sim.app.caps.reflow = false;
+        sim.app.caps.sideways = false;
     }
     if !cli.kobo {
         sim.app.caps.sideways = true;
@@ -354,7 +498,17 @@ fn main() -> Result<()> {
             ("juzs", Screen::JuzList { cursor: 0 }),
             ("bookmarks", Screen::Bookmarks { cursor: 1 }),
             ("settings", Screen::Settings { cursor: 2 }),
+            ("clock_settings", Screen::ClockSettings { cursor: 3 }),
+            ("zones", Screen::Zones { cursor: 0 }),
+            ("network", Screen::Network { cursor: 0 }),
+            ("wifi_list", Screen::WifiList { networks: parse_networks("-48\t1\tHome-5G\n-63\t0\tMasjid Guest\n-71\t1\tOffice\n-84\t1\tNeighbour\n"), cursor: 0 }),
+            ("keyboard", Screen::Keyboard(quran_core::app::Keyboard::new(quran_core::app::KeyboardPurpose::Password { ssid: "Home-5G".into() }, "salaam123".into()))),
+            ("working", Screen::Working { request: Request::Install, progress: Some((412_000, 1_253_000)) }),
+            ("notice", Screen::Notice { title: "Wi-Fi".into(), lines: vec!["Connected to Home-5G.".into(), "The clock is set: 10:42 PM, Friday 30 October.".into()], back: Box::new(Screen::Reading) }),
+            ("confirm", Screen::Confirm { title: "Install 0.2.61?".into(), lines: vec!["Wi-Fi updates and a clock on the sleep screen.".into(), "The reader downloads the update, checks its signature and restarts into it. Keep it charged.".into()], action: quran_core::app::Confirm::Install, back: Box::new(Screen::Reading) }),
+            ("clock_preview", Screen::ClockPreview),
         ];
+        sim.app.now = Some(now_unix());
         for (name, screen) in screens {
             sim.app.screen = screen;
             let (lum, ms) = sim.render()?;
@@ -438,8 +592,27 @@ fn main() -> Result<()> {
     let mut flash_base = true;
     // Only page turns flash the base (menus and tuning redraw directly).
     let mut page_turned = false;
+    // Asleep: the minute the sleep screen was drawn for.
+    let mut asleep: Option<i64> = None;
 
     while win.is_open() {
+        if let Some(minute) = asleep {
+            // Any key or click wakes; the clock is redrawn when the minute turns.
+            let woke = !win.get_keys_pressed(KeyRepeat::No).is_empty() || (win.get_mouse_down(MouseButton::Left) && !was_down);
+            was_down = win.get_mouse_down(MouseButton::Left);
+            if woke {
+                asleep = None;
+                dirty = true;
+            } else if now_unix() / 60 != minute {
+                let lum = sim.sleep_screen();
+                let (cw, ch) = (sim.app.cfg.width as usize, sim.app.cfg.height as usize);
+                blit(&mut frame, &lum, cw, ch);
+                asleep = Some(now_unix() / 60);
+            }
+            win.set_title("Midād — asleep (any key wakes)");
+            win.update_with_buffer(&frame, side, side)?;
+            continue;
+        }
         for k in win.get_keys_pressed(KeyRepeat::Yes) {
             let ev = match k {
                 Key::Left | Key::PageDown | Key::Space => Some(Event::Next),
@@ -513,6 +686,13 @@ fn main() -> Result<()> {
                     dirty = true;
                     None
                 }
+                Key::Z => {
+                    let lum = sim.sleep_screen();
+                    let (cw, ch) = (sim.app.cfg.width as usize, sim.app.cfg.height as usize);
+                    blit(&mut frame, &lum, cw, ch);
+                    asleep = Some(now_unix() / 60);
+                    None
+                }
                 Key::S => {
                     shots += 1;
                     let path = PathBuf::from(format!("out/sim_shot{shots}.png"));
@@ -558,6 +738,24 @@ fn main() -> Result<()> {
                 page_turned |= sim.app.page() != before;
             }
             _ => {}
+        }
+
+        // Work the app asked for: show its "working" screen, do it, answer.
+        if !dirty {
+            if let Some(req) = sim.app.take_request() {
+                let mut redraw = |sim: &mut Sim, done: u64, total: u64| {
+                    sim.app.reply(Reply::Progress { done, total });
+                    if let Ok((lum, _)) = sim.render() {
+                        let (cw, ch) = (sim.canvas.width, sim.canvas.height);
+                        blit(&mut frame, &lum, cw, ch);
+                        let _ = win.update_with_buffer(&frame, side, side);
+                    }
+                };
+                let reply = sim.execute(req, &mut redraw);
+                sim.app.now = sim.net.clock_set.then(now_unix);
+                let action = sim.app.reply(reply);
+                dirty |= sim.act(action) || true;
+            }
         }
 
         if dirty {

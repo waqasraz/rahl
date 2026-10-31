@@ -169,6 +169,143 @@ pub fn suspend_finish() {
     }
 }
 
+// The RTC (`pmic_rtc`: an MSP430 microcontroller behind the mc13892 driver
+// on the Mini). Facts from Kobo's 2.6.35 sources and KOReader's notes:
+// /dev/rtc0 opens one at a time (rcS's hwclock and pickel hold it briefly
+// at boot: retry on EBUSY); there is no sysfs `wakealarm`; the alarm is a
+// 16-bit countdown the driver computes against the RTC's own clock, so a
+// target is taken from the RTC's time, never more than 65535 s ahead and
+// never at or before "now" (that sleeps until the power switch); and only
+// RTC_AIE_OFF disarms it (`enabled = 0` is ignored).
+const RTC_DEV: &str = "/dev/rtc0";
+const RTC_RD_TIME: u32 = 0x8024_7009;
+const RTC_SET_TIME: u32 = 0x4024_700a;
+const RTC_WKALM_SET: u32 = 0x4028_700f;
+const RTC_AIE_OFF: u32 = 0x7002;
+/// NTX's `_IOR('p', 0x13, unsigned long)`: 1 when the alarm fired (and
+/// clears the latch).
+const RTC_WAKEUP_FLAG: u32 = 0x8004_7013;
+
+#[repr(C)]
+#[derive(Default)]
+struct RtcTime {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+}
+
+#[repr(C)]
+struct RtcWkalrm {
+    enabled: u8,
+    pending: u8,
+    time: RtcTime,
+}
+
+fn rtc_open() -> Option<File> {
+    for _ in 0..10 {
+        match OpenOptions::new().read(true).open(RTC_DEV) {
+            Ok(f) => return Some(f),
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn tm_of(t: i64) -> Option<RtcTime> {
+    let mut tm: libc::tm = unsafe { core::mem::zeroed() };
+    let tt = t as _;
+    if unsafe { libc::gmtime_r(&tt, &mut tm) }.is_null() {
+        return None;
+    }
+    Some(RtcTime { sec: tm.tm_sec, min: tm.tm_min, hour: tm.tm_hour, mday: tm.tm_mday, mon: tm.tm_mon, year: tm.tm_year, wday: tm.tm_wday, yday: tm.tm_yday, isdst: 0 })
+}
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The RTC's time (UTC), or None when it cannot be read.
+pub fn rtc_read() -> Option<i64> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let f = rtc_open()?;
+    let mut t = RtcTime::default();
+    if unsafe { libc::ioctl(f.as_raw_fd(), RTC_RD_TIME as _, &mut t) } != 0 {
+        return None;
+    }
+    let days = days_from_civil(t.year as i64 + 1900, t.mon as i64 + 1, t.mday as i64);
+    Some(days * 86_400 + t.hour as i64 * 3600 + t.min as i64 * 60 + t.sec as i64)
+}
+
+/// Write the RTC (UTC). False when it cannot be written.
+pub fn rtc_set(t: i64) -> bool {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let (Some(f), Some(tm)) = (rtc_open(), tm_of(t)) else { return false };
+    unsafe { libc::ioctl(f.as_raw_fd(), RTC_SET_TIME as _, &tm) == 0 }
+}
+
+/// Set the system clock from the RTC: after a resume the kernel's own
+/// restore leaves up to a second of error each time, which a minute clock
+/// woken 1440 times a day would accumulate.
+pub fn clock_from_rtc() -> Option<i64> {
+    let t = rtc_read()?;
+    let tv = libc::timeval { tv_sec: t as _, tv_usec: 0 };
+    unsafe { libc::settimeofday(&tv, core::ptr::null()) };
+    Some(t)
+}
+
+/// Arm the RTC to wake the device at the next minute boundary of the
+/// RTC's clock (the one after, when that is under three seconds away).
+/// Returns the target (RTC time), or None when the alarm could not be set.
+pub fn rtc_wake_next_minute(log: &Log) -> Option<i64> {
+    let now = rtc_read()?;
+    let mut target = (now / 60 + 1) * 60;
+    if target - now < 3 {
+        target += 60;
+    }
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let f = rtc_open()?;
+    let mut a = RtcWkalrm { enabled: 1, pending: 0, time: tm_of(target)? };
+    if unsafe { libc::ioctl(f.as_raw_fd(), RTC_WKALM_SET as _, &mut a) } != 0 {
+        log.line(&format!("rtc alarm: {}", io::Error::last_os_error()));
+        return None;
+    }
+    Some(target)
+}
+
+/// Disarm the wake-up alarm (and leave none behind to power the device on).
+pub fn rtc_wake_clear() {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    if let Some(f) = rtc_open() {
+        unsafe { libc::ioctl(f.as_raw_fd(), RTC_AIE_OFF as _, 0) };
+    }
+}
+
+/// True when the last wake was the RTC alarm (NTX's latch; reading clears
+/// it). None when the kernel lacks the call.
+pub fn rtc_woke_us() -> Option<bool> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let f = rtc_open()?;
+    let mut flag: libc::c_ulong = 0;
+    if unsafe { libc::ioctl(f.as_raw_fd(), RTC_WAKEUP_FLAG as _, &mut flag) } != 0 {
+        return None;
+    }
+    Some(flag != 0)
+}
+
 /// Last lines of the kernel log (what woke the device up is printed there
 /// on these kernels).
 pub fn dmesg_tail(n: usize) -> Vec<String> {
@@ -271,6 +408,18 @@ pub fn usb_powered() -> Option<bool> {
     seen.then_some(powered)
 }
 
+/// Battery charge in percent, from the first power supply that reports one.
+pub fn battery_percent() -> Option<u8> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let dir = fs::read_dir("/sys/class/power_supply").ok()?;
+    for e in dir.flatten() {
+        if let Some(v) = read_trimmed(&e.path().join("capacity")).and_then(|v| v.parse::<u32>().ok()) {
+            return Some(v.min(100) as u8);
+        }
+    }
+    None
+}
+
 /// Interrupt counts from `/proc/interrupts`: (irq and label, total). Taken
 /// before and after a suspend, the difference names the line that woke
 /// the device, which this kernel does not print.
@@ -352,7 +501,7 @@ pub fn diagnostics() -> Vec<String> {
     for (path, name) in input_devices() {
         out.push(format!("input {path}: {name}"));
     }
-    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status", "/dev/watchdog", "/proc/sysrq-trigger"] {
+    for f in ["/sys/power/state", "/sys/power/state-extended", "/tmp/nickel-hardware-status", "/dev/watchdog", "/proc/sysrq-trigger", RTC_DEV] {
         out.push(format!("{f}: {}", if Path::new(f).exists() { "present" } else { "missing" }));
     }
     // Where (if anywhere) this kernel exposes the touch-panel command knob.
@@ -364,6 +513,7 @@ pub fn diagnostics() -> Vec<String> {
         let found = String::from_utf8_lossy(&o.stdout).trim().replace('\n', ", ");
         out.push(format!("neocmd: {}", if found.is_empty() { "none".to_string() } else { found }));
     }
+    out.push(format!("rtc: {:?} (unix seconds, UTC)", rtc_read()));
     if let Ok(m) = fs::read_to_string("/proc/mounts") {
         for l in m.lines().filter(|l| l.contains("/mnt/onboard") || l.contains("mmcblk0p3")) {
             out.push(format!("mount: {l}"));

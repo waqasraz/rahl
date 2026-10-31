@@ -60,6 +60,9 @@ pub enum Phase {
     Sync,
     /// Running an external command (dmesg, find).
     Exec,
+    /// One step of Wi-Fi or network work (a driver load, a DHCP lease, a
+    /// request, a chunk of a download).
+    Net,
 }
 
 impl Phase {
@@ -83,6 +86,7 @@ impl Phase {
             Phase::State => "state write",
             Phase::Sync => "sync",
             Phase::Exec => "exec",
+            Phase::Net => "network",
         }
     }
 

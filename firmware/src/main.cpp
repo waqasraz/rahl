@@ -18,6 +18,14 @@
 //   power         release = sleep (ignored for 1.5 s after a wake)
 //   Right side key held at boot = USB drive without touching the card
 //
+// Wi-Fi is on only while the reader serves a request (joining a network,
+// setting the clock, checking for and installing an update; net.cpp) and
+// for the daily upkeep before sleeping. Asleep, the panel shows a hadith
+// or the clock; the clock is moved on by a timer wake once a minute that
+// never mounts the card or opens the reader (clockWake), and the BM8563 RTC
+// keeps the time (rtcclock.cpp). Updates go into the other app slot and
+// stay on trial until the new build draws its first screen (ota.cpp).
+//
 // Config keys read here (/midad/midad.cfg): rotate=1|2 (CW default),
 // idle_sleep_min=10, usb_auto_s=20, log=1, antialias=1, touch_mirror_x,
 // touch_mirror_y (0/1).
@@ -48,8 +56,14 @@ static void usbPhyToSerialJtag();  // defined above setup()
 #include <cstdlib>
 #include <cstring>
 
+#include <esp_ota_ops.h>
+#include <sys/time.h>
+
 #include "midad.h"
+#include "net.h"
+#include "ota.h"
 #include "panel.h"
+#include "rtcclock.h"
 
 #ifndef MIDAD_VERSION
 #define MIDAD_VERSION "dev"
@@ -58,6 +72,18 @@ static void usbPhyToSerialJtag();  // defined above setup()
 // The reader runs on the Arduino loop task; the renderer and ttf-parser
 // want more than the default 8 KB.
 SET_LOOP_TASK_STACK_SIZE(64 * 1024);
+
+// The Arduino core marks a freshly installed build valid as it starts;
+// returning true leaves that to ota::markHealthy(), once the build has
+// drawn a screen, so a build that cannot is rolled back (ota.cpp).
+extern "C" bool verifyRollbackLater() { return true; }
+
+// The id updates are fetched for (midad-ota device ids).
+#if FREEINK_DEVICE_X4CLASSIC
+static constexpr const char* kDeviceId = "x4c";
+#else
+static constexpr const char* kDeviceId = "x4pro";
+#endif
 
 static EInkDisplay display(0, 0, 0, 0, 0, 0);  // pins come from BoardConfig::ACTIVE
 static InputManager input;
@@ -94,6 +120,14 @@ struct Locked {
   Locked() { xSemaphoreTake(readerLock, portMAX_DELAY); }
   ~Locked() { xSemaphoreGive(readerLock); }
 };
+void reader_lock() { xSemaphoreTake(readerLock, portMAX_DELAY); }
+void reader_unlock() { xSemaphoreGive(readerLock); }
+
+// This boot is a timer wake for the daily upkeep: no page, no USB prompt;
+// set the clock, check for an update, sleep again.
+static bool upkeepWake = false;
+// The build was installed during sleep: go back to sleep once it works.
+static bool sleepAfterInstall = false;
 static uint32_t usbPromptSince = 0;  // 0 = no prompt showing
 
 static constexpr int PORTRAIT_W = 480;
@@ -292,6 +326,173 @@ static bool anyInput() {
   return false;
 }
 
+// ------------------------------------------------------------- clock, net
+
+// The system clock (set from the RTC at boot and from the network when it
+// syncs), or 0 while it was never set.
+static int64_t clockNow() {
+  const int64_t t = static_cast<int64_t>(time(nullptr));
+  return t >= midad_time_floor() - 86400 ? t : 0;
+}
+
+static int batteryPercent() {
+  uint16_t pct = 0;
+  return battery.readPercentageChecked(pct) ? static_cast<int>(pct) : -1;
+}
+
+// Tell the library the time (every second) and the battery (every minute).
+static void pushTime(bool withBattery) {
+  const int b = withBattery ? batteryPercent() : -2;
+  Locked lock;
+  midad_set_time(reader, clockNow());
+  if (b != -2) midad_set_battery(reader, b);
+}
+
+static bool usbPresent();
+static void redraw(bool full);
+
+// Download progress: the "updating" screen's bar, every few seconds (a
+// panel refresh costs about a second of the download).
+static void installProgress(size_t done, size_t total) {
+  static uint32_t last = 0;
+  if (millis() - last < 4000 && done < total) return;
+  last = millis();
+  int res;
+  {
+    Locked lock;
+    res = midad_reply_progress(reader, done, total);
+  }
+  if (res & MIDAD_RESULT_REDRAW) redraw(false);
+}
+
+// "key=value" lines of /v1/time.
+static void timeFields(char* body, int64_t* unix, char* tz, size_t tzCap, char* posix, size_t posixCap) {
+  for (char* line = strtok(body, "\n"); line; line = strtok(nullptr, "\n")) {
+    char* eq = strchr(line, '=');
+    if (!eq) continue;
+    *eq = 0;
+    const char* v = eq + 1;
+    if (!strcmp(line, "unix")) *unix = strtoll(v, nullptr, 10);
+    if (!strcmp(line, "tz")) snprintf(tz, tzCap, "%s", v);
+    if (!strcmp(line, "posix")) snprintf(posix, posixCap, "%s", v);
+  }
+}
+
+// Do one request and answer it; returns the answer's MIDAD_RESULT_* bits.
+// An installed update restarts the device and never returns.
+static int doRequest(int req, bool background) {
+  static char buf[4096];
+  char why[160] = {0};
+  char ssid[40] = {0}, pass[72] = {0};
+  int has;
+  {
+    Locked lock;
+    has = midad_wifi_target(reader, ssid, sizeof ssid, pass, sizeof pass);
+  }
+  auto fail = [](const char* w) {
+    Locked lock;
+    return midad_reply_failed(reader, w);
+  };
+  if (req == MIDAD_REQ_SCAN) {
+    if (net::scan(buf, sizeof buf) < 0) return fail("Wi-Fi could not look for networks.");
+    Locked lock;
+    return midad_reply_networks(reader, buf);
+  }
+  if (!has) return fail("No Wi-Fi network is set up.");
+  if (!net::join(ssid, pass, why, sizeof why)) return fail(why);
+  switch (req) {
+    case MIDAD_REQ_JOIN: {
+      Locked lock;
+      return midad_reply_joined(reader);
+    }
+    case MIDAD_REQ_SYNC: {
+      int64_t now = net::sntpTime(8000);
+      char tz[64] = {0}, posix[80] = {0};
+      int zoneAuto;
+      {
+        Locked lock;
+        zoneAuto = midad_zone_auto(reader);
+      }
+      // The server's clock when NTP is blocked; its time-zone guess when
+      // the zone is automatic.
+      if (zoneAuto || now == 0) {
+        size_t len = 0;
+        if (net::get("/v1/time", buf, sizeof buf, &len, why, sizeof why) == 200) {
+          int64_t unix = 0;
+          timeFields(buf, &unix, tz, sizeof tz, posix, sizeof posix);
+          if (now == 0 && unix >= midad_time_floor()) {
+            now = unix;
+            struct timeval tv = {static_cast<time_t>(now), 0};
+            settimeofday(&tv, nullptr);
+          }
+        }
+      }
+      if (now == 0) return fail("No time server answered.");
+      rtcclock::set(now);
+      Locked lock;
+      return midad_reply_time(reader, now, tz, posix);
+    }
+    case MIDAD_REQ_CHECK: {
+      char path[96];
+      snprintf(path, sizeof path, "/v1/manifest/%s/stable?build=%lu", kDeviceId,
+               static_cast<unsigned long>(midad_version(nullptr, 0)));
+      size_t len = 0;
+      const int code = net::get(path, buf, sizeof buf, &len, why, sizeof why);
+      if (code == 404) return fail("The update server has no release for this reader yet.");
+      if (code != 200) return fail(why);
+      Locked lock;
+      return midad_reply_manifest(reader, reinterpret_cast<const uint8_t*>(buf), len);
+    }
+    case MIDAD_REQ_INSTALL: {
+      const int pct = batteryPercent();
+      if (!usbPresent() && pct >= 0 && pct < 25) return fail("Charge the reader to 25% or more (or plug it in) first.");
+      if (!ota::install(reader, background ? nullptr : installProgress, background, why, sizeof why)) return fail(why);
+      net::off();
+      {
+        Locked lock;
+        midad_save(reader);
+      }
+      midad_log_flush(true);
+      if (!background) panel_message("UPDATE INSTALLED", "Restarting into the new version.", nullptr);
+      delay(300);
+      esp_restart();
+    }
+    default:
+      return 0;
+  }
+}
+
+// Serve the app's requests until none is left (joining leads to setting
+// the clock, the upkeep's clock to its update check), then switch Wi-Fi
+// off. Upkeep answers change no screen, so nothing is drawn for them.
+static void serveRequests(bool background) {
+  bool any = false;
+  for (;;) {
+    int req;
+    {
+      Locked lock;
+      req = midad_take_request(reader);
+    }
+    if (req == MIDAD_REQ_NONE) break;
+    any = true;
+    logf("request %d%s", req, background ? " (upkeep)" : "");
+    const int res = doRequest(req, background);
+    pushTime(false);
+    if (!background && (res & MIDAD_RESULT_REDRAW)) redraw((res & MIDAD_RESULT_FULL) != 0);
+  }
+  if (any) net::off();
+}
+
+// Daily upkeep: set the clock, check for an update (and install it when
+// updates are automatic), with Wi-Fi on for a minute at most.
+static void upkeep() {
+  {
+    Locked lock;
+    midad_start_upkeep(reader);
+  }
+  serveRequests(true);
+}
+
 // ------------------------------------------------------------------- power
 
 static bool usbPresent() {
@@ -321,24 +522,129 @@ static void applyFrontlight() {
 }
 
 static void goToSleep(const char* why) {
+  pushTime(true);
+  int due, wifiSet;
+  {
+    Locked lock;
+    due = midad_upkeep_due(reader);
+    char a[2], b[2];
+    wifiSet = midad_wifi_target(reader, a, sizeof a, b, sizeof b);
+  }
+  // A clock that was never set is set first, so the face can show;
+  // otherwise the sleep screen goes up at once and the daily upkeep runs
+  // behind it (the panel does not change for it).
+  const bool early = due && clockNow() == 0;
+  if (early) {
+    upkeep();
+    pushTime(true);
+  }
+  int kind;
+  // The minute the face is drawn for (the clock's wakes move on from it).
+  const int64_t drawn = clockNow();
+  {
+    Locked lock;
+    logf("sleep (%s), page %u", why, midad_page(reader));
+    midad_save(reader);
+    if (frontlight.present()) frontlight.off();
+    midad_set_time(reader, drawn);
+    // The clock or a hadith card while asleep; the page stays when there
+    // is neither.
+    kind = midad_sleep_screen(reader, planeBase, planeLsb, planeMsb, rotation);
+    if (kind < 0) {
+      // No card: leave the page on the panel, not whatever prompt was up.
+      const int k = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
+      if (k >= 0) kind = k;  // not the clock (no 4 bit)
+    }
+  }
+  if (kind >= 0) show(true, (kind & 3) == 0 && antialias);
+  const bool clock = kind >= 0 && (kind & 4) != 0;
+  if (due && !early) {
+    // The first minute's wake corrects the face if the time moved.
+    upkeep();
+    pushTime(true);
+  }
   xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the end: deep sleep follows
-  logf("sleep (%s), page %u", why, midad_page(reader));
-  midad_save(reader);
-  if (frontlight.present()) frontlight.off();
-  // A hadith card while asleep; the page stays when there are none.
-  const int kind = midad_sleep_card(reader, planeBase, planeLsb, planeMsb, rotation);
-  if (kind >= 0) {
-    show(true, kind == 0 && antialias);
+  // A build on trial has now drawn its screens: keep it.
+  ota::markHealthy();
+  const int64_t now = clockNow();
+  // What wakes the device besides the power key: the clock's next minute,
+  // or the next day's upkeep while a hadith shows.
+  rtcclock::State st{};
+  st.isClock = clock ? 1 : 0;
+  st.rotation = static_cast<uint8_t>(rotation);
+  st.gray = antialias && panelHasGray();
+  st.blobLen = static_cast<uint16_t>(midad_clock_blob(reader, st.blob, sizeof st.blob));
+  st.shown = drawn / 60 * 60;
+  st.upkeepAt = (wifiSet && now > 0) ? now + 24 * 3600 : INT64_MAX;
+  // The upkeep may have corrected the clock under the face: the first wake
+  // redraws all of it.
+  if (clock && due && !early) st.shown = 0;
+  int64_t wakeIn = 0;
+  if (clock && now > 0 && st.blobLen > 0) {
+    wakeIn = (now / 60 + 1) * 60 - now;
+  } else if (st.upkeepAt != INT64_MAX) {
+    wakeIn = st.upkeepAt - now;
+  }
+  if (wakeIn > 0) {
+    rtcclock::save(st);
+    esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeIn) * 1000000ULL + 250000ULL);
+    logf("next wake in %lld s (%s)", static_cast<long long>(wakeIn), clock ? "clock" : "upkeep");
   } else {
-    // No card: leave the page on the panel, not whatever prompt was up
-    // (the lock is held, so not through redraw()).
-    const int k = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
-    if (k >= 0) show(true, k == 0 && antialias);
+    rtcclock::clear();
   }
   midad_log_flush(true);
   display.deepSleep();
   SdMan.shutdown();
   input.prepareForDeepSleep();
+  freeink::PowerManager::powerDownRailsForSleep();
+  freeink::PowerManager::deepSleepUntilPowerButton();
+}
+
+// A timer wake while the clock shows: move it on and sleep again, without
+// the card, the reader or the touch panel (a second or so awake). The face
+// is drawn from the settings saved in RTC memory and the type embedded in
+// the firmware. Returns only when this wake needs a full boot (the daily
+// upkeep, or no saved state).
+static void clockWake() {
+  if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER) return;
+  rtcclock::State st;
+  if (!rtcclock::load(st)) return;
+  int64_t now = rtcclock::syncSystem();
+  if (now <= 0) now = static_cast<int64_t>(time(nullptr));
+  if (now >= st.upkeepAt || !st.isClock) {
+    upkeepWake = true;
+    return;
+  }
+  const int64_t minute = now / 60 * 60;
+  if (minute != st.shown) {
+    planeBase = static_cast<uint8_t*>(heap_caps_malloc(EInkDisplay::MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM));
+    planeLsb = static_cast<uint8_t*>(heap_caps_malloc(EInkDisplay::MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM));
+    planeMsb = static_cast<uint8_t*>(heap_caps_malloc(EInkDisplay::MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM));
+    uint8_t* oldBase = static_cast<uint8_t*>(heap_caps_malloc(EInkDisplay::MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM));
+    if (!planeBase || !planeLsb || !planeMsb || !oldBase) return;  // a full boot sorts it out
+    freeink::applyXteinkDisplayController();
+    display.begin();
+    const bool full = st.ticks >= 59 || midad_clock_needs_full(st.blob, st.blobLen, st.shown, minute) != 0;
+    if (full) {
+      const int kind = midad_clock_face(st.blob, st.blobLen, minute, batteryPercent(), planeBase, planeLsb, planeMsb, st.rotation);
+      if (kind >= 0) show(true, kind == 0 && st.gray);
+      st.ticks = 0;
+    } else if (midad_clock_minute(st.blob, st.blobLen, st.shown, minute, oldBase, planeBase, st.rotation) == 0) {
+      // The controller's "previous frame" is the old time box and its "next"
+      // the new one, white elsewhere in both: a fast update drives only the
+      // digits that changed and leaves the rest of the face as it is.
+      display.cleanupGrayscaleBuffers(oldBase);
+      display.skipInitialResync();
+      memcpy(display.getFrameBuffer(), planeBase, frameBytes());
+      display.displayBuffer(EInkDisplay::FAST_REFRESH);
+      st.ticks++;
+    }
+    display.deepSleep();
+    st.shown = minute;
+  }
+  rtcclock::save(st);
+  const int64_t wakeIn = st.shown + 60 - now;
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeIn > 0 ? wakeIn : 1) * 1000000ULL + 250000ULL);
   freeink::PowerManager::powerDownRailsForSleep();
   freeink::PowerManager::deepSleepUntilPowerButton();
 }
@@ -465,6 +771,9 @@ static void usbPhyToSerialJtag() {
 void setup() {
   BoardConfig::holdPowerRails();
   bootMs = millis();
+  // The clock's once-a-minute wake never gets past this unless it is time
+  // for the daily upkeep.
+  clockWake();
   usbPhyToSerialJtag();
   // A host that has the CDC port enumerated but nobody reading it (a Mac
   // with no terminal open, a charger that enumerates) makes every write
@@ -482,8 +791,13 @@ void setup() {
 
   // Diagnostics first, every boot: everything hardware-related in this port
   // gets answered from this block rather than by guessing.
-  logf("midad %s on %s, wake: %s, heap %u KiB, psram %u KiB", MIDAD_VERSION, BoardConfig::ACTIVE.name, wakeReason(),
-       static_cast<unsigned>(ESP.getFreeHeap() / 1024), static_cast<unsigned>(ESP.getFreePsram() / 1024));
+  {
+    char version[32];
+    const uint32_t build = midad_version(version, sizeof version);
+    logf("midad %s (build %lu) on %s, %s, wake: %s%s, heap %u KiB, psram %u KiB", version, static_cast<unsigned long>(build),
+         BoardConfig::ACTIVE.name, esp_ota_get_running_partition()->label, wakeReason(), upkeepWake ? " (upkeep)" : "",
+         static_cast<unsigned>(ESP.getFreeHeap() / 1024), static_cast<unsigned>(ESP.getFreePsram() / 1024));
+  }
 
   // Resolve the panel controller (SSD1677 / UC8179 / UC8279 by batch) before
   // the display driver claims the SPI pins.
@@ -498,6 +812,9 @@ void setup() {
   input.update();
   frontlight.begin();
   logf("input: touch %s, frontlight %s", input.hasTouch() ? "yes" : "no", frontlight.present() ? "yes" : "no");
+  // Wall-clock time from the RTC (UTC), when it has been set.
+  const int64_t rtcTime = rtcclock::syncSystem();
+  logf("rtc: %s, time %lld", rtcclock::present() ? "present" : "missing", static_cast<long long>(rtcTime));
 
   if (!SdMan.begin()) {
     logf("SD card failed to mount");
@@ -505,6 +822,13 @@ void setup() {
   }
   SdMan.mkdir("/midad");
   midad_log_setup(midad_cfg_int("log", 1) != 0);
+  // A build installed over the air counts its boots until it draws a screen.
+  ota::bootCheck(&sleepAfterInstall);
+  {
+    char server[160];
+    midad_cfg_str("update_server", nullptr, server, sizeof server);
+    net::setServer(server);
+  }
   rotation = midad_cfg_int("rotate", MIDAD_ROT_CW);
   antialias = midad_cfg_int("antialias", 1) != 0;
   touchMirrorX = midad_cfg_int("touch_mirror_x", 0) != 0;
@@ -520,7 +844,7 @@ void setup() {
 #if FREEINK_CAP_USB_MSC
   // The recovery path that needs no working touch or reader: the right side
   // key held at boot hands the card to the host before anything reads it.
-  if (input.isPressed(InputManager::BTN_DOWN)) {
+  if (!upkeepWake && input.isPressed(InputManager::BTN_DOWN)) {
     logf("right side key held at boot: usb drive");
     usbDrive();
   }
@@ -528,6 +852,10 @@ void setup() {
 
   uint32_t caps = MIDAD_CAP_GRAY * (panelHasGray() ? 1 : 0);
   if (frontlight.present()) caps |= MIDAD_CAP_FRONTLIGHT;
+  if (input.hasTouch()) caps |= MIDAD_CAP_TOUCH;
+  caps |= MIDAD_CAP_WIFI;
+  if (rtcclock::present()) caps |= MIDAD_CAP_CLOCK;
+  if (ota::otherSlot() == ota::Other::Foreign) caps |= MIDAD_CAP_STOCK_SLOT;
   const uint32_t t = millis();
   reader = midad_open(caps);
   if (!reader) {
@@ -535,13 +863,27 @@ void setup() {
     haltWithMessage(midad_error(), "put the pack in /quran on the card");
   }
   logf("reader open in %lu ms, page %u", static_cast<unsigned long>(millis() - t), midad_page(reader));
+  midad_set_device(reader, kDeviceId);
   // The Arduino loop runs on one core; the prefetch renders on the other.
   xTaskCreatePinnedToCore(prefetchTaskFn, "prefetch", 48 * 1024, nullptr, 1, &prefetchTask,
                           1 - CONFIG_ARDUINO_RUNNING_CORE);
   logf("prefetch task on core %d, free heap %u KiB", 1 - CONFIG_ARDUINO_RUNNING_CORE,
        static_cast<unsigned>(ESP.getFreeHeap() / 1024));
+  pushTime(true);
+  if (upkeepWake || sleepAfterInstall) {
+    // Nothing for the user to see: the upkeep (or the reboot into a build
+    // installed during sleep) goes straight back to sleep.
+    if (upkeepWake) {
+      ota::markHealthy();
+      upkeep();
+    }
+    goToSleep(upkeepWake ? "after upkeep" : "after an update");
+  }
+  rtcclock::clear();
   applyFrontlight();
   redraw(true);
+  // The build works: it opened the pack and drew a page.
+  ota::markHealthy();
   lastActivity = millis();
   usbWasPresent = usbPresent();
   // A cable already present at start (plug in, then wake) is offered now,
@@ -552,6 +894,13 @@ void setup() {
 void loop() {
   input.update();
   const uint32_t now = millis();
+  static uint32_t lastClock = 0, lastBattery = 0;
+  if (now - lastClock >= 1000) {
+    lastClock = now;
+    const bool b = now - lastBattery >= 60000;
+    if (b) lastBattery = now;
+    pushTime(b);
+  }
 
   Pending pending;
   const bool sleepNow = collect(pending);
@@ -612,6 +961,8 @@ void loop() {
   if (result & MIDAD_RESULT_REDRAW) {
     redraw((result & MIDAD_RESULT_FULL) != 0);
     applyFrontlight();
+    // Network work the event asked for (its "working" screen is up).
+    serveRequests(false);
     delay(1);
     return;
   }
