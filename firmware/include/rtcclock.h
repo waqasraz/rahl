@@ -28,6 +28,11 @@ struct State {
   int64_t shown;     // the minute on the panel (Unix seconds, minute start)
   int64_t upkeepAt;  // when the daily upkeep is due (a full boot)
   uint32_t ticks;    // fast updates since the last full redraw
+  // Since the face went up, for the next full boot's log (the minute's
+  // wakes never mount the card): wakes, and wakes the RTC did not answer
+  // (the time then came from the chip's own drifting clock).
+  uint32_t wakes;
+  uint32_t rtcFails;
 };
 
 // The state saved before the last deep sleep, if it is intact.

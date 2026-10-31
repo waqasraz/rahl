@@ -35,7 +35,7 @@ int64_t daysFromCivil(int64_t y, unsigned m, unsigned d) {
 }
 
 constexpr uint32_t kMagic = 0x4b4c434d;  // "MCLK"
-constexpr uint32_t kVersion = 1;
+constexpr uint32_t kVersion = 2;
 
 struct Stored {
   uint32_t magic;

@@ -683,7 +683,11 @@ static void clockWake() {
     attachInterrupt(digitalPinToInterrupt(keyPin), onPowerKey, high ? RISING : FALLING);
   }
   int64_t now = rtcclock::syncSystem();
-  if (now <= 0) now = static_cast<int64_t>(time(nullptr));
+  st.wakes++;
+  if (now <= 0) {
+    st.rtcFails++;
+    now = static_cast<int64_t>(time(nullptr));
+  }
   if (now >= st.upkeepAt || !st.isClock) {
     if (keyPin >= 0) detachInterrupt(digitalPinToInterrupt(keyPin));
     upkeepWake = true;
@@ -910,6 +914,14 @@ void setup() {
   }
   SdMan.mkdir("/midad");
   midad_log_setup(midad_cfg_int("log", 1) != 0);
+  {
+    // The clock's minute wakes never reach the log themselves.
+    rtcclock::State prev;
+    if (rtcclock::load(prev) && prev.wakes) {
+      logf("clock: %lu minute wakes since the face went up, %lu without an RTC reading",
+           static_cast<unsigned long>(prev.wakes), static_cast<unsigned long>(prev.rtcFails));
+    }
+  }
   // A build installed over the air counts its boots until it draws a screen.
   ota::bootCheck(&sleepAfterInstall);
   {
