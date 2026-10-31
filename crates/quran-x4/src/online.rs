@@ -180,7 +180,18 @@ pub unsafe extern "C" fn midad_start_upkeep(r: *mut Reader) {
 #[no_mangle]
 pub unsafe extern "C" fn midad_reply_networks(r: *mut Reader, list: *const c_char) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
-    let nets = parse_networks(cstr(list).unwrap_or(""));
+    let mut text = String::new();
+    if !list.is_null() {
+        // Line by line: a name that is not UTF-8 (it could not be joined
+        // by name either) drops its own line, not the whole list.
+        for line in CStr::from_ptr(list).to_bytes().split(|&b| b == b'\n') {
+            if let Ok(l) = core::str::from_utf8(line) {
+                text.push_str(l);
+                text.push('\n');
+            }
+        }
+    }
+    let nets = parse_networks(&text);
     let a = r.app.reply(Reply::Networks(nets));
     r.answer(a)
 }
@@ -245,42 +256,79 @@ pub unsafe extern "C" fn midad_reply_failed(r: *mut Reader, why: *const c_char) 
 #[no_mangle]
 pub unsafe extern "C" fn midad_reply_manifest(r: *mut Reader, text: *const u8, len: usize) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
-    // Once per boot: the signature code itself must be sound on this chip.
-    static mut TESTED: u8 = 0; // 0 untested, 1 good, 2 broken
-    if TESTED == 0 {
-        let t = millis();
-        TESTED = if midad_ota::self_test() { 1 } else { 2 };
-        log(&alloc::format!("signature self-test: {} in {} ms", if TESTED == 1 { "ok" } else { "FAILED" }, millis().wrapping_sub(t)));
-    }
-    if TESTED != 1 {
-        let a = r.app.reply(Reply::Failed(String::from("This build cannot check update signatures; update it over USB.")));
-        return r.answer(a);
-    }
     let bytes = if text.is_null() { &[][..] } else { core::slice::from_raw_parts(text, len) };
-    let reply = match midad_ota::verify(bytes, &midad_ota::keys::RELEASE) {
-        Err(e) => {
-            log(&alloc::format!("manifest: {e}"));
-            r.manifest = None;
-            Reply::Failed(alloc::format!("The update server's answer was not valid ({e})."))
-        }
-        Ok(m) => {
-            log(&alloc::format!("manifest: {} build {} ({}), running build {}", m.device, m.build, m.version, midad_ota::BUILD));
-            let info = match midad_ota::verdict(&m, &r.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, r.pack_version) {
-                midad_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
-                midad_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
-                midad_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
-                midad_ota::Verdict::Mismatch => {
-                    r.manifest = None;
-                    let a = r.app.reply(Reply::Failed(String::from("The server sent a release for another device.")));
-                    return r.answer(a);
-                }
-            };
-            r.manifest = matches!(info, UpdateInfo::Available { .. }).then_some(m);
-            Reply::Update(info)
-        }
+    let reply = match take_manifest(r, bytes) {
+        Ok(info) => Reply::Update(info),
+        Err(why) => Reply::Failed(why),
     };
     let a = r.app.reply(reply);
     r.answer(a)
+}
+
+/// The manifest for an install the app asked for after a restart (it
+/// remembers the version found, not the signed manifest): verify and keep
+/// it. Returns 1 when it is a newer release this device can install, and
+/// the install goes ahead without the app hearing of it; otherwise 0, the
+/// app has been answered (up to date, needs a pack, or why it failed) and
+/// `*result` holds that answer's MIDAD_RESULT_* bits.
+///
+/// # Safety
+/// `r` must come from `midad_open`; `text` holds `len` bytes; `result` is
+/// valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn midad_take_manifest(r: *mut Reader, text: *const u8, len: usize, result: *mut i32) -> i32 {
+    let Some(r) = r.as_mut() else { return 0 };
+    let bytes = if text.is_null() { &[][..] } else { core::slice::from_raw_parts(text, len) };
+    let reply = match take_manifest(r, bytes) {
+        Ok(UpdateInfo::Available { .. }) => return 1,
+        Ok(info) => Reply::Update(info),
+        Err(why) => Reply::Failed(why),
+    };
+    let a = r.app.reply(reply);
+    let bits = r.answer(a);
+    if !result.is_null() {
+        *result = bits;
+    }
+    0
+}
+
+/// Once per boot: is the signature code itself sound on this chip?
+fn signatures_work() -> bool {
+    static mut TESTED: u8 = 0; // 0 untested, 1 good, 2 broken
+    // SAFETY: the C side calls the library from one task at a time (the
+    // reader lock).
+    unsafe {
+        if TESTED == 0 {
+            let t = millis();
+            TESTED = if midad_ota::self_test() { 1 } else { 2 };
+            log(&alloc::format!("signature self-test: {} in {} ms", if TESTED == 1 { "ok" } else { "FAILED" }, millis().wrapping_sub(t)));
+        }
+        TESTED == 1
+    }
+}
+
+/// Verify a manifest and keep it when it is a release this device can
+/// install. `Err` is a sentence for the user.
+fn take_manifest(r: &mut Reader, bytes: &[u8]) -> Result<UpdateInfo, String> {
+    r.manifest = None;
+    if !signatures_work() {
+        return Err(String::from("This build cannot check update signatures; update it over USB."));
+    }
+    let m = midad_ota::verify(bytes, &midad_ota::keys::RELEASE).map_err(|e| {
+        log(&alloc::format!("manifest: {e}"));
+        alloc::format!("The update server's answer was not valid ({e}).")
+    })?;
+    log(&alloc::format!("manifest: {} build {} ({}), running build {}", m.device, m.build, m.version, midad_ota::BUILD));
+    let info = match midad_ota::verdict(&m, &r.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, r.pack_version) {
+        midad_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
+        midad_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
+        midad_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
+        midad_ota::Verdict::Mismatch => return Err(String::from("The server sent a release for another device.")),
+    };
+    if matches!(info, UpdateInfo::Available { .. }) {
+        r.manifest = Some(m);
+    }
+    Ok(info)
 }
 
 /// What to download for an install: writes the file's server path
@@ -288,7 +336,8 @@ pub unsafe extern "C" fn midad_reply_manifest(r: *mut Reader, text: *const u8, l
 /// verified newer release is known (check first).
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `path` holds `cap` bytes; out pointers valid.
+/// `r` must come from `midad_open`; `path` holds `cap` bytes; each out
+/// pointer is valid or null.
 #[no_mangle]
 pub unsafe extern "C" fn midad_update_file(r: *mut Reader, path: *mut u8, cap: usize, size: *mut u32, build: *mut u32) -> i32 {
     let Some(r) = r.as_ref() else { return 0 };

@@ -267,23 +267,33 @@ pub fn clock_from_rtc() -> Option<i64> {
     Some(t)
 }
 
+/// How far ahead the minute alarm must be when it is armed: `sync()` and
+/// up to three "mem" attempts 700 ms apart come before the kernel sleeps,
+/// and an alarm that expires before then is lost (the device would sleep
+/// until the switch with the clock stopped).
+pub const ALARM_LEAD_S: i64 = 10;
+
+/// Seconds to the RTC's next minute boundary.
+pub fn rtc_to_next_minute() -> Option<i64> {
+    rtc_read().map(|now| (now / 60 + 1) * 60 - now)
+}
+
 /// Arm the RTC to wake the device at the next minute boundary of the
-/// RTC's clock (the one after, when that is under three seconds away).
-/// Returns the target (RTC time), or None when the alarm could not be set.
-pub fn rtc_wake_next_minute(log: &Log) -> Option<i64> {
-    let now = rtc_read()?;
+/// RTC's clock (the one after, when that is under `ALARM_LEAD_S` away).
+/// Returns the target (RTC time).
+pub fn rtc_wake_next_minute() -> Result<i64, String> {
+    let now = rtc_read().ok_or("rtc alarm: cannot read the RTC")?;
     let mut target = (now / 60 + 1) * 60;
-    if target - now < 3 {
+    if target - now < ALARM_LEAD_S {
         target += 60;
     }
     let _phase = watchdog::enter(Phase::Sysfs, 0);
-    let f = rtc_open()?;
-    let mut a = RtcWkalrm { enabled: 1, pending: 0, time: tm_of(target)? };
+    let f = rtc_open().ok_or("rtc alarm: cannot open the RTC")?;
+    let mut a = RtcWkalrm { enabled: 1, pending: 0, time: tm_of(target).ok_or("rtc alarm: bad time")? };
     if unsafe { libc::ioctl(f.as_raw_fd(), RTC_WKALM_SET as _, &mut a) } != 0 {
-        log.line(&format!("rtc alarm: {}", io::Error::last_os_error()));
-        return None;
+        return Err(format!("rtc alarm: {}", io::Error::last_os_error()));
     }
-    Some(target)
+    Ok(target)
 }
 
 /// Disarm the wake-up alarm (and leave none behind to power the device on).

@@ -32,7 +32,7 @@ fn main() {
         // Show the bezel as dark so the visible area is obvious.
         for y in 0..h as usize {
             for x in 0..w as usize {
-                if y < 10 || y >= 796 || x < 8 || x >= 472 {
+                if !(10..796).contains(&y) || !(8..472).contains(&x) {
                     lum[y * w as usize + x] = 40;
                 }
             }

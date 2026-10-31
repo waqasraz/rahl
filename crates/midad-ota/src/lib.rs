@@ -461,7 +461,7 @@ mod tests {
         let unsigned = sample().to_text();
         assert_eq!(verify(unsigned.as_bytes(), &[key]), Err(Error::NoSignature));
         assert_eq!(verify(b"<html>502</html>", &[key]), Err(Error::NotAManifest));
-        let huge: Vec<u8> = text.bytes().chain(core::iter::repeat(b'x').take(MAX_LEN)).collect();
+        let huge: Vec<u8> = text.bytes().chain(core::iter::repeat_n(b'x', MAX_LEN)).collect();
         assert_eq!(verify(&huge, &[key]), Err(Error::TooLarge));
     }
 
@@ -514,7 +514,7 @@ mod tests {
 
     #[test]
     fn build_identity_is_sane() {
-        assert!(TIME_FLOOR > 1_700_000_000);
+        const { assert!(TIME_FLOOR > 1_700_000_000) };
         assert!(!VERSION.is_empty());
         assert_eq!(parse_u64(Some("123")), 123);
         assert_eq!(parse_u64(Some("12a")), 0);

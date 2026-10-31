@@ -52,6 +52,7 @@ typedef struct midad_reader midad_reader;
 #define MIDAD_GET_WARMTH 1      // 0..100
 #define MIDAD_GET_ONEBIT 2
 #define MIDAD_GET_FULL_EVERY 3
+#define MIDAD_GET_SLEEP_CLOCK 4  // 1: the clock is the chosen sleep screen (set or not)
 
 // Reader lifecycle. midad_open reads /quran/pack.idx, /quran/pages.bin,
 // /midad/state.txt and /midad/midad.cfg; null on failure (see midad_error).
@@ -100,6 +101,10 @@ int midad_reply_time(midad_reader* r, int64_t utc, const char* tz, const char* p
 int midad_reply_progress(midad_reader* r, uint32_t done, uint32_t total);
 int midad_reply_failed(midad_reader* r, const char* why);
 int midad_reply_manifest(midad_reader* r, const uint8_t* text, size_t len);
+// For an install after a restart (the version found is remembered, the
+// signed manifest is not): 1 = verified, newer, install it (the app is not
+// told); 0 = the app was answered instead, *result = its MIDAD_RESULT_* bits.
+int midad_take_manifest(midad_reader* r, const uint8_t* text, size_t len, int* result);
 int midad_update_file(midad_reader* r, char* path, size_t cap, uint32_t* size, uint32_t* build);
 void midad_hash_begin(midad_reader* r);
 void midad_hash_update(midad_reader* r, const uint8_t* data, size_t len);

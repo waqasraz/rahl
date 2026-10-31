@@ -643,6 +643,19 @@ impl ClockSleep {
         (self.minute + 1) * 60
     }
 
+    /// `tick` after the minute's alarm, which can come a moment early (the
+    /// RTC counts whole seconds): wait for the minute it is for, rather
+    /// than draw nothing and leave the old minute up until the next alarm.
+    fn tick_alarm(&mut self, app: &App, fb: &mut Framebuffer, log: &Log) {
+        if let Some(now) = net::now() {
+            let left = self.next_minute() - now;
+            if (1..=3).contains(&left) {
+                std::thread::sleep(Duration::from_millis(left as u64 * 1000 + 50));
+            }
+        }
+        self.tick(app, fb, log);
+    }
+
     /// Bring the face up to date: the time box alone with the fast
     /// two-level waveform, or (a new day, or on the hour against ghosting)
     /// everything with a full refresh.
@@ -773,13 +786,8 @@ fn sleep_cycle(
         // Never set, but there is a network to set it from.
         None => reader.app.caps.wifi && reader.app.wifi.is_set(),
     };
-    // A clock that was never set is set first, so the face can show;
-    // otherwise the sleep screen goes up at once and the upkeep runs
-    // behind it.
-    let early = due && reader.app.now.is_none();
-    if early {
-        upkeep(reader, online, log);
-    }
+    // The sleep screen goes up at once and the upkeep runs behind it (a
+    // clock that is not set shows a card until the upkeep sets it).
     let t = Instant::now();
     let mut clock = ClockSleep::start(&reader.app, fb, log);
     if clock.is_none() {
@@ -801,11 +809,13 @@ fn sleep_cycle(
             None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
         }
     }
-    if due && !early {
+    if due {
         upkeep(reader, online, log);
-        // The clock may have been corrected.
-        if let Some(c) = clock.as_mut() {
-            c.tick(&reader.app, fb, log);
+        match clock.as_mut() {
+            // The clock may have been corrected.
+            Some(c) => c.tick(&reader.app, fb, log),
+            // Or set for the first time: now the face can show.
+            None => clock = ClockSleep::start(&reader.app, fb, log),
         }
     }
     log.sync_if_dirty();
@@ -814,11 +824,34 @@ fn sleep_cycle(
     // Minute ticks since the last log line: every line is a write to the
     // card, so a clock that wakes 1440 times a day logs once an hour.
     let mut ticks: u32 = 0;
+    let mut wifi_retried = false;
     loop {
         // The switch, a USB cable and external power are honoured at every
         // stage: while the kernel winds down, right after a resume, and
         // while dozing between retries.
         let chatty = clock.is_none() || ticks.is_multiple_of(60);
+        // Never suspend with the Wi-Fi driver loaded: the kernel can hang.
+        // (`down` ran after the last request; this catches a driver that
+        // would not unload.) Doze instead, retrying the unload once.
+        if online.wifi.loaded() {
+            if !wifi_retried {
+                wifi_retried = true;
+                online.wifi.down(log);
+            }
+            if online.wifi.loaded() {
+                if chatty {
+                    log.line("wifi driver still loaded: dozing instead of suspending");
+                    log.sync_if_dirty();
+                }
+                let reason = doze(60_000, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
+                    break;
+                }
+                ticks = ticks.wrapping_add(1);
+                continue;
+            }
+        }
         if chatty {
             log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
             log.sync_if_dirty();
@@ -832,18 +865,40 @@ fn sleep_cycle(
             sys::suspend_finish();
             break;
         }
-        // The clock's alarm, armed last, against the RTC's own time.
-        let target = if clock.is_some() { sys::rtc_wake_next_minute(log) } else { None };
-        if clock.is_some() && target.is_none() {
-            // No alarm: a suspend would stop the clock. Doze instead.
-            sys::suspend_finish();
-            let reason = doze(60_000, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
-            if reason != Wake::None {
-                log.line(&format!("woke up while dozing: {reason:?}"));
-                break;
+        // The clock's alarm, armed last, against the RTC's own time. Too
+        // close to the minute to arm for it: stay up for that minute.
+        if clock.is_some() {
+            if let Some(left) = sys::rtc_to_next_minute().filter(|&s| s < sys::ALARM_LEAD_S) {
+                sys::suspend_finish();
+                let reason = doze(left as u64 * 1000 + 1500, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
+                    break;
+                }
+                ticks = ticks.wrapping_add(1);
+                continue;
             }
-            continue;
         }
+        let target = match clock.is_some().then(sys::rtc_wake_next_minute) {
+            None => None,
+            Some(Ok(at)) => Some(at),
+            Some(Err(e)) => {
+                // No alarm: a suspend would stop the clock. Doze instead
+                // (and log it once an hour, not every minute).
+                if chatty {
+                    log.line(&format!("{e}; dozing instead of suspending"));
+                    log.sync_if_dirty();
+                }
+                sys::suspend_finish();
+                let reason = doze(60_000, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
+                if reason != Wake::None {
+                    log.line(&format!("woke up while dozing: {reason:?}"));
+                    break;
+                }
+                ticks = ticks.wrapping_add(1);
+                continue;
+            }
+        };
         // Clear a stale "the alarm woke us" latch before sleeping.
         let _ = sys::rtc_woke_us();
         let t = Instant::now();
@@ -867,8 +922,12 @@ fn sleep_cycle(
                     log.line(&format!("irqs over suspend: {}", sys::interrupts_diff(&irq_before, &sys::interrupts())));
                 }
                 // Was it the clock's alarm? The NTX latch says so where the
-                // kernel has it; else the RTC has reached the target.
-                let alarm = target.is_some_and(|at| sys::rtc_woke_us() == Some(true) || sys::rtc_read().is_some_and(|now| now >= at - 1));
+                // kernel has it; else the RTC is at the target (a switch
+                // slide long after a missed alarm is the user's).
+                let alarm = target.is_some_and(|at| match sys::rtc_woke_us() {
+                    Some(latch) => latch,
+                    None => sys::rtc_read().is_some_and(|now| (at - 5..=at + 5).contains(&now)),
+                });
                 let reason = wait_wake(keys, fifo, status_lines, powered_before, if alarm { 600 } else { 1500 }, if chatty { Some(log) } else { None });
                 // NTX kernels report a power-key press after every resume,
                 // whatever woke the device: it is already queued when the
@@ -890,7 +949,7 @@ fn sleep_cycle(
                 if alarm {
                     // Move the time on and sleep again at once.
                     if let Some(c) = clock.as_mut() {
-                        c.tick(&reader.app, fb, log);
+                        c.tick_alarm(&reader.app, fb, log);
                     }
                     ticks = ticks.wrapping_add(1);
                     unexplained = 0;
@@ -1356,6 +1415,9 @@ fn main() {
     }
     let mut online = Online { wifi: net::Wifi::from_env(), client, manifest: None, pack_version, sleep_marker: base.join("sleep_after_update") };
     log.line(&format!("midad {} build {} ({}), clock {}", midad_ota::VERSION, midad_ota::BUILD, midad_ota::COMMIT, if app.now.is_some() { "set" } else { "not set" }));
+    // A reader that exited in the middle of a request (the watchdog, a
+    // crash) left Wi-Fi on; the first suspend must not find it loaded.
+    online.wifi.down(&log);
     let mut reader = Reader {
         idx_bytes,
         pages_bin,
@@ -1397,12 +1459,17 @@ fn main() {
     let mut confirmed = ok_path.exists();
     log.line(&format!("page {} first frame {:.1} ms", reader.app.page(), t.elapsed().as_secs_f64() * 1e3));
 
-    // Rebooted to install an update found while asleep: go back to sleep.
+    // Rebooted to install an update found while asleep: go back to sleep,
+    // once udev's replay of the plug rule at boot is over, and without
+    // offering USB (overnight on a charger the prompt would end in a USB
+    // drive, awake until unplugged).
     let mut sleep_first = online.sleep_marker.exists();
+    let quiet_boot = sleep_first;
     if sleep_first {
         let _ = fs::remove_file(&online.sleep_marker);
         log.line("update installed during sleep: going back to sleep");
     }
+    const BOOT_REPLAY: Duration = Duration::from_secs(8);
 
     let mut need_prefetch = true;
     let mut usb = Usb::Idle;
@@ -1420,7 +1487,7 @@ fn main() {
 
     // A cable already present at start (the reset-pinhole recovery path:
     // plug in, reset, wait) is offered right away.
-    if usb_online {
+    if usb_online && !quiet_boot {
         log.line("powered at start: offering USB");
         last_plug_prompt = Instant::now();
         usb = Usb::Prompt { deadline: prompt_deadline() };
@@ -1495,7 +1562,10 @@ fn main() {
                 continue;
             }
         }
-        let mut sleep_now = std::mem::replace(&mut sleep_first, false);
+        let mut sleep_now = sleep_first && started.elapsed() >= BOOT_REPLAY;
+        if sleep_now {
+            sleep_first = false;
+        }
         if let Some(p) = power_pressed {
             if p.elapsed() >= Duration::from_secs(1) {
                 log.line("power switch pressed without release: sleeping");
@@ -1610,8 +1680,9 @@ fn main() {
         for l in lines.drain(..) {
             log.line(&format!("status: {l}"));
             // udev may replay the plug rule right after boot; only ignore it
-            // when the power supply definitely sees no cable.
-            let boot_replay = started.elapsed() < Duration::from_secs(8) && sys::usb_powered() == Some(false);
+            // when the power supply definitely sees no cable, or when going
+            // back to sleep after an update.
+            let boot_replay = started.elapsed() < BOOT_REPLAY && (quiet_boot || sys::usb_powered() == Some(false));
             if l.starts_with("usb plug add") && usb == Usb::Idle && !boot_replay {
                 last_plug_prompt = Instant::now();
                 usb = Usb::Prompt { deadline: prompt_deadline() };
@@ -1642,6 +1713,8 @@ fn main() {
             continue;
         }
         last_activity = Instant::now();
+        // Someone is using it: no going back to sleep after an update.
+        sleep_first = false;
         // Nothing may touch the partition while the host owns it, not even
         // the first-boot confirmation file.
         if usb == Usb::Storage {

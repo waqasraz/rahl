@@ -138,7 +138,9 @@ void markHealthy() {
   done = true;
   const esp_partition_t* run = esp_ota_get_running_partition();
   esp_ota_img_states_t st;
-  if (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
+  // PENDING_VERIFY under a bootloader with rollback; NEW under one without
+  // (it never moves the state on), kept tidy all the same.
+  if (esp_ota_get_state_partition(run, &st) == ESP_OK && (st == ESP_OTA_IMG_PENDING_VERIFY || st == ESP_OTA_IMG_NEW)) {
     esp_ota_mark_app_valid_cancel_rollback();
     midad_logf("ota: %s marked good", run->label);
   }
@@ -207,10 +209,16 @@ bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep
   snprintf(trial.slot, sizeof trial.slot, "%s", next->label);
   snprintf(trial.prev, sizeof trial.prev, "%s", run->label);
   trial.sleep = duringSleep;
-  if (!writeTrial(trial)) midad_logf("ota: could not write the trial file (no boot counting)");
+  {
+    ReaderLock lock;  // the card: the prefetch task may be reading it
+    if (!writeTrial(trial)) midad_logf("ota: could not write the trial file (no boot counting)");
+  }
   e = esp_ota_set_boot_partition(next);
   if (e != ESP_OK) {
-    SdMan.remove(kTrial);
+    {
+      ReaderLock lock;
+      SdMan.remove(kTrial);
+    }
     snprintf(why, whyCap, "Could not switch to the new firmware (%s).", esp_err_to_name(e));
     return false;
   }

@@ -71,7 +71,7 @@ impl<'a> Run<'a> {
     }
     /// (glyph index, x, y) in font units.
     pub fn glyphs(&self) -> impl Iterator<Item = (u16, i32, i16)> + 'a {
-        self.glyphs.chunks_exact(STRING_GLYPH).map(|g| {
+        self.glyphs.as_chunks::<STRING_GLYPH>().0.iter().map(|g| {
             (u16::from_le_bytes([g[0], g[1]]), i32::from_le_bytes([g[2], g[3], g[4], g[5]]), i16::from_le_bytes([g[6], g[7]]))
         })
     }

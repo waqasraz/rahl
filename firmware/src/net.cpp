@@ -15,6 +15,7 @@
 #include <esp_sntp.h>
 #include <esp_wifi.h>
 
+#include <cstdlib>
 #include <cstring>
 
 #include "certs.h"
@@ -180,6 +181,36 @@ int64_t sntpTime(uint32_t timeoutMs) {
 
 namespace {
 
+constexpr uint32_t kStallMs = 15000;
+
+// Wait until `s` has data; false when it stalls or the connection ends.
+bool waitData(NetworkClient* s, const uint32_t& lastData) {
+  while (!s->available()) {
+    if (!s->connected() || millis() - lastData > kStallMs) return false;
+    delay(2);
+  }
+  return true;
+}
+
+// One CRLF-terminated line (a chunk header), without the line end.
+bool readLine(NetworkClient* s, char* out, size_t cap, uint32_t& lastData) {
+  size_t n = 0;
+  for (;;) {
+    if (!waitData(s, lastData)) return false;
+    const int c = s->read();
+    if (c < 0) {
+      if (millis() - lastData > kStallMs) return false;
+      delay(2);
+      continue;
+    }
+    lastData = millis();
+    if (c == '\n') break;
+    if (c != '\r' && n + 1 < cap) out[n++] = static_cast<char>(c);
+  }
+  out[n] = 0;
+  return true;
+}
+
 // One GET of `path` on the update server; the body goes to `sink`. Returns
 // the HTTP status, or < 0 on failure; `*got` is how many bytes reached the
 // sink either way (a retry must not repeat them).
@@ -207,6 +238,9 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     setWhy(why, whyCap, "Bad update server address.");
     return -1;
   }
+  // The body is read off the stream here, so the framing is ours to undo.
+  static const char* kHeaders[] = {"Transfer-Encoding"};
+  http.collectHeaders(kHeaders, 1);
   const int code = http.GET();
   if (code <= 0) {
     setWhy(why, whyCap, "Could not reach the update server (%s).", http.errorToString(code).c_str());
@@ -219,38 +253,86 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     http.end();
     return code;
   }
-  const int size = http.getSize();  // -1 when the length is not known
+  const bool chunked = http.header("Transfer-Encoding").equalsIgnoreCase("chunked");
+  const int size = chunked ? -1 : http.getSize();  // -1 when the length is not known
   const size_t total = size > 0 ? static_cast<size_t>(size) : expect;
   NetworkClient* stream = http.getStreamPtr();
   static uint8_t buf[4096];
   size_t done = 0;
   uint32_t lastData = millis();
-  while (http.connected() && (size < 0 || done < static_cast<size_t>(size))) {
-    const size_t avail = stream->available();
-    if (!avail) {
-      if (millis() - lastData > 15000) {
+  // Pass up to `want` bytes from the stream to the sink. Returns how many,
+  // 0 when the connection has ended, -1 on a stall or when the sink
+  // refuses (`why` set).
+  auto pass = [&](size_t want) -> long {
+    for (;;) {
+      if (!waitData(stream, lastData)) {
+        if (!stream->connected() && !stream->available()) return 0;
         setWhy(why, whyCap, "The download stalled.");
-        http.end();
         return -1;
       }
-      delay(2);
-      continue;
+      size_t n = stream->available();
+      if (n > want) n = want;
+      if (n > sizeof buf) n = sizeof buf;
+      const int r = stream->readBytes(buf, n);
+      if (r <= 0) {
+        if (millis() - lastData > kStallMs) {
+          setWhy(why, whyCap, "The download stalled.");
+          return -1;
+        }
+        delay(2);
+        continue;
+      }
+      lastData = millis();
+      if (!sink(ctx, buf, r)) {
+        setWhy(why, whyCap, "Download stopped.");
+        return -1;
+      }
+      done += r;
+      *got = done;
+      if (progress) progress(ctx, done, total);
+      return r;
     }
-    const int n = stream->readBytes(buf, avail < sizeof buf ? avail : sizeof buf);
-    if (n <= 0) continue;
-    lastData = millis();
-    if (!sink(ctx, buf, n)) {
-      setWhy(why, whyCap, "Download stopped.");
-      http.end();
-      return -1;
+  };
+  bool ok = true;
+  if (chunked) {
+    // Size line (hex, maybe ";extensions"), data, CRLF; size 0 ends it.
+    char line[40];
+    while (ok) {
+      if (!readLine(stream, line, sizeof line, lastData)) {
+        setWhy(why, whyCap, "The download was cut off.");
+        ok = false;
+        break;
+      }
+      size_t left = strtoul(line, nullptr, 16);
+      if (left == 0) break;
+      while (left) {
+        const long r = pass(left);
+        if (r <= 0) {
+          if (r == 0) setWhy(why, whyCap, "The download was cut off.");
+          ok = false;
+          break;
+        }
+        left -= static_cast<size_t>(r);
+      }
+      if (ok && !readLine(stream, line, sizeof line, lastData)) {
+        setWhy(why, whyCap, "The download was cut off.");
+        ok = false;
+      }
     }
-    done += n;
-    *got = done;
-    if (progress) progress(ctx, done, total);
+  } else {
+    // A body without a length ends when the server closes.
+    while (size < 0 || done < static_cast<size_t>(size)) {
+      const long r = pass(size < 0 ? sizeof buf : static_cast<size_t>(size) - done);
+      if (r < 0) ok = false;
+      if (r <= 0) break;
+    }
   }
   http.end();
-  if (size > 0 && done != static_cast<size_t>(size)) {
-    setWhy(why, whyCap, "The download ended early (%u of %d bytes).", static_cast<unsigned>(done), size);
+  if (!ok) return -1;
+  const size_t want = size > 0 ? static_cast<size_t>(size) : expect;
+  if (want && done != want) {
+    setWhy(why, whyCap, "The download ended early (%u of %u bytes).", static_cast<unsigned>(done),
+           static_cast<unsigned>(want));
     return -1;
   }
   return code;
