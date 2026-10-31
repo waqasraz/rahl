@@ -14,8 +14,10 @@
 #
 # Each file is uploaded first and its manifest published second, so a
 # device never sees a manifest for a file that is not there yet. Re-running
-# for the same build is harmless (the server answers 200 for identical
-# uploads and manifests).
+# for the same build and files is harmless: the manifest is dated with the
+# commit's time, so it is signed to the same bytes, and the server answers
+# 200 for identical uploads and manifests. Each PUT is retried (a redeploy
+# of the server takes it away for a few seconds).
 set -eu
 
 dir=${1:?usage: publish_release.sh DIR}
@@ -30,6 +32,7 @@ pack_min=$(sed -n 's/^pub const MIN_VERSION: u16 = \([0-9]*\);.*/\1/p' crates/qu
 [ -n "$pack_min" ] && [ -n "$pack_max" ] || { echo "could not read the pack versions" >&2; exit 1; }
 # One line of notes: the commit's subject.
 notes=$(git log -1 --format=%s | tr -d '\r\n\t' | cut -c1-160)
+date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)
 
 cargo build -q --release -p midad-ota --features cli --bin midad-release
 tool=target/release/midad-release
@@ -37,7 +40,7 @@ mkdir -p out/release
 
 put() {
 	# put URL FILE: PUT the file, fail on anything but 200/201.
-	code=$(curl -sS -o out/release/response.txt -w '%{http_code}' -X PUT \
+	code=$(curl -sS --retry 5 --retry-all-errors --retry-delay 3 -o out/release/response.txt -w '%{http_code}' -X PUT \
 		-H "Authorization: Bearer $OTA_RELEASE_TOKEN" -H 'Content-Type: application/octet-stream' \
 		--data-binary "@$2" "$1")
 	case "$code" in
@@ -54,7 +57,7 @@ publish() {
 	[ -f "$file" ] || { echo "$file missing" >&2; exit 1; }
 	manifest=out/release/$device.manifest
 	$tool manifest --device "$device" --channel "$channel" --build "$MIDAD_BUILD" --version "$MIDAD_VERSION" \
-		--commit "$MIDAD_COMMIT" --file "$file" --name "$name" --pack-min "$pack_min" --pack-max "$pack_max" \
+		--commit "$MIDAD_COMMIT" --date "$date" --file "$file" --name "$name" --pack-min "$pack_min" --pack-max "$pack_max" \
 		--notes "$notes" --key-env OTA_SIGNING_KEY --out "$manifest"
 	# The manifest must verify against the key compiled into the firmware.
 	$tool verify --manifest "$manifest" --file "$file"
