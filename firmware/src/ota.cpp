@@ -151,6 +151,14 @@ void markHealthy() {
   }
 }
 
+void wakeAfterInstall() {
+  ReaderLock lock;
+  Trial t;
+  if (!readTrial(t) || !t.sleep) return;
+  t.sleep = false;
+  if (writeTrial(t)) midad_logf("ota: woken during the install: build %lu will show the page", static_cast<unsigned long>(t.build));
+}
+
 bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep, char* why, size_t whyCap) {
   char path[160];
   uint32_t size = 0, build = 0;

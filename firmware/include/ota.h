@@ -32,4 +32,9 @@ void markHealthy();
 // restarts into the new build.
 bool install(midad_reader* r, void (*progress)(size_t done, size_t total), bool duringSleep, char* why, size_t whyCap);
 
+// After install() during sleep, when the reader was woken meanwhile: the
+// new build shows the page instead of going back to sleep. Takes the
+// reader lock (the trial file is on the card).
+void wakeAfterInstall();
+
 }  // namespace ota

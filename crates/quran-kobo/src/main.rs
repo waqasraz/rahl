@@ -793,7 +793,10 @@ fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log, cancel: &mut dyn 
             }
             Done::Reboot => {
                 online.wifi.down(log);
-                let _ = fs::write(&online.sleep_marker, "installed during sleep\n");
+                // Woken while it staged: the reboot ends on the page.
+                if !cancel() {
+                    let _ = fs::write(&online.sleep_marker, "installed during sleep\n");
+                }
                 reader.save_state(log);
                 log.line("upkeep: update staged, rebooting to install it");
                 log.sync_if_dirty();
