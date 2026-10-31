@@ -206,8 +206,10 @@ void midad_log_flush(bool force) {
   if (f.fileSize() > cap) {
     f.close();
     SdMan.remove(older);
-    if (!SdMan.rename(path, older)) SdMan.remove(path);
-    f = SdMan.open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    // If the rename fails the log is kept and appended to: better too long
+    // than gone.
+    const bool rotated = SdMan.rename(path, older);
+    f = SdMan.open(path, O_WRONLY | O_CREAT | (rotated ? O_TRUNC : O_APPEND));
     if (!f) return;
   }
   if (logDropped) {

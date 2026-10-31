@@ -90,12 +90,18 @@ bool crashed(esp_reset_reason_t r) {
 
 void breadcrumbs(esp_reset_reason_t r) {
   if (!crashed(r) || !ringValid() || gRing.len == 0) return;
-  midad_logf("crash: %s reset; the last %lu bytes the previous run logged:", resetName(r), static_cast<unsigned long>(gRing.len));
+  // midad_logf feeds the ring, so copy the previous run's tail out first
+  // and start this run's ring empty.
+  static char tail[sizeof gRing.buf];
+  const uint32_t len = gRing.len;
+  const uint32_t start = (gRing.head + sizeof gRing.buf - len) % sizeof gRing.buf;
+  for (uint32_t i = 0; i < len; i++) tail[i] = gRing.buf[(start + i) % sizeof gRing.buf];
+  ringReset();
+  midad_logf("crash: %s reset; the last %lu bytes the previous run logged:", resetName(r), static_cast<unsigned long>(len));
   char line[200];
   size_t n = 0;
-  const uint32_t start = (gRing.head + sizeof gRing.buf - gRing.len) % sizeof gRing.buf;
-  for (uint32_t i = 0; i < gRing.len; i++) {
-    const char c = gRing.buf[(start + i) % sizeof gRing.buf];
+  for (uint32_t i = 0; i < len; i++) {
+    const char c = tail[i];
     if (c == '\n' || n == sizeof line - 1) {
       if (n) {
         line[n] = 0;
