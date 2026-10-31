@@ -1010,6 +1010,7 @@ pub const GET_BRIGHTNESS: i32 = 0;
 pub const GET_WARMTH: i32 = 1;
 pub const GET_ONEBIT: i32 = 2;
 pub const GET_FULL_EVERY: i32 = 3;
+pub const GET_SLEEP_CLOCK: i32 = 4;
 
 /// # Safety
 /// `r` must come from `midad_open`.
@@ -1022,6 +1023,8 @@ pub unsafe extern "C" fn midad_get(r: *mut Reader, key: i32) -> i32 {
         GET_WARMTH => s.warmth as i32,
         GET_ONEBIT => s.onebit as i32,
         GET_FULL_EVERY => s.full_refresh_every as i32,
+        // The clock is the chosen sleep screen (whether or not the time is set).
+        GET_SLEEP_CLOCK => (s.sleep_screen == quran_core::app::SleepScreen::Clock && reader.app.caps.clock) as i32,
         _ => -1,
     }
 }

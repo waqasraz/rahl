@@ -119,7 +119,7 @@ fn unescape_ssid(s: &str) -> String {
         if b[i] == b'\\' && i + 1 < b.len() {
             match b[i + 1] {
                 b'x' if i + 3 < b.len() => {
-                    if let Ok(v) = u8::from_str_radix(&s[i + 2..i + 4], 16) {
+                    if let Some(v) = std::str::from_utf8(&b[i + 2..i + 4]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                         out.push(v);
                         i += 4;
                         continue;
@@ -216,7 +216,10 @@ pub struct Wifi {
     iface: String,
     module: String,
     platform: String,
+    /// `up` has started loading things (so `down` has work to do).
     up: bool,
+    /// `up` finished: driver loaded, wpa_supplicant answering.
+    ready: bool,
     /// The network the interface is associated with and has an address on.
     joined: Option<String>,
 }
@@ -224,7 +227,14 @@ pub struct Wifi {
 impl Wifi {
     pub fn from_env() -> Wifi {
         let get = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| d.to_string());
-        Wifi { iface: get("INTERFACE", "eth0"), module: get("WIFI_MODULE", "dhd"), platform: get("PLATFORM", "mx50-ntx"), up: false, joined: None }
+        Wifi { iface: get("INTERFACE", "eth0"), module: get("WIFI_MODULE", "dhd"), platform: get("PLATFORM", "mx50-ntx"), up: false, ready: false, joined: None }
+    }
+
+    /// Is any part of the Wi-Fi driver loaded (by us, or left behind by a
+    /// reader that exited in the middle of a request)? The device must
+    /// not suspend while it is.
+    pub fn loaded(&self) -> bool {
+        module_loaded("sdio_wifi_pwr") || module_loaded(&self.module)
     }
 
     pub fn describe(&self) -> String {
@@ -237,10 +247,13 @@ impl Wifi {
 
     /// Load the driver and start wpa_supplicant (no network yet).
     pub fn up(&mut self, log: &Log) -> Result<(), String> {
-        if self.up {
+        if self.ready {
             return Ok(());
         }
         log.line(&self.describe());
+        // Before the first insmod: if any step fails, `down` still undoes
+        // the ones that worked.
+        self.up = true;
         dvfs(true);
         if !module_loaded("sdio_wifi_pwr") {
             run(log, "insmod", &[&self.driver("sdio_wifi_pwr")], Duration::from_secs(10)).map_err(|e| format!("Wi-Fi power driver: {e}"))?;
@@ -252,7 +265,6 @@ impl Wifi {
             // The driver brings the interface up asynchronously.
             std::thread::sleep(Duration::from_secs(1));
         }
-        self.up = true;
         // Powering the chip up enumerates it on SDIO in the background;
         // the interface appears when the driver has probed it.
         let dev = PathBuf::from(format!("/sys/class/net/{}", self.iface));
@@ -275,6 +287,7 @@ impl Wifi {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(6) {
             if Ctrl::open(&self.iface).and_then(|c| c.cmd("PING")).map(|r| r.starts_with("PONG")).unwrap_or(false) {
+                self.ready = true;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -357,10 +370,16 @@ impl Wifi {
         Ok(())
     }
 
-    /// Stop everything `up` started and unload the driver.
+    /// Stop everything `up` started and unload the driver. Keyed on what
+    /// is loaded rather than on `up` alone, so it also clears what a
+    /// previous reader left (called at start for that).
     pub fn down(&mut self, log: &Log) {
-        if !self.up {
+        let socket = Path::new(CTRL_DIR).join(&self.iface);
+        if !self.up && !self.loaded() && !socket.exists() {
             return;
+        }
+        if !self.up {
+            log.line("wifi: driver loaded (left by a previous run, or would not unload): switching it off");
         }
         if let Ok(c) = Ctrl::open(&self.iface) {
             let _ = c.cmd("TERMINATE");
@@ -372,14 +391,24 @@ impl Wifi {
         }
         let _ = run(log, "ifconfig", &[&self.iface, "down"], Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(200));
-        let _ = run(log, "rmmod", &[&self.module], Duration::from_secs(10));
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = run(log, "rmmod", &["sdio_wifi_pwr"], Duration::from_secs(10));
+        if module_loaded(&self.module) {
+            let _ = run(log, "rmmod", &[&self.module], Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if module_loaded("sdio_wifi_pwr") {
+            let _ = run(log, "rmmod", &["sdio_wifi_pwr"], Duration::from_secs(10));
+        }
         let _ = fs::remove_file(CONF);
+        let _ = fs::remove_file(&socket);
         dvfs(false);
         self.up = false;
+        self.ready = false;
         self.joined = None;
-        log.line("wifi: off");
+        if self.loaded() {
+            log.line("wifi: off, but the driver would not unload");
+        } else {
+            log.line("wifi: off");
+        }
     }
 }
 

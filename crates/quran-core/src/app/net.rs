@@ -171,9 +171,21 @@ impl WifiConfig {
                 _ => {}
             }
         }
-        w.ssid.truncate(32);
-        w.password.truncate(64);
+        truncate_at_char(&mut w.ssid, 32);
+        truncate_at_char(&mut w.password, 64);
         w
+    }
+}
+
+/// At most `max` bytes, cut at a character boundary (a hand-edited file
+/// may hold any text).
+fn truncate_at_char(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut n = max;
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        s.truncate(n);
     }
 }
 
@@ -190,6 +202,17 @@ mod tests {
         let hand = "# my network\r\nssid=My Net\r\npassword=p=ss#1\r\n";
         let w = WifiConfig::from_text(hand);
         assert_eq!((w.ssid.as_str(), w.password.as_str()), ("My Net", "p=ss#1"));
+    }
+
+    #[test]
+    fn long_values_cut_at_a_character() {
+        // 11 three-byte characters (33 bytes), and 65 bytes of two-byte ones.
+        let text = alloc::format!("ssid={}\npassword={}x\n", "网".repeat(11), "é".repeat(32));
+        let w = WifiConfig::from_text(&text);
+        assert_eq!(w.ssid, "网".repeat(10));
+        assert_eq!(w.password, "é".repeat(32));
+        let hex = alloc::format!("ssid_hex={}\n", hex(&"网".repeat(11)));
+        assert_eq!(WifiConfig::from_text(&hex).ssid, "网".repeat(10));
     }
 
     #[test]

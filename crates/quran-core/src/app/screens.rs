@@ -745,7 +745,9 @@ impl App {
             }
             Reply::Update(info) => {
                 self.update_found(&info);
-                if self.state.settings.auto_update && matches!(info, UpdateInfo::Available { .. }) {
+                // Never by itself into the stock firmware's slot: the
+                // confirmation that says so is the user's to see.
+                if self.state.settings.auto_update && !self.caps.stock_slot && matches!(info, UpdateInfo::Available { .. }) {
                     self.request = Some(Request::Install);
                 } else {
                     self.origin = Origin::Screen;
@@ -1280,6 +1282,19 @@ mod tests {
         b.reply(Reply::Update(UpdateInfo::Available { build: 11, version: "0.2.11".into(), size: 1, notes: String::new() }));
         assert_eq!(b.take_request(), None);
         assert_eq!(b.known_update(), Some((11, "0.2.11")));
+        // Automatic, but the install would replace the stock firmware: that
+        // one is confirmed by hand.
+        let mut c = app();
+        c.wifi = a.wifi.clone();
+        c.caps.stock_slot = true;
+        c.state.settings.auto_update = true;
+        c.start_upkeep();
+        c.take_request();
+        c.reply(Reply::Time { utc: 1_793_404_800, zone: None });
+        c.take_request();
+        c.reply(Reply::Update(UpdateInfo::Available { build: 11, version: "0.2.11".into(), size: 1, notes: String::new() }));
+        assert_eq!(c.take_request(), None);
+        assert_eq!(c.known_update(), Some((11, "0.2.11")));
     }
 
     #[test]

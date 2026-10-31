@@ -123,13 +123,19 @@ hidden one), type the password on the keyboard, and the reader joins and
 sets its clock. The network is saved in `wifi.txt` next to the settings
 (`ssid=`, `password=`; it can also be written by hand on a computer).
 "Check for updates" fetches the manifest and, when there is a newer build,
-asks before installing ("Install update" stays on the screen until then).
-"Updates: automatic" lets the daily upkeep install by itself.
+asks before installing ("Install update" stays on the screen until then;
+after a restart it fetches and checks the manifest again first).
+"Updates: automatic" lets the daily upkeep install by itself, except on an
+X4 whose other slot still holds the stock firmware: that first update is
+always confirmed by hand, since it replaces stock.
 
 The daily upkeep runs when the device goes to sleep and the clock was last
 set 20 hours ago or more: join, set the clock (NTP; the server's clock when
-UDP is blocked), check for updates, maybe install, Wi-Fi off. The screen
-does not change for it.
+UDP is blocked), check for updates, maybe install, Wi-Fi off. The sleep
+screen goes up first and does not change for it, except when the clock was
+not set before: the card shows during the upkeep and the clock face
+replaces it once the time is known. An upkeep that fails is not retried
+before the next sleep.
 
 ### X4
 
@@ -142,12 +148,16 @@ does not change for it.
   slot stock did not boot from. The first update therefore goes into the
   stock firmware's slot (the confirmation says so; `flash.py restore` with
   the backup brings stock back), and later updates alternate.
-- **Trial and rollback.** A new build stays on trial until it draws its
-  first screen: the Arduino core's automatic "this build is fine" is turned
-  off (`verifyRollbackLater`), so it stays `PENDING_VERIFY`, and the
-  bootloader (rollback is on in this build configuration) boots the
-  previous slot after any reset before that. `/midad/ota_trial.txt` also
-  counts boots and switches back after three that never reach a screen.
+- **Trial and rollback.** A new build stays on trial until it has opened
+  the pack and drawn a screen: the Arduino core's automatic "this build is
+  fine" is turned off (`verifyRollbackLater`). `/midad/ota_trial.txt`
+  counts the boots and switches back to the previous slot after three
+  that never get that far.
+  `flash.py` never writes the bootloader, so whether the bootloader rolls
+  back on its own depends on the stock one: if it supports rollback, the
+  new build is `PENDING_VERIFY` and any reset before the first page boots
+  the previous slot. A build that hangs without restarting is caught by
+  neither until the device is reset (which counts a boot).
 - USB recovery is unchanged: the ROM download mode is never touched.
 
 ### Kobo
@@ -156,7 +166,10 @@ does not change for it.
   modules, `wpa_supplicant` (0.7.1, `wext`) driven through its control
   socket with a private config (SSID in hex, WPA key pre-hashed), `udhcpc`
   (then `dhcpcd`), all of it undone afterwards: the kernel can hang if it
-  suspends with the driver loaded.
+  suspends with the driver loaded. The reader also takes down at start
+  whatever a previous run left loaded (one stopped by the watchdog in the
+  middle of a request), and dozes instead of suspending while the driver
+  is still loaded.
 - TLS is rustls with a pure-Rust crypto provider (no C toolchain for the
   ARM build); a clock that reads 2011 is floored at the build's date for
   certificate checks.
