@@ -62,6 +62,7 @@ static void usbPhyToSerialJtag();  // defined above setup()
 #include <cstdlib>
 #include <cstring>
 
+#include <driver/gpio.h>
 #include <esp_app_desc.h>
 #include <esp_ota_ops.h>
 #include <sys/time.h>
@@ -173,6 +174,36 @@ static void watchPowerKey(bool on) {
 
 // While watched: a press since the watch began, or the key down now.
 static bool wakeRequested() { return powerWatched && (powerKeyPressed || powerKeyDown()); }
+
+// The board stays on its battery only while power.latch0 (GPIO1 on the X4
+// Pro and Classic) is high. Let go in deep sleep, it switches the whole
+// board off: no timer wakes for the clock, and the power key then powers
+// it from cold and has to be held until the boot drives the latch again,
+// so a tap does nothing (seen 2026-10-31: every wake on battery logged
+// "power on"; on USB power the same sleeps woke on the key). Held high
+// through sleep, as CrossPoint does for its fast wake, the timer and a
+// tap of the key wake it. The cost is the board's sleep current.
+static void holdPowerLatch() {
+  for (const int8_t pin : {BoardConfig::ACTIVE.power.latch0, BoardConfig::ACTIVE.power.latch1}) {
+    if (pin < 0) continue;
+    const auto g = static_cast<gpio_num_t>(pin);
+    gpio_hold_dis(g);
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+    gpio_hold_en(g);
+  }
+}
+
+// First thing at boot, while the latch may still be held from sleep: set
+// the pad up to drive it high, so that when holdPowerRails() releases the
+// hold the line goes straight from held-high to driven-high, never low.
+static void driveLatchHigh() {
+  for (const int8_t pin : {BoardConfig::ACTIVE.power.latch0, BoardConfig::ACTIVE.power.latch1}) {
+    if (pin < 0) continue;
+    pinMode(pin, OUTPUT);
+    digitalWrite(pin, HIGH);
+  }
+}
 
 // The key was down when the page came back (the press that woke the
 // reader, or another while it woke): that press is not a request to sleep.
@@ -919,6 +950,10 @@ static void goToSleep(const char* why, bool keyAsked) {
   // A press in these last milliseconds: the panel and the card are down
   // already, so a restart (whose boot ignores the key's release).
   if (powerKeyPressed || powerKeyDown()) esp_restart();
+  // The board stays powered through sleep (holdPowerLatch), so the light's
+  // pins are parked low and held, not left to float (begin() releases them).
+  frontlight.prepareForDeepSleep();
+  holdPowerLatch();
   freeink::PowerManager::powerDownRailsForSleep();
   freeink::PowerManager::deepSleepUntilPowerButton();
 }
@@ -1014,6 +1049,7 @@ static void clockWake() {
   watchPowerKey(false);
   const int64_t wakeIn = st.shown + 60 - now;
   esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeIn > 0 ? wakeIn : 1) * 1000000ULL + kWakeMarginUs);
+  holdPowerLatch();  // setup's holdPowerRails() released it
   freeink::PowerManager::powerDownRailsForSleep();
   freeink::PowerManager::deepSleepUntilPowerButton();
 }
@@ -1138,6 +1174,7 @@ static void usbPhyToSerialJtag() {
 }
 
 void setup() {
+  driveLatchHigh();
   BoardConfig::holdPowerRails();
   bootMs = millis();
   // The clock's once-a-minute wake never gets past this unless it is time
