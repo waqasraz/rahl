@@ -167,6 +167,36 @@ What the Midād part of the tarball contains:
   nothing would survive to try the next step; it is also why earlier
   hangs after an update left no trace in the log.
 
+## Developer log (test devices)
+
+`devlog=1` in `.adds/midad/midad.cfg` turns `midad.log` into a developer
+log for a few days of use on a test device; the default leaves the ordinary
+log as it is. With it on:
+
+- Every line starts with the local date and time (`10-31 14:32:05.123`, in
+  the zone the clock screen uses) ahead of the uptime, once the clock is set.
+- `touch: Tap { x: 120, y: 640 } after 90 ms down`, `power switch value 1`:
+  every gesture the touch panel produced and every power-switch event, as
+  they arrive.
+- `latency: 612.4 ms from the input to the panel update (events 1.2, render
+  480.1, blit 30.0, refresh 101.1)`: from the poll that saw the input to the
+  panel update handed to the driver (which then takes 400 to 600 ms to show
+  it); `refresh` includes waiting for the previous update to finish.
+- `watchdog: slow: font read for 0.7 s`: any armed step over half a second
+  (a quarter of the budget, 5 s, without the developer log); network steps
+  keep the quarter.
+- `vitals (awake): rss 48120 KiB, free 150200 KiB, load 0.31, battery 84%
+  3912 mV, powered no, up 3120 s`: once a minute while awake, at start and
+  at sleep.
+- `slept 25920 s: battery 84% -> 81%` after each sleep, `upkeep: done after
+  12.3 s` and `SyncTime: 4.1 s` for each network request.
+
+Always on: `clock: moved by +1800 ms against the RTC` at every sync (the
+RTC's drift since the last one). The file is capped at 4 MB with the
+developer log (1 MB without); past that it moves to `midad.1.log`,
+replacing the one before. `python3 tools/devlog.py midad.log` summarises
+either device's log (docs/x4.md, "Developer log").
+
 ## Getting the drive back, whatever the reader does
 
 Plug the cable in, press the reset pinhole on the back with a paper clip,

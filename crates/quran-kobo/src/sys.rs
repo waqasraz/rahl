@@ -10,7 +10,9 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use quran_core::time::Tz;
 
 use crate::watchdog::{self, Phase};
 
@@ -19,35 +21,113 @@ use crate::watchdog::{self, Phase};
 /// flushes the kernel's buffers so a hard reset loses as little as possible:
 /// a half-written FAT is what sends the stock boot script to its
 /// factory-reset screen.
+///
+/// Past its cap (1 MB; 4 MB with the developer log) the file moves to
+/// `midad.1.log`, replacing the one before, so the last cap's worth of
+/// history is always there.
+///
+/// The developer log (`devlog=1` in midad.cfg, for test devices) stamps
+/// every line with the local wall-clock time, and the reader logs more
+/// through [`Log::dev_line`]: input-to-panel latencies, vitals once a
+/// minute, what a sleep cost the battery, how long each network step
+/// took. See docs/kobo.md.
 pub struct Log {
     path: PathBuf,
     t0: Instant,
     enabled: Cell<bool>,
     paused: Cell<bool>,
     dirty: Cell<bool>,
+    dev: bool,
+    tz: Cell<Tz>,
+    /// Lines since the size was last checked.
+    lines: Cell<u32>,
 }
 
 impl Log {
-    pub fn new(path: &Path, enabled: bool) -> Self {
+    pub fn new(path: &Path, enabled: bool, dev: bool) -> Self {
+        let log = Log {
+            path: path.to_path_buf(),
+            t0: Instant::now(),
+            enabled: Cell::new(enabled),
+            paused: Cell::new(false),
+            dirty: Cell::new(false),
+            dev,
+            tz: Cell::new(Tz::UTC),
+            lines: Cell::new(0),
+        };
         if enabled {
             if let Ok(m) = fs::metadata(path) {
-                if m.len() > 1 << 20 {
-                    let _ = fs::remove_file(path);
+                if m.len() > log.cap() {
+                    log.rotate();
                 }
             }
         }
-        Log { path: path.to_path_buf(), t0: Instant::now(), enabled: Cell::new(enabled), paused: Cell::new(false), dirty: Cell::new(false) }
+        log
+    }
+
+    pub fn dev(&self) -> bool {
+        self.dev
+    }
+
+    /// The local time zone for the stamps (the app's).
+    pub fn set_tz(&self, tz: Tz) {
+        self.tz.set(tz);
+    }
+
+    fn cap(&self) -> u64 {
+        if self.dev {
+            4 << 20
+        } else {
+            1 << 20
+        }
+    }
+
+    /// `midad.log` → `midad.1.log` (the one before it goes).
+    fn rotate(&self) {
+        let older = self.path.with_extension("1.log");
+        let _ = fs::remove_file(&older);
+        if fs::rename(&self.path, &older).is_err() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    /// "MM-DD HH:MM:SS.mmm " in local time (developer log, clock set).
+    fn stamp(&self) -> String {
+        if !self.dev {
+            return String::new();
+        }
+        let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) else { return String::new() };
+        let secs = d.as_secs() as i64;
+        if secs < midad_ota::TIME_FLOOR - 86_400 {
+            return String::new();
+        }
+        let l = self.tz.get().local(secs);
+        format!("{:02}-{:02} {:02}:{:02}:{:02}.{:03} ", l.date.month, l.date.day, l.hour, l.minute, l.second, d.subsec_millis())
     }
 
     pub fn line(&self, msg: &str) {
         let t = self.t0.elapsed().as_secs_f64();
-        eprintln!("[{t:9.3}] {msg}");
+        let stamp = self.stamp();
+        eprintln!("{stamp}[{t:9.3}] {msg}");
         if self.enabled.get() && !self.paused.get() {
             let _phase = watchdog::enter(Phase::Log, 0);
             if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&self.path) {
-                let _ = writeln!(f, "[{t:9.3}] {msg}");
+                let _ = writeln!(f, "{stamp}[{t:9.3}] {msg}");
                 self.dirty.set(true);
+                let n = self.lines.get() + 1;
+                self.lines.set(n);
+                if n % 64 == 0 && f.metadata().map(|m| m.len() > self.cap()).unwrap_or(false) {
+                    drop(f);
+                    self.rotate();
+                }
             }
+        }
+    }
+
+    /// A line for the developer log only (not even formatted otherwise).
+    pub fn dev_line(&self, f: impl FnOnce() -> String) {
+        if self.dev {
+            self.line(&f());
         }
     }
 
@@ -416,6 +496,49 @@ pub fn usb_powered() -> Option<bool> {
         }
     }
     seen.then_some(powered)
+}
+
+/// Battery voltage in millivolts, from the first power supply that reports one.
+pub fn battery_millivolts() -> Option<u32> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let dir = fs::read_dir("/sys/class/power_supply").ok()?;
+    for e in dir.flatten() {
+        if let Some(v) = read_trimmed(&e.path().join("voltage_now")).and_then(|v| v.parse::<u64>().ok()) {
+            // Microvolts on this kernel; a driver reporting millivolts stays below 10 000.
+            return Some(if v > 10_000 { (v / 1000) as u32 } else { v as u32 });
+        }
+    }
+    None
+}
+
+/// One line of memory, load and battery for the developer log.
+pub fn vitals(when: &str) -> String {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let rss_kib = fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1).and_then(|p| p.parse::<u64>().ok()))
+        .map(|pages| pages * 4)
+        .unwrap_or(0);
+    let mem_free_kib = fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("MemAvailable:") || l.starts_with("MemFree:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+    let load = fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next().map(String::from)).unwrap_or_default();
+    let up = fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split(['.', ' ']).next().map(String::from)).unwrap_or_default();
+    format!(
+        "vitals ({when}): rss {rss_kib} KiB, free {mem_free_kib} KiB, load {load}, battery {}% {} mV, powered {}, up {up} s",
+        battery_percent().map(|p| p.to_string()).unwrap_or_else(|| "?".into()),
+        battery_millivolts().map(|v| v.to_string()).unwrap_or_else(|| "?".into()),
+        match usb_powered() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "?",
+        }
+    )
 }
 
 /// Battery charge in percent, from the first power supply that reports one.

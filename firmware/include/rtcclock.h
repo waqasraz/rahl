@@ -33,6 +33,10 @@ struct State {
   // (the time then came from the chip's own drifting clock).
   uint32_t wakes;
   uint32_t rtcFails;
+  // How long those wakes kept the chip up: the total and the longest
+  // (milliseconds from the app's start to sleep).
+  uint32_t awakeMsTotal;
+  uint32_t awakeMsMax;
 };
 
 // The state saved before the last deep sleep, if it is intact.
