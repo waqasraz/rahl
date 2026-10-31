@@ -197,6 +197,10 @@ impl Fired {
 pub struct Hooks {
     /// An armed step longer than this is a hang.
     pub budget: Duration,
+    /// An armed step longer than this is reported as slow (a quarter of
+    /// the budget when None; the developer log sets it low). Network
+    /// steps keep the quarter: each takes seconds by nature.
+    pub slow_after: Option<Duration>,
     /// Written every tick while the main thread looks healthy (RAM file
     /// system; the launcher watches it).
     pub heartbeat: Option<PathBuf>,
@@ -233,7 +237,7 @@ fn uptime_secs() -> Option<String> {
 
 /// Start the watchdog thread.
 pub fn start(hooks: Hooks) {
-    let Hooks { budget, heartbeat, on_slow, on_fire } = hooks;
+    let Hooks { budget, slow_after, heartbeat, on_slow, on_fire } = hooks;
     let spawned = std::thread::Builder::new().name("watchdog".into()).stack_size(64 * 1024).spawn(move || {
         let stat_path = format!("/proc/self/task/{}/stat", std::process::id());
         let hz = match unsafe { libc::sysconf(libc::_SC_CLK_TCK) } {
@@ -253,7 +257,11 @@ pub fn start(hooks: Hooks) {
                     on_fire(Fired { phase, detail, for_, cpu: None });
                     return;
                 }
-                if for_ > limit / 4 && warned != Some((phase, detail, since)) {
+                let slow = match slow_after {
+                    Some(s) if phase != Phase::Net => s,
+                    _ => limit / 4,
+                };
+                if for_ > slow && warned != Some((phase, detail, since)) {
                     warned = Some((phase, detail, since));
                     on_slow(&Fired { phase, detail, for_, cpu: None });
                 }

@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstring>
 
+#include "devlog.h"
 #include "midad.h"
 #include "panel.h"
 
@@ -78,10 +79,17 @@ int x4_file_write(const char* path, const uint8_t* buf, uint32_t len) {
 
 // ---------------------------------------------------------------- logging
 
-static char logBuf[6144];
+// Lines wait here between flushes: 6 KB in internal RAM from the first
+// line, 24 KB in PSRAM once the developer log is switched on (it writes
+// several times as much, and a long panel refresh or network wait can
+// keep the loop from flushing for seconds).
+static char logStatic[6144];
+static char* logBuf = logStatic;
+static size_t logCap = sizeof logStatic;
 static size_t logLen = 0;
 static bool logDirty = false;
 static bool logEnabled = true;
+static bool logDev = false;
 static bool logPaused = false;  // while the host owns the card
 static uint32_t logDropped = 0;  // overflows since the last flush
 // Both cores log (the prefetch task through the library): one writer at a time.
@@ -94,14 +102,16 @@ struct LogLocked {
 void x4_log(const uint8_t* msg, size_t len) {
   LogLocked lock;
   const uint32_t t = millis();
-  Serial.printf("[%6lu.%03lu] %.*s\n", static_cast<unsigned long>(t / 1000), static_cast<unsigned long>(t % 1000),
-                static_cast<int>(len), reinterpret_cast<const char*>(msg));
-  if (!logEnabled) return;
-  char line[24];
-  const int h = snprintf(line, sizeof line, "%6lu.%03lu ", static_cast<unsigned long>(t / 1000),
+  // "MM-DD HH:MM:SS.mmm " (developer log, clock known), then the uptime.
+  char head[48];
+  size_t h = devlog::stamp(head, sizeof head);
+  const int u = snprintf(head + h, sizeof head - h, "%6lu.%03lu ", static_cast<unsigned long>(t / 1000),
                          static_cast<unsigned long>(t % 1000));
-  if (h + len + 1 >= sizeof logBuf) return;
-  if (logLen + h + len + 1 >= sizeof logBuf) {
+  if (u > 0) h += static_cast<size_t>(u);
+  Serial.printf("[%.*s] %.*s\n", static_cast<int>(h - 1), head, static_cast<int>(len), reinterpret_cast<const char*>(msg));
+  if (!logEnabled) return;
+  if (h + len + 1 >= logCap) return;
+  if (logLen + h + len + 1 >= logCap) {
     // Never touch the card from here: the caller may be the prefetch task,
     // or the loop outside the reader lock that serialises card access. The
     // loop flushes every two seconds under that lock; a burst that outruns
@@ -110,12 +120,15 @@ void x4_log(const uint8_t* msg, size_t len) {
     logLen = 0;
     logDirty = false;
   }
-  memcpy(logBuf + logLen, line, h);
+  const size_t at = logLen;
+  memcpy(logBuf + logLen, head, h);
   logLen += h;
   memcpy(logBuf + logLen, msg, len);
   logLen += len;
   logBuf[logLen++] = '\n';
   logDirty = true;
+  // The developer log keeps the tail in RTC memory for a boot after a crash.
+  if (logDev) devlog::remember(logBuf + at, logLen - at - 1);
 }
 
 uint32_t x4_millis(void) { return millis(); }
@@ -135,20 +148,49 @@ void x4_panic(const uint8_t* msg, size_t len) {
 
 }  // extern "C"
 
-void midad_log_setup(bool enabled) { logEnabled = enabled; }
+void midad_log_setup(bool enabled, bool dev, uint32_t stallMs) {
+  LogLocked lock;
+  logEnabled = enabled;
+  logDev = enabled && dev;
+  devlog::setup(logDev, stallMs);
+  if (logDev && logBuf == logStatic) {
+    auto* big = static_cast<char*>(heap_caps_malloc(24 * 1024, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (big) {
+      memcpy(big, logStatic, logLen);
+      logBuf = big;
+      logCap = 24 * 1024;
+    }
+  }
+  if (logDev) midad_logf("developer log on (stall threshold %lu ms)", static_cast<unsigned long>(stallMs));
+}
 
-void midad_logf(const char* fmt, ...) {
-  char buf[200];
-  va_list ap;
-  va_start(ap, fmt);
+static void vlogf(const char* fmt, va_list ap) {
+  char buf[256];
   const int n = vsnprintf(buf, sizeof buf, fmt, ap);
-  va_end(ap);
   x4_log(reinterpret_cast<const uint8_t*>(buf), n < 0 ? 0 : (n >= static_cast<int>(sizeof buf) ? sizeof buf - 1 : n));
 }
+
+void midad_logf(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vlogf(fmt, ap);
+  va_end(ap);
+}
+
+void midad_devlogf(const char* fmt, ...) {
+  if (!logDev) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vlogf(fmt, ap);
+  va_end(ap);
+}
+
 void midad_log_pause(bool paused) { logPaused = paused; }
 
-// Append the buffered lines to /midad/midad.log. The file is capped: past
-// 256 KB it starts over, so a chatty week cannot fill the card.
+// Append the buffered lines to /midad/midad.log. The file is capped (256 KB,
+// 1 MB with the developer log): past that it moves to midad.1.log, which
+// replaces the one before, so the last cap's worth is always there and a
+// chatty week cannot fill the card.
 void midad_log_flush(bool force) {
   LogLocked lock;
   static uint32_t lastFlush = 0;
@@ -157,19 +199,25 @@ void midad_log_flush(bool force) {
   lastFlush = millis();
   if (!SdMan.ready()) return;
   const char* path = "/midad/midad.log";
+  const char* older = "/midad/midad.1.log";
+  const uint32_t cap = logDev ? 1024 * 1024 : 256 * 1024;
   FsFile f = SdMan.open(path, O_WRONLY | O_CREAT | O_APPEND);
   if (!f) return;
-  if (f.fileSize() > 256 * 1024) {
+  if (f.fileSize() > cap) {
     f.close();
-    SdMan.remove(path);
+    SdMan.remove(older);
+    if (!SdMan.rename(path, older)) SdMan.remove(path);
     f = SdMan.open(path, O_WRONLY | O_CREAT | O_TRUNC);
     if (!f) return;
   }
   if (logDropped) {
-    char note[80];
-    const int n = snprintf(note, sizeof note, "(log buffer overflowed %lu time(s); lines lost)\n",
+    char note[120];
+    size_t n = devlog::stamp(note, sizeof note);
+    const uint32_t t = millis();
+    const int w = snprintf(note + n, sizeof note - n, "%6lu.%03lu (log buffer overflowed %lu time(s); lines lost)\n",
+                           static_cast<unsigned long>(t / 1000), static_cast<unsigned long>(t % 1000),
                            static_cast<unsigned long>(logDropped));
-    f.write(note, n);
+    if (w > 0) f.write(note, n + static_cast<size_t>(w));
     logDropped = 0;
   }
   f.write(logBuf, logLen);

@@ -140,6 +140,19 @@ pub unsafe extern "C" fn midad_wifi_target(r: *mut Reader, ssid: *mut u8, ssid_c
     1
 }
 
+/// The POSIX rule of the time zone in effect (empty when none is set),
+/// NUL-terminated into `out`; returns 1 when a zone is set. The firmware
+/// stamps its developer log with local time.
+///
+/// # Safety
+/// `r` must come from `midad_open`; `out` holds `cap` bytes (or is null).
+#[no_mangle]
+pub unsafe extern "C" fn midad_zone_posix(r: *mut Reader, out: *mut u8, cap: usize) -> i32 {
+    let posix = r.as_ref().map(|r| r.app.state.time.posix.as_str()).unwrap_or("");
+    put_str(posix, out, cap);
+    (!posix.is_empty()) as i32
+}
+
 /// 1 when the time zone comes from the update server's guess.
 ///
 /// # Safety

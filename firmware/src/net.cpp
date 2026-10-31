@@ -31,6 +31,7 @@ namespace {
 
 String gServer = MIDAD_UPDATE_SERVER;
 bool gOn = false;
+uint32_t gOnSince = 0;
 bool (*gCancel)() = nullptr;
 // Why the station last disconnected (WIFI_REASON_*), for the user's message.
 volatile int gDisconnectReason = 0;
@@ -85,6 +86,7 @@ bool on() {
   esp_wifi_set_storage(WIFI_STORAGE_RAM);
   WiFi.setSleep(true);
   gOn = true;
+  gOnSince = t;
   midad_logf("wifi: on in %lu ms, free heap %u KiB", static_cast<unsigned long>(millis() - t),
              static_cast<unsigned>(ESP.getFreeHeap() / 1024));
   return true;
@@ -95,7 +97,8 @@ void off() {
   WiFi.disconnect(true, true);
   WiFi.mode(WIFI_OFF);
   gOn = false;
-  midad_logf("wifi: off");
+  midad_logf("wifi: off after %lu s on, free heap %u KiB", static_cast<unsigned long>((millis() - gOnSince) / 1000),
+             static_cast<unsigned>(ESP.getFreeHeap() / 1024));
 }
 
 bool isJoined() { return gOn && WiFi.status() == WL_CONNECTED; }
@@ -250,6 +253,7 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     setWhy(why, whyCap, "Bad update server address.");
     return -1;
   }
+  const uint32_t tStart = millis();
   // The body is read off the stream here, so the framing is ours to undo.
   static const char* kHeaders[] = {"Transfer-Encoding"};
   http.collectHeaders(kHeaders, 1);
@@ -259,6 +263,7 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     return -1;
   }
   const int code = http.GET();
+  midad_devlogf("https %s: %d after %lu ms%s", path, code, static_cast<unsigned long>(millis() - tStart), verify ? "" : " (unverified)");
   if (code <= 0) {
     setWhy(why, whyCap, "Could not reach the update server (%s).", http.errorToString(code).c_str());
     midad_logf("https %s%s: %s", path, verify ? "" : " (unverified)", http.errorToString(code).c_str());
@@ -349,6 +354,8 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     }
   }
   http.end();
+  midad_devlogf("https %s: %u bytes in %lu ms%s", path, static_cast<unsigned>(done), static_cast<unsigned long>(millis() - tStart),
+                ok ? "" : " (incomplete)");
   if (!ok) {
     if (cancelled()) setWhy(why, whyCap, "Cancelled.");
     return -1;
