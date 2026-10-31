@@ -111,6 +111,12 @@ What the Midād part of the tarball contains:
   suspend:` with the interrupt lines that fired, because this kernel never
   says what woke it; on this Mini every suspend so far has come back by
   itself about a second in, and that line is how the cause gets named.
+- The daily upkeep (clock, update check; docs/ota.md) runs behind the sleep
+  screen when the clock was last set 20 hours ago or more. A slide of the
+  switch (after the first two seconds, which belong to the slide that asked
+  for sleep), a cable or a charger stops it between steps, switches Wi-Fi
+  off and brings the page back. One that fails or is stopped waits six
+  hours before the next try.
 - USB cable: a prompt appears (from Kobo's udev hook, or from the battery
   reporting a charger when that hook is missed). Tap the top half to connect
   now, the bottom half to keep reading; after `usb_auto_s` seconds (default
@@ -125,13 +131,16 @@ What the Midād part of the tarball contains:
   refresh (GC16) 400–600 ms.
 - Hang watchdog, three layers. (1) The reader notes which blocking step it
   is in (device open, sysfs, font read from the card, file read, render,
-  panel wait or update, log, state write, sync, external command). If one
-  lasts `watchdog_s` (default 20) the panel shows `MIDAD / STUCK n S IN
-  <step> / RESTARTING`, the log gets a `watchdog:` line naming the step,
-  and the reader exits with code 13 so the launcher starts it again; no
-  pinhole reset needed. A step over a quarter of the budget is logged as
-  `watchdog: slow:` and the reader carries on. Waiting for input, suspend
-  and the USB export are never counted. (2) The same thread watches the
+  panel wait or update, log, state write, sync, external command, network).
+  If one lasts `watchdog_s` (default 20; a network step gets three minutes,
+  as setting the clock on a dead network takes about two) the panel
+  shows `MIDAD / STUCK n S IN <step> / RESTARTING`, the log gets a
+  `watchdog:` line naming the step, and the reader exits with code 13 so
+  the launcher starts it again; no pinhole reset needed (a restart also
+  switches off Wi-Fi the last run left on). A step over a quarter of its
+  budget is logged as `watchdog: slow:` and the reader carries on.
+  Waiting for input, suspend and the USB export are never counted.
+  (2) The same thread watches the
   main thread's CPU time: a loop that spins for most of a budget, in any
   phase, is reported as `BUSY LOOP IN <step>` and restarted the same way.
   (3) The thread writes a heartbeat to `/tmp/midad.alive` (RAM) every half
@@ -194,13 +203,43 @@ install again with `out/kobo/full/` and copy the pack back.
   `.kobo/KoboRoot.tgz` (during any USB session) and unplug. The official
   package restores everything.
 
-## Not done yet
+## Wi-Fi, clock and updates
 
-- Over-the-air updates: the reader could fetch `KoboRoot.tgz` and a new pack
-  from a small server (Railway) over Wi-Fi and drop them in place for the
-  next reboot. The device side needs the Wi-Fi module and `wpa_supplicant`
-  from the stock firmware brought up from `start.sh`; parked until the USB
-  path has proven stable.
+Menu → Wi-Fi & updates joins a network (scan, password on the keyboard),
+sets the clock, checks for and installs updates; Menu → Clock & sleep picks
+the sleep screen (hadith or clock), 12/24-hour time, digits, the time zone
+and a Hijri correction. docs/ota.md has the whole picture; Kobo specifics
+(`crates/quran-kobo/src/net.rs`, findings from Kobo's 3.19 firmware and
+KOReader):
+
+- Wi-Fi: `insmod /drivers/$PLATFORM/wifi/sdio_wifi_pwr.ko`, then the
+  `dhd` driver, `wlarm_le up`, the stock `wpa_supplicant` (0.7.1, `-D
+  wext`) on a private config driven through its control socket, `udhcpc`
+  with Kobo's script (then `dhcpcd`); afterwards everything is undone and
+  the modules removed: suspending with the driver loaded can hang the
+  kernel. A reader restarted mid-request (the watchdog) removes what the
+  last one left at start, and the sleep loop dozes rather than suspends
+  while the driver is loaded. The network is saved in
+  `.adds/midad/wifi.txt`.
+- The clock: set by NTP (or the update server's clock), written to the
+  RTC with `RTC_SET_TIME`. While the clock shows, each suspend arms the RTC
+  for the next minute (`RTC_WKALM_SET` against the RTC's own time: the
+  Mini's MSP430 counts the alarm down in 16 bits; only `RTC_AIE_OFF`
+  disarms it). The alarm is armed at least 10 s ahead (the suspend itself
+  takes a few seconds, and an alarm that expires before it is lost);
+  closer to the minute the reader stays up for it. On the alarm's wake the
+  system clock is re-read from the RTC, the time box is redrawn with the
+  fast two-level waveform (the whole face with GC16 on the hour), and the
+  device suspends again. The power key press the kernel reports at every
+  resume is not taken for the user's; whether a wake was the alarm comes
+  from NTX's wake flag where the kernel has it, else from the RTC being
+  within 5 s of the alarm. When suspend fails or no alarm can be set, the
+  reader dozes and redraws on the minute instead. The log gets a line an
+  hour while the clock runs.
+- Updates: the signed `KoboRoot.tgz` is downloaded to `.kobo/` and the
+  reader exits with code 12, so the launcher reboots and rcS installs it.
+  After an update found during sleep the reader goes back to sleep once
+  the boot's USB events have passed (8 s), without offering USB first.
 
 ## Panel specifics handled
 

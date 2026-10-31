@@ -25,6 +25,9 @@
 //! sleep_card=1          show a hadith card while asleep (quran/hadith_480x800.bin, else quran/hadith.bin)
 //! ```
 //!
+//! `/midad/wifi.txt` holds the Wi-Fi network (`ssid=`, `password=`), written
+//! by the Wi-Fi screen or by hand; see `online` for the network C ABI.
+//!
 //! On the host (`--features std`, the default) the `x4_*` calls are backed by
 //! `std::fs` under `out/pack` and `target/midad_host` so the whole pipeline,
 //! rotation included, runs in `cargo test`.
@@ -33,6 +36,7 @@
 
 extern crate alloc;
 
+pub mod online;
 pub mod rotate;
 
 #[cfg(feature = "std")]
@@ -347,6 +351,14 @@ pub const CAP_FRONTLIGHT: u32 = 1;
 pub const CAP_REFLOW: u32 = 2;
 /// The panel can show the two gray tones (4-tone output).
 pub const CAP_GRAY: u32 = 4;
+/// A touch screen (else the keyboard shows a cursor for the buttons).
+pub const CAP_TOUCH: u32 = 8;
+/// The other app slot holds the stock firmware: an update replaces it.
+pub const CAP_STOCK_SLOT: u32 = 16;
+/// Wi-Fi for the clock and updates.
+pub const CAP_WIFI: u32 = 32;
+/// An RTC keeps time through deep sleep (the sleep clock).
+pub const CAP_CLOCK: u32 = 64;
 
 pub struct Reader {
     idx_bytes: Vec<u8>,
@@ -373,6 +385,27 @@ pub struct Reader {
     failed: Vec<FrameKey>,
     cards: Option<SleepCards>,
     dirty: bool,
+    /// Update channel identity: this device's id and the pack it reads.
+    device: String,
+    pack_version: u16,
+    /// The newer release the last check verified.
+    manifest: Option<midad_ota::Manifest>,
+    /// SHA-256 and byte count of an install download in progress.
+    hasher: Option<(midad_ota::Hasher, u64)>,
+    /// Fingerprints of pack.idx and midad.cfg, for `midad_wake_key`.
+    pack_hash: u64,
+    cfg_hash: u64,
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a, 64 bit: a cheap fingerprint, not a security hash.
+fn fnv64(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 static mut LAST_ERROR: [u8; 128] = [0; 128];
@@ -427,8 +460,24 @@ impl Reader {
         app.cfg.inset_right = cfg.get_u32("inset_right", app.cfg.inset_right).min(60);
         app.cfg.inset_bottom = cfg.get_u32("inset_bottom", app.cfg.inset_bottom).min(60);
         app.cfg.inset_left = cfg.get_u32("inset_left", app.cfg.inset_left).min(60);
-        app.caps = Caps { frontlight: caps & CAP_FRONTLIGHT != 0, reflow: caps & CAP_REFLOW != 0, sideways: true };
+        app.caps = Caps {
+            frontlight: caps & CAP_FRONTLIGHT != 0,
+            reflow: caps & CAP_REFLOW != 0,
+            sideways: true,
+            wifi: caps & CAP_WIFI != 0,
+            clock: caps & CAP_CLOCK != 0,
+            stock_slot: caps & CAP_STOCK_SLOT != 0,
+            buttons_only: caps & CAP_TOUCH == 0,
+        };
+        app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
+        app.wifi = read_whole(&format!("{BASE_DIR}/wifi.txt"), 4096)
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|t| quran_core::app::WifiConfig::from_text(&t))
+            .unwrap_or_default();
+        let pack_version = PackIndex::parse(&idx_bytes).map(|i| i.version()).unwrap_or(0);
         let cache_kib = cfg.get_u32("cache_kib", 3072);
+        let pack_hash = fnv64(FNV_OFFSET, &idx_bytes);
+        let cfg_hash = fnv64(FNV_OFFSET, cfg.text.as_bytes());
         Ok(Reader {
             idx_bytes,
             pages_len,
@@ -448,6 +497,12 @@ impl Reader {
             failed: Vec::new(),
             cards,
             dirty: false,
+            device: String::from(midad_ota::DEVICE_X4PRO),
+            pack_version,
+            manifest: None,
+            hasher: None,
+            pack_hash,
+            cfg_hash,
         })
     }
 
@@ -547,7 +602,7 @@ impl Reader {
             }
         }
         self.ensure_page_font(self.app.page());
-        let app = App { state: self.app.state.clone(), screen: self.app.screen.clone(), turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+        let app = self.app.clone();
         let frame = self.render_app(&app)?;
         if reading {
             self.frames.push((key, frame.clone()));
@@ -558,7 +613,8 @@ impl Reader {
     /// The reader as it would be after `ev` from here, missing pages
     /// skipped the way `handle` skips them.
     fn turned(&self, ev: Event) -> App {
-        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+        let mut tmp = self.app.clone();
+        tmp.screen = Screen::Reading;
         let (before, third) = (tmp.page(), tmp.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         tmp.handle(ev, &idx);
@@ -620,6 +676,9 @@ impl Reader {
         let text = self.app.state.to_text();
         if !write_whole(&format!("{BASE_DIR}/state.txt"), text.as_bytes()) {
             log("could not save state");
+        }
+        if self.app.take_wifi_dirty() && !write_whole(&format!("{BASE_DIR}/wifi.txt"), self.app.wifi.to_text().as_bytes()) {
+            log("could not save wifi.txt");
         }
         self.dirty = false;
     }
@@ -948,6 +1007,33 @@ pub unsafe extern "C" fn midad_save(r: *mut Reader) {
     }
 }
 
+/// A fingerprint of everything the reading page depends on: the page and
+/// its view, the look settings, the bookmark ribbon, the pack, midad.cfg
+/// and this build. A frame the platform kept under the same key (across a
+/// sleep or a restart) is the frame `midad_render` would draw now, so it
+/// can go on the panel before anything is rendered. 0 off the page.
+///
+/// # Safety
+/// `r` must come from `midad_open`.
+#[no_mangle]
+pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
+    let Some(reader) = r.as_ref() else { return 0 };
+    if reader.app.screen != Screen::Reading {
+        return 0;
+    }
+    let k = Reader::key(&reader.app);
+    let s = &reader.app.state.settings;
+    let mut h = fnv64(FNV_OFFSET, &k.page.to_le_bytes());
+    let looks = [k.view as u8, k.sideways, k.third, k.onebit as u8, k.frame, k.ink, s.mode as u8, s.reflow_em_px, reader.app.is_bookmarked() as u8, reader.gray as u8];
+    h = fnv64(h, &looks);
+    h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
+    h = fnv64(h, &reader.pack_hash.to_le_bytes());
+    h = fnv64(h, &reader.cfg_hash.to_le_bytes());
+    h = fnv64(h, midad_ota::VERSION.as_bytes());
+    h = fnv64(h, &midad_ota::BUILD.to_le_bytes());
+    h.max(1)
+}
+
 /// 1 while the page is on screen (not a menu or list).
 ///
 /// # Safety
@@ -969,6 +1055,7 @@ pub const GET_BRIGHTNESS: i32 = 0;
 pub const GET_WARMTH: i32 = 1;
 pub const GET_ONEBIT: i32 = 2;
 pub const GET_FULL_EVERY: i32 = 3;
+pub const GET_SLEEP_CLOCK: i32 = 4;
 
 /// # Safety
 /// `r` must come from `midad_open`.
@@ -981,6 +1068,8 @@ pub unsafe extern "C" fn midad_get(r: *mut Reader, key: i32) -> i32 {
         GET_WARMTH => s.warmth as i32,
         GET_ONEBIT => s.onebit as i32,
         GET_FULL_EVERY => s.full_refresh_every as i32,
+        // The clock is the chosen sleep screen (whether or not the time is set).
+        GET_SLEEP_CLOCK => (s.sleep_screen == quran_core::app::SleepScreen::Clock && reader.app.caps.clock) as i32,
         _ => -1,
     }
 }
@@ -993,6 +1082,29 @@ pub unsafe extern "C" fn midad_get(r: *mut Reader, key: i32) -> i32 {
 pub unsafe extern "C" fn midad_cfg_int(key: *const c_char, default: i32) -> i32 {
     let Ok(key) = CStr::from_ptr(key).to_str() else { return default };
     Config::load().get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// String config value from `/midad/midad.cfg` (or `def`) into `out`,
+/// NUL-terminated and truncated to `cap`. Returns 1 when the key is set.
+///
+/// # Safety
+/// `key` and `def` NUL-terminated (or `def` null); `out` holds `cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn midad_cfg_str(key: *const c_char, def: *const c_char, out: *mut u8, cap: usize) -> i32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let def = if def.is_null() { "" } else { CStr::from_ptr(def).to_str().unwrap_or("") };
+    let Ok(key) = CStr::from_ptr(key).to_str() else { return 0 };
+    let cfg = Config::load();
+    let (v, found) = match cfg.get(key) {
+        Some(v) => (v, true),
+        None => (def, false),
+    };
+    let n = v.len().min(cap - 1);
+    core::ptr::copy_nonoverlapping(v.as_ptr(), out, n);
+    *out.add(n) = 0;
+    found as i32
 }
 
 /// Draw up to three lines of text (NUL-terminated, null = empty) centred on

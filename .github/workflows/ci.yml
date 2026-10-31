@@ -1,0 +1,178 @@
+# Tests and builds on every pull request; on main (a merged pull request)
+# the same, and when every job has passed, the builds are signed and
+# published to the update server, where the readers find them.
+#
+# Release identity: build = the commit count of main (every merge is
+# newer than the last), version = 0.2.<build>. The X4 firmware and the Kobo
+# binary are compiled with it (MIDAD_BUILD etc., read by crates/midad-ota).
+#
+# Secrets: OTA_SIGNING_KEY (the Ed25519 seed whose public key is in
+# crates/midad-ota/src/keys.rs) and OTA_RELEASE_TOKEN (the server's
+# RELEASE_TOKEN). Variable (optional): OTA_SERVER.
+#
+# Actions are pinned to commits (tags can move): the publish job runs
+# them before it holds the signing key.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A newer push to a pull request replaces the run; main runs to the end.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The token can only read; no step pushes or comments.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Tests, pack, Kobo build
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build identity
+        run: tools/ci_identity.sh >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+        with:
+          toolchain: stable
+          targets: thumbv7em-none-eabi,armv7-unknown-linux-musleabihf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            server -> target
+      # The three-page test pack's sources (quran.com, QUL, fonts): cached so
+      # a run does not depend on those sites being up.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: data
+          key: quran-data-pages-1-3-v1
+      - name: Test pack (pages 1-3)
+        run: |
+          cargo run --release -p quran-build -- fetch --pages 1-3
+          cargo run --release -p quran-build -- build --pages 1-3
+          cargo run --release -p quran-build -- verify
+      - name: Tests
+        run: cargo test --workspace
+      - name: no_std check
+        run: cargo check -p quran-core --no-default-features --target thumbv7em-none-eabi
+      - name: Update server tests
+        working-directory: server
+        run: cargo test --locked
+      - name: Kobo build
+        run: |
+          cargo build --profile kiosk --target armv7-unknown-linux-musleabihf -p quran-kobo
+          python3 deploy/kobo/build_koboroot.py --out out/kobo
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kobo
+          path: out/kobo/KoboRoot.tgz
+          if-no-files-found: error
+
+  firmware:
+    name: X4 firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          submodules: recursive
+      - name: Build identity
+        run: tools/ci_identity.sh >> "$GITHUB_ENV"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+        with:
+          toolchain: stable
+      # PlatformIO's platform and Xtensa GCC (~1 GB), and the esp Rust
+      # toolchain espup installs: both slow to fetch, so cached.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.platformio
+            ~/.rustup/toolchains/esp
+            ~/export-esp.sh
+          key: x4-toolchains-${{ hashFiles('firmware/platformio.ini') }}-esp-1.97.0.0-v1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target/xtensa"
+          key: xtensa
+      - name: Toolchains
+        run: |
+          pip install platformio
+          if ! rustup run esp rustc --version >/dev/null 2>&1; then
+            curl -sSL -o espup https://github.com/esp-rs/espup/releases/download/v0.19.0/espup-x86_64-unknown-linux-gnu
+            chmod +x espup
+            ./espup install --targets esp32s3 --toolchain-version 1.97.0.0
+          fi
+          rustup run esp rustc --version
+      - name: Build X4 Pro and X4 Classic
+        working-directory: firmware
+        run: |
+          . ~/export-esp.sh
+          pio run -e x4pro
+          # The same Rust library serves both models.
+          MIDAD_RUST=skip pio run -e x4c
+          mkdir -p ../out/fw/x4pro ../out/fw/x4c
+          cp .pio/build/x4pro/firmware.bin ../out/fw/x4pro/
+          cp .pio/build/x4c/firmware.bin ../out/fw/x4c/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: firmware
+          path: out/fw
+          if-no-files-found: error
+
+  publish:
+    name: Publish to the update server
+    needs: [test, firmware]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    # One release at a time, in merge order.
+    concurrency:
+      group: publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build identity
+        run: tools/ci_identity.sh >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+      - name: Arrange the builds
+        run: |
+          mkdir -p release/kobo
+          cp -r artifacts/firmware/x4pro artifacts/firmware/x4c release/
+          cp artifacts/kobo/KoboRoot.tgz release/kobo/
+          ls -lR release
+      - name: Sign and publish
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+          OTA_RELEASE_TOKEN: ${{ secrets.OTA_RELEASE_TOKEN }}
+          OTA_SERVER: ${{ vars.OTA_SERVER }}
+        run: tools/publish_release.sh release

@@ -383,11 +383,30 @@ impl Framebuffer {
 
     /// Refresh the whole panel. `full` flashes (clears ghosting).
     pub fn refresh(&mut self, full: bool, waveform: u32) -> io::Result<()> {
+        let region = Rect { top: 0, left: 0, width: self.var.xres, height: self.var.yres };
+        self.refresh_region(region, full, waveform)
+    }
+
+    /// Refresh only the logical (portrait) rectangle `x, y, w, h`, mapped
+    /// onto the framebuffer the way `blit` maps pixels.
+    pub fn refresh_rect(&mut self, x: usize, y: usize, w: usize, h: usize, full: bool, waveform: u32) -> io::Result<()> {
+        let (x, y) = (x.min(self.width), y.min(self.height));
+        let (w, h) = (w.min(self.width - x), h.min(self.height - y));
+        let region = match self.rotation {
+            Rotation::None => Rect { left: x as u32, top: y as u32, width: w as u32, height: h as u32 },
+            // Logical (x, y) → framebuffer (xres-1-y, x).
+            Rotation::Cw => Rect { left: self.var.xres - (y + h) as u32, top: x as u32, width: h as u32, height: w as u32 },
+            // Logical (x, y) → framebuffer (y, yres-1-x).
+            Rotation::Ccw => Rect { left: y as u32, top: self.var.yres - (x + w) as u32, width: h as u32, height: w as u32 },
+        };
+        self.refresh_region(region, full, waveform)
+    }
+
+    fn refresh_region(&mut self, region: Rect, full: bool, waveform: u32) -> io::Result<()> {
         self.wait_previous();
         let _phase = watchdog::enter(Phase::PanelUpdate, self.marker.wrapping_add(1).max(1));
         self.marker = self.marker.wrapping_add(1).max(1);
         let fd = self.file.as_raw_fd();
-        let region = Rect { top: 0, left: 0, width: self.var.xres, height: self.var.yres };
         let mode = if full { UPDATE_MODE_FULL } else { UPDATE_MODE_PARTIAL };
         let mut v1 = UpdateV1 { region, waveform_mode: waveform, update_mode: mode, marker: self.marker, temp: TEMP_USE_AMBIENT, flags: 0, ..Default::default() };
         if self.ntx {

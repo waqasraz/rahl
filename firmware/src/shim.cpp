@@ -6,6 +6,7 @@
 #include <esp_heap_caps.h>
 #include <esp_system.h>
 
+#include <cstdarg>
 #include <cstring>
 
 #include "midad.h"
@@ -135,6 +136,15 @@ void x4_panic(const uint8_t* msg, size_t len) {
 }  // extern "C"
 
 void midad_log_setup(bool enabled) { logEnabled = enabled; }
+
+void midad_logf(const char* fmt, ...) {
+  char buf[200];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  x4_log(reinterpret_cast<const uint8_t*>(buf), n < 0 ? 0 : (n >= static_cast<int>(sizeof buf) ? sizeof buf - 1 : n));
+}
 void midad_log_pause(bool paused) { logPaused = paused; }
 
 // Append the buffered lines to /midad/midad.log. The file is capped: past
