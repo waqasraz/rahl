@@ -413,7 +413,9 @@ impl Wifi {
 }
 
 /// Set the system clock and write it to the RTC (UTC), so it survives
-/// sleep and reboots.
+/// sleep and reboots. False when the time did not reach the RTC: the
+/// system clock is read back from it after every resume, so the time
+/// would not hold.
 pub fn set_clock(log: &Log, unix_ms: i64) -> bool {
     let tv = libc::timeval { tv_sec: (unix_ms / 1000) as _, tv_usec: ((unix_ms % 1000) * 1000) as _ };
     let ok = unsafe { libc::settimeofday(&tv, core::ptr::null()) } == 0;
@@ -422,10 +424,11 @@ pub fn set_clock(log: &Log, unix_ms: i64) -> bool {
         return false;
     }
     // The RTC must agree: the minute alarm counts against its clock.
-    if !crate::sys::rtc_set(unix_ms / 1000) && run(log, "hwclock", &["-w", "-u"], Duration::from_secs(10)).is_err() {
+    let rtc = crate::sys::rtc_set(unix_ms / 1000) || run(log, "hwclock", &["-w", "-u"], Duration::from_secs(10)).is_ok();
+    if !rtc {
         log.line("could not write the RTC: it keeps its old time");
     }
-    true
+    rtc
 }
 
 /// The current time if the clock looks set (not the RTC's 2011 default).

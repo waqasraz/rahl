@@ -452,7 +452,11 @@ static int doRequest(int req, bool background) {
         }
       }
       if (now == 0) return fail("No time server answered.");
-      rtcclock::set(now);
+      // The minute's wakes and the next boot take the time from the RTC: a
+      // time that did not reach it is not set (one retry for a bus glitch).
+      if (rtcclock::present() && !rtcclock::set(now) && !rtcclock::set(now)) {
+        return fail("The clock chip did not take the time; try again.");
+      }
       Locked lock;
       return midad_reply_time(reader, now, tz, posix);
     }
@@ -685,8 +689,18 @@ static void clockWake() {
   int64_t now = rtcclock::syncSystem();
   st.wakes++;
   if (now <= 0) {
+    // The RTC did not answer: the chip's own clock (kept through deep
+    // sleep, drifting a little) stands in for this minute. Not a full boot:
+    // that would wake the reader onto its page. When that time is not
+    // plausible either, the upkeep's boot (no page) sets the clock and puts
+    // the sleep screen back.
     st.rtcFails++;
     now = static_cast<int64_t>(time(nullptr));
+    if (now < midad_time_floor() || now < st.shown) {
+      if (keyPin >= 0) detachInterrupt(digitalPinToInterrupt(keyPin));
+      upkeepWake = true;
+      return;
+    }
   }
   if (now >= st.upkeepAt || !st.isClock) {
     if (keyPin >= 0) detachInterrupt(digitalPinToInterrupt(keyPin));
