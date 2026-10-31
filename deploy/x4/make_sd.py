@@ -30,10 +30,14 @@ DEFAULT_CFG = """# Midad on the Xteink X4 (see docs/x4.md). All keys optional.
 # cache_kib=3072      glyph bitmap cache budget (PSRAM)
 # gamma=0.8 contrast=1.0 gray_start=64 threshold=110
 # diffuse=1           4-tone text by error diffusion; 0 = fixed band edges (gray_start)
-# sleep_card=1        0 = keep the page while asleep
+# sleep_card=1        0 = keep the page while asleep (Menu > Clock & sleep picks hadith or clock)
 # touch_mirror_x=0 touch_mirror_y=0
 # inset_top=10 inset_right=8 inset_bottom=4 inset_left=8   pixels the case hides at each edge
+# update_server=https://midad-ota-production.up.railway.app   time zone and updates (docs/ota.md)
 # log=1
+#
+# Wi-Fi (used only to set the clock and fetch updates): Menu > Wi-Fi & updates,
+# or a file midad/wifi.txt with two lines:  ssid=NETWORK  and  password=SECRET
 """
 
 

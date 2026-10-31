@@ -13,4 +13,9 @@ path = "src/main.rs"
 [dependencies]
 quran-pack = { workspace = true, features = ["std"] }
 quran-core = { workspace = true, features = ["std"] }
+midad-ota = { workspace = true, features = ["std"] }
+midad-net = { workspace = true }
 libc = "0.2"
+# WPA-PSK keys from passphrases (so wpa_supplicant's config never quotes one).
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha1 = { version = "0.10", default-features = false }

@@ -27,10 +27,15 @@
 //!   gamma=0.8 contrast=1.0    tone curve (see quran_core::output)
 //!   usb_script=/usr/local/Kobo/udev/usb   Kobo's mass-storage export script
 //!   watchdog_s=20             a blocking step longer than this restarts the reader
+//!   update_server=https://…   where the clock's time zone and updates come from
 //!   log=1
+//!
+//! Wi-Fi (`DIR/wifi.txt`, written by the Wi-Fi screen or by hand: `ssid=`,
+//! `password=`) is switched on only to set the clock and fetch updates.
 
 mod fb;
 mod input;
+mod net;
 mod sys;
 mod watchdog;
 
@@ -40,7 +45,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
-use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View};
+use quran_core::app::{Action, App, Caps, Event, Persisted, Reply, Request, Screen, View, WifiConfig};
+use quran_core::clock;
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
 use quran_core::output::{finish, to_gray, ToneCurve};
@@ -68,7 +74,7 @@ const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
 const DEFAULT_WATCHDOG_S: u32 = 20;
 /// Heartbeat for the launcher (tmpfs): see `watchdog`.
 const HEARTBEAT: &str = "/tmp/midad.alive";
-const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
+const UPDATE_TARBALL: &str = net::UPDATE_TARBALL;
 
 struct DiskLoader {
     dir: PathBuf,
@@ -178,6 +184,7 @@ struct Reader {
     cache: GlyphCache,
     app: App,
     state_path: PathBuf,
+    wifi_path: PathBuf,
     canvas: Canvas,
     curve: ToneCurve,
     threshold: u8,
@@ -247,7 +254,8 @@ impl Reader {
         if self.app.screen != Screen::Reading {
             return;
         }
-        let mut tmp = App { state: self.app.state.clone(), screen: Screen::Reading, turns_since_full: self.app.turns_since_full, cfg: self.app.cfg, caps: self.app.caps };
+        let mut tmp = self.app.clone();
+        tmp.screen = Screen::Reading;
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         tmp.handle(Event::Next, &idx);
         let key = Self::key(&tmp);
@@ -281,10 +289,15 @@ impl Reader {
         Ok(finish(canvas, curve, app.state.settings.ink, false, 0))
     }
 
-    fn save_state(&self, log: &Log) {
+    fn save_state(&mut self, log: &Log) {
         let _phase = watchdog::enter(Phase::State, 0);
         if let Err(e) = fs::write(&self.state_path, self.app.state.to_text()) {
             log.line(&format!("could not save state: {e}"));
+        }
+        if self.app.take_wifi_dirty() {
+            if let Err(e) = fs::write(&self.wifi_path, self.app.wifi.to_text()) {
+                log.line(&format!("could not save wifi.txt: {e}"));
+            }
         }
         log.mark_dirty();
     }
@@ -592,9 +605,152 @@ fn drain_inputs(keys: &mut [Device], touch: &mut Option<Touch>) {
     }
 }
 
-/// Show a card, suspend, and on wake-up put the page back. When the kernel
-/// refuses to suspend the device dozes on the card (touch ignored) and
-/// retries every 30 s until the power switch is used.
+/// The clock on the sleep screen: the face as last drawn, and the minute
+/// it shows.
+struct ClockSleep {
+    canvas: Canvas,
+    layout: clock::Layout,
+    minute: i64,
+    day: i64,
+}
+
+impl ClockSleep {
+    /// Draw the whole face with a full refresh; `None` when the clock is
+    /// not chosen, not set, or has no type to draw with.
+    fn start(app: &App, fb: &mut Framebuffer, log: &Log) -> Option<ClockSleep> {
+        if !app.sleep_clock() {
+            return None;
+        }
+        let now = app.now?;
+        let a = clock::assets::embedded()?;
+        let layout = app.clock_layout();
+        let mut canvas = Canvas::new(fb.width, fb.height);
+        let t = Instant::now();
+        {
+            let _phase = watchdog::enter(Phase::Render, 0);
+            clock::draw(&mut canvas, &a, &app.clock_face(now, sys::battery_percent()), &layout);
+        }
+        fb.blit(&clock::to_gray16(&canvas, &layout));
+        let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+        fb.wait_previous();
+        log.line(&format!("sleep clock drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
+        let (off, _) = app.tz().offset_at(now);
+        Some(ClockSleep { canvas, layout, minute: now / 60, day: (now + off as i64).div_euclid(86_400) })
+    }
+
+    /// Unix time of the next minute boundary.
+    fn next_minute(&self) -> i64 {
+        (self.minute + 1) * 60
+    }
+
+    /// Bring the face up to date: the time box alone with the fast
+    /// two-level waveform, or (a new day, or on the hour against ghosting)
+    /// everything with a full refresh.
+    fn tick(&mut self, app: &App, fb: &mut Framebuffer, log: &Log) {
+        let Some(now) = net::now() else { return };
+        if now / 60 == self.minute {
+            return;
+        }
+        let Some(a) = clock::assets::embedded() else { return };
+        let face = app.clock_face(now, sys::battery_percent());
+        let (off, _) = app.tz().offset_at(now);
+        let day = (now + off as i64).div_euclid(86_400);
+        let full = day != self.day || face.minute == 0;
+        {
+            let _phase = watchdog::enter(Phase::Render, 0);
+            if full {
+                self.canvas.clear();
+                clock::draw(&mut self.canvas, &a, &face, &self.layout);
+            } else {
+                clock::draw_time(&mut self.canvas, &a, &face, &self.layout);
+            }
+        }
+        fb.blit(&clock::to_gray16(&self.canvas, &self.layout));
+        let r = if full {
+            fb.refresh(true, fb::WAVEFORM_GC16)
+        } else {
+            let t = self.layout.time;
+            fb.refresh_rect(t.x.max(0) as usize, t.y.max(0) as usize, t.w as usize, t.h as usize, false, fb::WAVEFORM_DU)
+        };
+        if let Err(e) = r {
+            log.line(&format!("clock refresh failed: {e}"));
+        }
+        fb.wait_previous();
+        self.minute = now / 60;
+        self.day = day;
+    }
+}
+
+/// Wait up to `ms` for a reason to be awake, keeping the clock current
+/// meanwhile (the waits are cut at minute boundaries).
+#[allow(clippy::too_many_arguments)]
+fn doze(
+    ms: u64,
+    clock: &mut Option<ClockSleep>,
+    reader: &Reader,
+    fb: &mut Framebuffer,
+    keys: &mut [Device],
+    fifo: &mut Option<StatusFifo>,
+    status_lines: &mut Vec<String>,
+    powered_before: Option<bool>,
+    log: &Log,
+) -> Wake {
+    let end = Instant::now() + Duration::from_millis(ms);
+    loop {
+        let left = end.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if left == 0 {
+            return Wake::None;
+        }
+        let slice = match (clock.as_ref(), net::now()) {
+            (Some(c), Some(now)) => left.min(((c.next_minute() - now).max(1) * 1000) as u64),
+            _ => left,
+        };
+        let reason = wait_wake(keys, fifo, status_lines, powered_before, slice as i32, Some(log));
+        if reason != Wake::None {
+            return reason;
+        }
+        if let Some(c) = clock.as_mut() {
+            c.tick(&reader.app, fb, log);
+        }
+    }
+}
+
+/// Daily upkeep before sleeping: set the clock, check for an update and,
+/// when updates are automatic, stage it and reboot to install (the reader
+/// then goes straight back to sleep). Nothing shows on the panel.
+fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log) {
+    log.line("upkeep: setting the clock, checking for updates");
+    reader.app.start_upkeep();
+    while let Some(req) = reader.app.take_request() {
+        let target = reader.app.join_target().clone();
+        let auto = reader.app.state.time.zone == quran_core::app::ZONE_AUTO;
+        match online.execute(req, &target, auto, log, &mut |_, _| {}) {
+            Done::Reply(r) => {
+                reader.app.now = net::now();
+                if reader.app.reply(r) == Action::Save {
+                    reader.save_state(log);
+                }
+            }
+            Done::Reboot => {
+                online.wifi.down(log);
+                let _ = fs::write(&online.sleep_marker, "installed during sleep\n");
+                reader.save_state(log);
+                log.line("upkeep: update staged, rebooting to install it");
+                log.sync_if_dirty();
+                process::exit(EXIT_REBOOT);
+            }
+        }
+    }
+    online.wifi.down(log);
+    reader.app.now = net::now();
+}
+
+/// Show a card or the clock, suspend, and on wake-up put the page back.
+/// When the kernel refuses to suspend the device dozes on the card (touch
+/// ignored) and retries every 30 s until the power switch is used. With
+/// the clock showing, an RTC alarm wakes the device each minute to move
+/// it on (or the doze does, when suspend or the alarm fails).
+#[allow(clippy::too_many_arguments)]
 fn sleep_cycle(
     reader: &mut Reader,
     fb: &mut Framebuffer,
@@ -606,37 +762,67 @@ fn sleep_cycle(
     log: &Log,
     waveform: u32,
     why: &str,
+    online: &mut Online,
 ) {
     log.line(&format!("{why}: sleeping"));
     reader.save_state(log);
     fb.wait_previous();
+    reader.app.now = net::now();
+    let due = match reader.app.now {
+        Some(now) => reader.app.upkeep_due(now),
+        // Never set, but there is a network to set it from.
+        None => reader.app.caps.wifi && reader.app.wifi.is_set(),
+    };
+    // A clock that was never set is set first, so the face can show;
+    // otherwise the sleep screen goes up at once and the upkeep runs
+    // behind it.
+    let early = due && reader.app.now.is_none();
+    if early {
+        upkeep(reader, online, log);
+    }
     let t = Instant::now();
-    let card = cards.and_then(|c| c.next()).and_then(|bytes| match reader.card_frame(&bytes) {
-        Ok(lum) => Some(lum),
-        Err(e) => {
-            log.line(&format!("sleep card failed: {e}"));
-            None
+    let mut clock = ClockSleep::start(&reader.app, fb, log);
+    if clock.is_none() {
+        let card = cards.and_then(|c| c.next()).and_then(|bytes| match reader.card_frame(&bytes) {
+            Ok(lum) => Some(lum),
+            Err(e) => {
+                log.line(&format!("sleep card failed: {e}"));
+                None
+            }
+        });
+        match card {
+            Some(lum) => {
+                fb.blit(&lum);
+                let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+                fb.wait_previous();
+                log.line(&format!("sleep card drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
+                log_panel(fb, log);
+            }
+            None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
         }
-    });
-    match card {
-        Some(lum) => {
-            fb.blit(&lum);
-            let _ = fb.refresh(true, fb::WAVEFORM_GC16);
-            fb.wait_previous();
-            log.line(&format!("sleep card drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
-            log_panel(fb, log);
+    }
+    if due && !early {
+        upkeep(reader, online, log);
+        // The clock may have been corrected.
+        if let Some(c) = clock.as_mut() {
+            c.tick(&reader.app, fb, log);
         }
-        None => show_message(fb, &["SLEEPING", "SLIDE THE POWER SWITCH TO WAKE"], false),
     }
     log.sync_if_dirty();
     let powered_before = sys::usb_powered();
     let mut unexplained: u32 = 0;
+    // Minute ticks since the last log line: every line is a write to the
+    // card, so a clock that wakes 1440 times a day logs once an hour.
+    let mut ticks: u32 = 0;
     loop {
         // The switch, a USB cable and external power are honoured at every
         // stage: while the kernel winds down, right after a resume, and
         // while dozing between retries.
-        log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
-        log.sync_if_dirty();
+        let chatty = clock.is_none() || ticks.is_multiple_of(60);
+        if chatty {
+            log.line(if unexplained == 0 { "entering suspend" } else { "entering suspend again" });
+            log.sync_if_dirty();
+        }
         sys::suspend_prepare(log);
         // The stock software waits 2 s here; less and the kernel's own
         // wind-down (touch, USB) is still running when "mem" arrives.
@@ -646,10 +832,28 @@ fn sleep_cycle(
             sys::suspend_finish();
             break;
         }
+        // The clock's alarm, armed last, against the RTC's own time.
+        let target = if clock.is_some() { sys::rtc_wake_next_minute(log) } else { None };
+        if clock.is_some() && target.is_none() {
+            // No alarm: a suspend would stop the clock. Doze instead.
+            sys::suspend_finish();
+            let reason = doze(60_000, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
+            if reason != Wake::None {
+                log.line(&format!("woke up while dozing: {reason:?}"));
+                break;
+            }
+            continue;
+        }
+        // Clear a stale "the alarm woke us" latch before sleeping.
+        let _ = sys::rtc_woke_us();
         let t = Instant::now();
-        let irq_before = sys::interrupts();
+        let irq_before = if chatty { sys::interrupts() } else { Vec::new() };
         let entered = sys::suspend_enter(log);
         sys::suspend_finish();
+        if clock.is_some() {
+            // The kernel's own restore of the wall clock drifts each time.
+            sys::clock_from_rtc();
+        }
         match entered {
             Ok(()) => {
                 // This kernel sometimes comes straight back from suspend with
@@ -657,25 +861,40 @@ fn sleep_cycle(
                 // A real wake-up shows a power-switch event, a status line
                 // from udev or a change of external power within a moment.
                 let slept_ms = t.elapsed().as_millis();
-                // The lines that fired include the one that woke us; the
-                // kernel itself never says.
-                log.line(&format!("irqs over suspend: {}", sys::interrupts_diff(&irq_before, &sys::interrupts())));
-                let reason = wait_wake(keys, fifo, status_lines, powered_before, 1500, Some(log));
+                if chatty {
+                    // The lines that fired include the one that woke us; the
+                    // kernel itself never says.
+                    log.line(&format!("irqs over suspend: {}", sys::interrupts_diff(&irq_before, &sys::interrupts())));
+                }
+                // Was it the clock's alarm? The NTX latch says so where the
+                // kernel has it; else the RTC has reached the target.
+                let alarm = target.is_some_and(|at| sys::rtc_woke_us() == Some(true) || sys::rtc_read().is_some_and(|now| now >= at - 1));
+                let reason = wait_wake(keys, fifo, status_lines, powered_before, if alarm { 600 } else { 1500 }, if chatty { Some(log) } else { None });
                 // NTX kernels report a power-key press after every resume,
                 // whatever woke the device: it is already queued when the
                 // wait starts (logged at +0 ms). A press that arrives later
                 // in the wait is the user's, however short the sleep was;
                 // treating it as noise made the switch look dead. A cable
-                // or a power change is always real.
+                // or a power change is always real. After the clock's alarm
+                // a press at once is that queued one, not the user's.
                 let genuine = match reason {
                     Wake::None => false,
-                    Wake::Switch { after_ms } => slept_ms >= 5000 || after_ms > 400,
+                    Wake::Switch { after_ms } => after_ms > 400 || (!alarm && slept_ms >= 5000),
                     Wake::Status | Wake::Power => true,
                 };
                 if genuine {
                     log.line(&format!("woke up after {} s: {reason:?} ({} status lines)", slept_ms / 1000, status_lines.len()));
                     log.sync_if_dirty();
                     break;
+                }
+                if alarm {
+                    // Move the time on and sleep again at once.
+                    if let Some(c) = clock.as_mut() {
+                        c.tick(&reader.app, fb, log);
+                    }
+                    ticks = ticks.wrapping_add(1);
+                    unexplained = 0;
+                    continue;
                 }
                 unexplained += 1;
                 log.line(&format!("unexplained wake-up after {slept_ms} ms ({unexplained}, saw {reason:?})"));
@@ -695,7 +914,7 @@ fn sleep_cycle(
                     4..=6 => 15,
                     _ => 60,
                 };
-                let reason = wait_wake(keys, fifo, status_lines, powered_before, delay_s * 1000, Some(log));
+                let reason = doze(delay_s * 1000, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
                 if reason != Wake::None {
                     log.line(&format!("woke up while dozing: {reason:?}"));
                     break;
@@ -704,7 +923,7 @@ fn sleep_cycle(
             Err(e) => {
                 log.line(&format!("suspend refused: {e}; dozing (retry in 30 s; switch, cable or charger wakes)"));
                 log.sync_if_dirty();
-                let reason = wait_wake(keys, fifo, status_lines, powered_before, 30_000, Some(log));
+                let reason = doze(30_000, &mut clock, reader, fb, keys, fifo, status_lines, powered_before, log);
                 if reason != Wake::None {
                     log.line(&format!("woke up while dozing: {reason:?}"));
                     break;
@@ -712,10 +931,131 @@ fn sleep_cycle(
             }
         }
     }
+    if clock.is_some() {
+        sys::rtc_wake_clear();
+    }
     // Whatever the wake-up press produced is not a page turn.
     std::thread::sleep(Duration::from_millis(150));
     drain_inputs(keys, touch);
+    reader.app.now = net::now();
     reader.redraw(fb, waveform, log);
+}
+
+/// Wi-Fi, the update server and the release the last check found.
+struct Online {
+    wifi: net::Wifi,
+    client: Option<midad_net::Client>,
+    manifest: Option<midad_ota::Manifest>,
+    pack_version: u16,
+    /// Written before rebooting to install an update found during sleep,
+    /// so the reader goes back to sleep after the reboot.
+    sleep_marker: PathBuf,
+}
+
+/// The outcome of a request.
+enum Done {
+    Reply(Reply),
+    /// An update is staged: reboot so rcS installs it.
+    Reboot,
+}
+
+impl Online {
+    fn client(&self) -> Result<&midad_net::Client, String> {
+        self.client.as_ref().ok_or_else(|| "No update server is configured (update_server in midad.cfg).".to_string())
+    }
+
+    fn run(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64)) -> Result<Done, String> {
+        let _phase = watchdog::enter(Phase::Net, 0);
+        if req != Request::Scan {
+            if !target.is_set() {
+                return Err("No Wi-Fi network is set up.".into());
+            }
+            self.wifi.join(log, target)?;
+        }
+        Ok(match req {
+            Request::Scan => Done::Reply(Reply::Networks(self.wifi.scan(log)?)),
+            Request::Join => Done::Reply(Reply::Joined),
+            Request::SyncTime => {
+                let (ms, source, st) = midad_net::sync_time(self.client()?, zone_auto).map_err(|e| format!("Could not reach a time server: {e}"))?;
+                log.line(&format!("clock: {ms} ms from {source:?}, zone {:?}", st.as_ref().and_then(|s| s.tz.clone())));
+                net::set_clock(log, ms);
+                let zone = st.and_then(|s| Some((s.tz?, s.posix?)));
+                Done::Reply(Reply::Time { utc: ms / 1000, zone })
+            }
+            Request::CheckUpdate => {
+                let (info, m) = net::check_update(self.client()?, self.pack_version, log)?;
+                self.manifest = m;
+                Done::Reply(Reply::Update(info))
+            }
+            Request::Install => {
+                if self.manifest.is_none() {
+                    let (_, m) = net::check_update(self.client()?, self.pack_version, log)?;
+                    self.manifest = m;
+                }
+                let m = self.manifest.clone().ok_or("There is no newer version to install.")?;
+                net::stage_update(self.client()?, &m, log, &mut *progress)?;
+                Done::Reboot
+            }
+        })
+    }
+
+    fn execute(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64)) -> Done {
+        match self.run(req, target, zone_auto, log, progress) {
+            Ok(d) => d,
+            Err(why) => {
+                log.line(&format!("{req:?} failed: {why}"));
+                Done::Reply(Reply::Failed(why))
+            }
+        }
+    }
+}
+
+/// Do the requests the app made (one may lead to the next, e.g. joining
+/// then setting the clock), redrawing as answers arrive; Wi-Fi goes off
+/// once none is left.
+fn serve_requests(reader: &mut Reader, fb: &mut Framebuffer, online: &mut Online, log: &Log, waveform: u32) {
+    let mut any = false;
+    while let Some(req) = reader.app.take_request() {
+        any = true;
+        let target = reader.app.join_target().clone();
+        let auto = reader.app.state.time.zone == quran_core::app::ZONE_AUTO;
+        let done = {
+            let mut progress = |done: u64, total: u64| {
+                reader.app.reply(Reply::Progress { done, total });
+                if let Ok(lum) = reader.frame() {
+                    fb.blit(&lum);
+                    let _ = fb.refresh(false, waveform);
+                }
+            };
+            online.execute(req, &target, auto, log, &mut progress)
+        };
+        match done {
+            Done::Reply(r) => {
+                reader.app.now = net::now();
+                if reader.app.reply(r) == Action::Save {
+                    reader.save_state(log);
+                }
+                match reader.frame() {
+                    Ok(lum) => {
+                        fb.blit(&lum);
+                        let _ = fb.refresh(false, waveform);
+                    }
+                    Err(e) => log.line(&format!("render error: {e}")),
+                }
+            }
+            Done::Reboot => {
+                online.wifi.down(log);
+                reader.save_state(log);
+                show_message(fb, &["UPDATE READY", "RESTARTING TO INSTALL IT", "THIS TAKES A FEW MINUTES"], false);
+                log.line("update staged: asking the launcher to reboot");
+                log.sync_if_dirty();
+                process::exit(EXIT_REBOOT);
+            }
+        }
+    }
+    if any {
+        online.wifi.down(log);
+    }
 }
 
 /// Diagnostics: show a gray ramp, then mark every tap and log raw/mapped
@@ -1000,8 +1340,22 @@ fn main() {
     layout.width = w as u32;
     layout.height = h as u32;
     app.cfg = layout;
-    // The Mini has no front light; Mode B is not rendered by this build.
-    app.caps = Caps { frontlight: false, reflow: false, sideways: false };
+    // The Mini has no front light; Mode B is not rendered by this build. It
+    // has Wi-Fi and an RTC, so the clock and updates are on offer.
+    app.caps = Caps { frontlight: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false };
+    app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
+    let wifi_path = base.join("wifi.txt");
+    app.wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
+    app.now = net::now();
+    app.battery = sys::battery_percent();
+    let pack_version = PackIndex::parse(&idx_bytes).map(|i| i.version()).unwrap_or(0);
+    let server = cfg.get("update_server", midad_net::DEFAULT_SERVER);
+    let client = midad_net::Client::new(&server, &format!("midad-kobo/{}", midad_ota::VERSION));
+    if client.is_none() {
+        log.line(&format!("update_server {server:?} is not a URL"));
+    }
+    let mut online = Online { wifi: net::Wifi::from_env(), client, manifest: None, pack_version, sleep_marker: base.join("sleep_after_update") };
+    log.line(&format!("midad {} build {} ({}), clock {}", midad_ota::VERSION, midad_ota::BUILD, midad_ota::COMMIT, if app.now.is_some() { "set" } else { "not set" }));
     let mut reader = Reader {
         idx_bytes,
         pages_bin,
@@ -1010,6 +1364,7 @@ fn main() {
         cache: GlyphCache::new(cfg.get_u32("cache_kib", 16384) as usize * 1024),
         app,
         state_path,
+        wifi_path,
         canvas: Canvas::new(w, h),
         curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
         threshold: cfg.get_u32("threshold", 110).min(255) as u8,
@@ -1041,6 +1396,13 @@ fn main() {
     let ok_path = base.join("ok");
     let mut confirmed = ok_path.exists();
     log.line(&format!("page {} first frame {:.1} ms", reader.app.page(), t.elapsed().as_secs_f64() * 1e3));
+
+    // Rebooted to install an update found while asleep: go back to sleep.
+    let mut sleep_first = online.sleep_marker.exists();
+    if sleep_first {
+        let _ = fs::remove_file(&online.sleep_marker);
+        log.line("update installed during sleep: going back to sleep");
+    }
 
     let mut need_prefetch = true;
     let mut usb = Usb::Idle;
@@ -1133,7 +1495,7 @@ fn main() {
                 continue;
             }
         }
-        let mut sleep_now = false;
+        let mut sleep_now = std::mem::replace(&mut sleep_first, false);
         if let Some(p) = power_pressed {
             if p.elapsed() >= Duration::from_secs(1) {
                 log.line("power switch pressed without release: sleeping");
@@ -1181,7 +1543,7 @@ fn main() {
                 log.sync_if_dirty();
             }
             if !idle_sleep.is_zero() && last_activity.elapsed() >= idle_sleep && usb == Usb::Idle {
-                sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "idle");
+                sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "idle", &mut online);
                 touch_errors.reset();
                 key_errors.iter_mut().for_each(Flaky::reset);
                 power_pressed = None;
@@ -1265,7 +1627,7 @@ fn main() {
         }
 
         if sleep_now && usb == Usb::Idle {
-            sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "power switch");
+            sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "power switch", &mut online);
             touch_errors.reset();
             key_errors.iter_mut().for_each(Flaky::reset);
             power_pressed = None;
@@ -1316,6 +1678,7 @@ fn main() {
         }
 
         let mut redraw: Option<bool> = None;
+        reader.app.now = net::now();
         for ev in events {
             if let Some(full) = reader.handle(ev, &log) {
                 redraw = Some(redraw.unwrap_or(false) | full);
@@ -1347,5 +1710,7 @@ fn main() {
             log_panel(&mut fb, &log);
             need_prefetch = reader.app.screen == Screen::Reading;
         }
+        // Network work the last event asked for (the "working" screen is up).
+        serve_requests(&mut reader, &mut fb, &mut online, &log, waveform);
     }
 }

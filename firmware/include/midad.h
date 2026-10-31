@@ -19,6 +19,10 @@ typedef struct midad_reader midad_reader;
 #define MIDAD_CAP_FRONTLIGHT 1u
 #define MIDAD_CAP_REFLOW 2u
 #define MIDAD_CAP_GRAY 4u
+#define MIDAD_CAP_TOUCH 8u        // a touch screen (else the keyboard shows a cursor)
+#define MIDAD_CAP_STOCK_SLOT 16u  // the other app slot holds the stock firmware
+#define MIDAD_CAP_WIFI 32u
+#define MIDAD_CAP_CLOCK 64u       // an RTC keeps time through deep sleep
 
 // Events for midad_event(). `a`/`b` carry the argument where noted.
 #define MIDAD_EV_NEXT 1
@@ -68,6 +72,50 @@ int midad_get(midad_reader* r, int key);
 
 // Integer value of a key in /midad/midad.cfg, or `def`.
 int midad_cfg_int(const char* key, int def);
+// String value of a key in /midad/midad.cfg into `out` (NUL-terminated);
+// returns 1 when the key is present, else 0 and `out` holds `def`.
+int midad_cfg_str(const char* key, const char* def, char* out, size_t cap);
+
+// ---- Wi-Fi, clock and updates (crates/quran-x4/src/online.rs) ----------
+// Requests from midad_take_request().
+#define MIDAD_REQ_NONE 0
+#define MIDAD_REQ_SCAN 1     // answer midad_reply_networks
+#define MIDAD_REQ_JOIN 2     // join midad_wifi_target; answer midad_reply_joined
+#define MIDAD_REQ_SYNC 3     // set the clock; answer midad_reply_time
+#define MIDAD_REQ_CHECK 4    // fetch the manifest; answer midad_reply_manifest
+#define MIDAD_REQ_INSTALL 5  // download midad_update_file, hash, flash, restart
+
+void midad_set_time(midad_reader* r, int64_t utc);  // 0 = the clock is not set
+void midad_set_battery(midad_reader* r, int pct);   // -1 = unknown
+void midad_set_device(midad_reader* r, const char* id);
+int midad_take_request(midad_reader* r);
+int midad_wifi_target(midad_reader* r, char* ssid, size_t ssid_cap, char* pass, size_t pass_cap);
+int midad_zone_auto(midad_reader* r);
+int midad_upkeep_due(midad_reader* r);
+void midad_start_upkeep(midad_reader* r);
+// Each reply returns MIDAD_RESULT_* bits.
+int midad_reply_networks(midad_reader* r, const char* list);  // "rssi\tsecure\tssid\n" lines
+int midad_reply_joined(midad_reader* r);
+int midad_reply_time(midad_reader* r, int64_t utc, const char* tz, const char* posix);
+int midad_reply_progress(midad_reader* r, uint32_t done, uint32_t total);
+int midad_reply_failed(midad_reader* r, const char* why);
+int midad_reply_manifest(midad_reader* r, const uint8_t* text, size_t len);
+int midad_update_file(midad_reader* r, char* path, size_t cap, uint32_t* size, uint32_t* build);
+void midad_hash_begin(midad_reader* r);
+void midad_hash_update(midad_reader* r, const uint8_t* data, size_t len);
+int midad_hash_ok(midad_reader* r);
+uint32_t midad_version(char* out, size_t cap);  // returns the build number
+int64_t midad_time_floor(void);
+// Sleep screen: kind (0 gray, 1 B/W) | 4 when it is the clock; -1 = none.
+int midad_sleep_screen(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
+// The clock without the reader (deep-sleep wakes): settings blob for RTC
+// memory, the whole face, or the two B/W frames of a minute change.
+size_t midad_clock_blob(midad_reader* r, uint8_t* out, size_t cap);
+int midad_clock_face(const uint8_t* blob, size_t len, int64_t utc, int battery, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
+int midad_clock_minute(const uint8_t* blob, size_t len, int64_t utc_old, int64_t utc_new, uint8_t* old_base, uint8_t* new_base, int rotation);
+// 1 when going from utc_old to utc_new needs the whole face (a new local day
+// or hour), 0 when the time box will do.
+int midad_clock_needs_full(const uint8_t* blob, size_t len, int64_t utc_old, int64_t utc_new);
 // Up to three centred text lines on a white frame (any line may be null).
 void midad_message(uint8_t* base, int rotation, const char* l1, const char* l2, const char* l3);
 
