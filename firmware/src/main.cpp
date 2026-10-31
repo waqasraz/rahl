@@ -698,12 +698,14 @@ static void clockWake() {
     now = static_cast<int64_t>(time(nullptr));
     if (now < midad_time_floor() || now < st.shown) {
       if (keyPin >= 0) detachInterrupt(digitalPinToInterrupt(keyPin));
+      rtcclock::save(st);  // the counts, for the boot's log
       upkeepWake = true;
       return;
     }
   }
   if (now >= st.upkeepAt || !st.isClock) {
     if (keyPin >= 0) detachInterrupt(digitalPinToInterrupt(keyPin));
+    rtcclock::save(st);
     upkeepWake = true;
     return;
   }
