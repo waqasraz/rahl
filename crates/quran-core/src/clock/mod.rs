@@ -629,6 +629,27 @@ fn border(canvas: &mut Canvas, l: &Layout) {
     }
 }
 
+/// The B/W base plane of a canvas holding only the time box (as
+/// [`draw_time`] leaves it): packed 1 bpp, MSB first, 1 = white, black
+/// where [`planes`] would make it black. Only the box is looked at, which
+/// is what keeps a minute update cheap.
+pub fn time_bits(canvas: &Canvas, l: &Layout) -> Vec<u8> {
+    let (w, h) = (canvas.width, canvas.height);
+    let stride = w.div_ceil(8);
+    let mut bits = alloc::vec![0xFFu8; stride * h];
+    let ink = ToneCurve::default().lut();
+    let t = l.time;
+    for y in t.y.max(0)..(t.y + t.h).min(h as i32) {
+        let row = y as usize * w;
+        for x in t.x.max(0)..(t.x + t.w).min(w as i32) {
+            if ink[canvas.data[row + x as usize] as usize] >= 128 {
+                bits[y as usize * stride + x as usize / 8] &= !(0x80u8 >> (x % 8));
+            }
+        }
+    }
+    bits
+}
+
 /// 16-level luminance for a face (the Kobo's panel), with the time box in
 /// black and white so a minute update can use the fast two-level waveform.
 pub fn to_gray16(canvas: &Canvas, l: &Layout) -> Vec<u8> {
@@ -735,6 +756,15 @@ mod tests {
         let mut full = Canvas::new(480, 800);
         draw(&mut full, &a, &f, &l);
         assert_eq!(full, c);
+    }
+
+    #[test]
+    fn time_bits_match_the_planes() {
+        let a = assets::embedded().expect("clock.bin");
+        let l = Layout::new(480, 800, Insets::default());
+        let mut c = Canvas::new(480, 800);
+        draw_time(&mut c, &a, &face(), &l);
+        assert_eq!(time_bits(&c, &l), planes(&c, &l).base);
     }
 
     #[test]
