@@ -183,8 +183,9 @@ before the next sleep.
 The builds on the devices before this feature cannot update over the air:
 install the first one by USB, as before.
 
-- X4: `pio run -e x4pro` (or take `firmware.bin` from a CI run's
-  artifacts), then `python deploy/x4/flash.py install --env x4pro --port …`.
+- X4: `cd firmware && pio run -e x4pro` (or take `firmware.bin` from a CI
+  run's artifacts), then from the repository root
+  `python deploy/x4/flash.py install --env x4pro --port …`.
 - Kobo: copy `KoboRoot.tgz` (CI artifact, or `deploy/kobo/build_koboroot.py`)
   to `.kobo/` and eject.
 

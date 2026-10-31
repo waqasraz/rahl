@@ -10,7 +10,7 @@ use core::fmt::Write as _;
 
 use super::keyboard::{Area, Keyboard, Outcome, Purpose};
 use super::net::{Network, Reply, Request, UpdateInfo, WifiConfig};
-use super::{list_page, Action, App, Event, Screen, SleepScreen, Ui, UI_ZOOM};
+use super::{list_page, Action, App, Event, MenuId, Screen, SleepScreen, Ui, UI_ZOOM};
 use crate::canvas::Canvas;
 use crate::clock::{self, Face, Insets, Layout};
 use crate::time::{self, Tz};
@@ -289,18 +289,21 @@ impl App {
                     self.screen = Screen::ClockSettings { cursor: row as u8 };
                     self.clock_activate(row as u8)
                 } else if row == u16::MAX {
-                    self.back_to_menu(5)
+                    self.back_to_menu(MenuId::Clock)
                 } else {
                     Action::None
                 }
             }
             Event::Select => self.clock_activate(cursor),
-            Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(5),
+            Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(MenuId::Clock),
             _ => Action::None,
         }
     }
 
-    fn back_to_menu(&mut self, cursor: u8) -> Action {
+    /// Back to the menu with the cursor on `id`'s row (rows depend on
+    /// the device: no RTC, no clock row).
+    fn back_to_menu(&mut self, id: MenuId) -> Action {
+        let cursor = self.menu().iter().position(|(m, _)| *m == id).unwrap_or(0) as u8;
         self.screen = Screen::Menu { cursor };
         Action::Redraw { full: false }
     }
@@ -403,13 +406,13 @@ impl App {
                     self.screen = Screen::Network { cursor: row as u8 };
                     self.net_activate(rows[row as usize].0)
                 } else if row == u16::MAX {
-                    self.back_to_menu(6)
+                    self.back_to_menu(MenuId::Network)
                 } else {
                     Action::None
                 }
             }
             Event::Select => self.net_activate(rows[cursor as usize].0),
-            Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(6),
+            Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(MenuId::Network),
             _ => Action::None,
         }
     }
@@ -1166,6 +1169,24 @@ mod tests {
 
     fn press(a: &mut App, ev: Event) -> Action {
         a.handle_extra(ev).unwrap_or(Action::None)
+    }
+
+    #[test]
+    fn back_lands_on_the_screens_own_menu_row() {
+        // With and without an RTC (no RTC: no "Clock & sleep" row).
+        for clock in [true, false] {
+            let mut a = app();
+            a.caps.clock = clock;
+            a.screen = Screen::Network { cursor: 0 };
+            press(&mut a, Event::Back);
+            let Screen::Menu { cursor } = a.screen else { panic!("not the menu") };
+            assert_eq!(a.menu()[cursor as usize].0, MenuId::Network, "clock {clock}");
+        }
+        let mut a = app();
+        a.screen = Screen::ClockSettings { cursor: 0 };
+        press(&mut a, Event::Back);
+        let Screen::Menu { cursor } = a.screen else { panic!("not the menu") };
+        assert_eq!(a.menu()[cursor as usize].0, MenuId::Clock);
     }
 
     #[test]
