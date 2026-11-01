@@ -165,11 +165,13 @@ pub struct Persisted {
     pub bookmarks: Vec<u16>,
     pub settings: Settings,
     pub time: TimeState,
+    /// The magnified line, so a wake or restart comes back to it.
+    pub zoom: Option<Zoom>,
 }
 
 impl Default for Persisted {
     fn default() -> Self {
-        Persisted { page: 1, bookmarks: Vec::new(), settings: Settings::default(), time: TimeState::default() }
+        Persisted { page: 1, bookmarks: Vec::new(), settings: Settings::default(), time: TimeState::default(), zoom: None }
     }
 }
 
@@ -201,6 +203,14 @@ impl Persisted {
         let _ = writeln!(out, "arabic_digits={}", s.arabic_digits as u8);
         let _ = writeln!(out, "hijri_adjust={}", s.hijri_adjust);
         let _ = writeln!(out, "auto_update={}", s.auto_update as u8);
+        match self.zoom {
+            Some(z) => {
+                let _ = writeln!(out, "zoom={},{}", z.line, if z.forward { "f" } else { "b" });
+            }
+            None => {
+                let _ = writeln!(out, "zoom=off");
+            }
+        }
         let t = &self.time;
         let _ = writeln!(out, "zone={}", t.zone);
         let _ = writeln!(out, "posix={}", t.posix);
@@ -246,6 +256,12 @@ impl Persisted {
                 "arabic_digits" => p.settings.arabic_digits = num == Some(1),
                 "hijri_adjust" => p.settings.hijri_adjust = v.parse::<i8>().map(|n| n.clamp(-2, 2)).unwrap_or(0),
                 "auto_update" => p.settings.auto_update = num == Some(1),
+                "zoom" => {
+                    p.zoom = v.split_once(',').and_then(|(l, d)| {
+                        let line = l.trim().parse::<u8>().ok().filter(|&l| l < 32)?;
+                        Some(Zoom { line, forward: d.trim() != "b" })
+                    })
+                }
                 "zone" => p.time.zone = if v == ZONE_AUTO || crate::tzdb::find(v).is_some() { String::from(v) } else { String::from(ZONE_AUTO) },
                 "posix" => p.time.posix = if crate::time::Tz::parse(v).is_some() { String::from(v) } else { String::new() },
                 "auto_zone" => p.time.auto_zone = String::from(v),
@@ -443,13 +459,14 @@ pub struct App {
     pub firmware: (&'static str, u32),
     request: Option<Request>,
     origin: Origin,
-    /// The magnified line, while one is (not persisted: a restart shows
-    /// the page as it is).
+    /// The magnified line, while one is (kept in `state.zoom` too, so it
+    /// survives sleep and restarts).
     pub zoom: Option<Zoom>,
 }
 
 impl App {
     pub fn new(state: Persisted) -> Self {
+        let zoom = state.zoom;
         App {
             state,
             screen: Screen::Reading,
@@ -464,7 +481,7 @@ impl App {
             firmware: ("dev", 0),
             request: None,
             origin: Origin::Screen,
-            zoom: None,
+            zoom,
         }
     }
 
@@ -808,6 +825,16 @@ impl App {
     /// magnified line needs to find the next ayah line (without it, it
     /// steps through the page's lines one by one).
     pub fn handle_page(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
+        let action = self.handle_page_inner(ev, idx, page);
+        // The zoomed line is saved like the page, so the reader wakes to it.
+        if self.zoom != self.state.zoom {
+            self.state.zoom = self.zoom;
+            return Action::Save;
+        }
+        action
+    }
+
+    fn handle_page_inner(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
         // Only the reading screen knows double taps.
         let ev = match ev {
             Event::DoubleTap { x, y } if self.screen != Screen::Reading || self.state.settings.mode != Mode::Mushaf => Event::Tap { x, y },
@@ -1859,7 +1886,7 @@ mod tests {
         // A double tap on the surah header magnifies the first ayah line.
         let cfg = app.layout_config();
         let y = |line: u8| (cfg.text_top() + (line as f32 + 0.5) * cfg.line_pitch()) as u16;
-        assert_eq!(zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: y(0) }), Action::Redraw { full: false });
+        assert_eq!(zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: y(0) }), Action::Save);
         assert_eq!(zoomed(&app, &bytes), Some((2, 2)));
         // A double tap on a line magnifies that line; another one stops.
         zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: y(6) });
@@ -1881,6 +1908,25 @@ mod tests {
         // Not zoomed, the same tap turns the page.
         zoom_ev(&mut app, &bytes, Event::Tap { x: 10, y: 700 });
         assert_eq!(app.page(), 3);
+    }
+
+    #[test]
+    fn the_zoomed_line_is_saved_and_comes_back() {
+        let bytes = zoom_pack();
+        let mut app = App::new(Persisted::default());
+        app.state.page = 2;
+        app.zoom = Some(Zoom { line: 6, forward: true });
+        // A step changes the line: the state must be saved with it.
+        assert_eq!(zoom_ev(&mut app, &bytes, Event::Next), Action::Save);
+        assert_eq!(app.state.zoom, app.zoom);
+        // Wake / restart: the saved text brings the same line back.
+        let woke = App::new(Persisted::from_text(&app.state.to_text()));
+        assert_eq!(zoomed(&woke, &bytes), zoomed(&app, &bytes));
+        // Stopping is saved too.
+        assert_eq!(zoom_ev(&mut app, &bytes, Event::Back), Action::Save);
+        assert_eq!(Persisted::from_text(&app.state.to_text()).zoom, None);
+        assert_eq!(Persisted::from_text("zoom=99,f\n").zoom, None);
+        assert_eq!(Persisted::from_text("zoom=3,b\n").zoom, Some(Zoom { line: 3, forward: false }));
     }
 
     #[test]
