@@ -14,7 +14,10 @@
 //                 or open the menu, Back = back; Back held 1 s = bookmark
 //   Home pad      (X4 Pro) tap = menu / back to the page, hold = bookmark
 //   touch         (X4 Pro) left third = next, right third = previous, middle
-//                 = menu, swipe = turn, vertical swipe = page a list
+//                 = menu, swipe = turn, vertical swipe = page a list;
+//                 double tap = magnify that line: then the keys and taps
+//                 (upper half back, lower half on) move it a line at a
+//                 time, and a double tap or Back ends it
 //   power         release = sleep; asleep, a press wakes it, also while the
 //                 sleep screen is up and the upkeep still runs behind it
 //                 (the press that woke it is never a sleep)
@@ -34,7 +37,9 @@
 // Config keys read here (/midad/midad.cfg): rotate=1|2 (CW default),
 // idle_sleep_min=10, usb_auto_s=20, log=1, antialias=1, touch_mirror_x,
 // touch_mirror_y (0/1), devlog=0 (the developer log on a test device,
-// devlog.h and docs/x4.md), devlog_stall_ms=100.
+// devlog.h and docs/x4.md), devlog_stall_ms=100. The reader library reads
+// its own keys too (double_tap_ms=300: how long a tap on the page waits for
+// a second; 0 = no double tap, taps act at once).
 // USB PHY selection registers: the OTG stack (USB drive mode) takes the
 // internal PHY, and the choice lives in the RTC domain, so it survives
 // esp_restart. See usbPhyToSerialJtag().
@@ -1562,6 +1567,10 @@ void loop() {
 
   int result = 0;
   uint32_t tLock = 0, tEvents = 0;  // waiting for the reader lock, handling
+  // A tap on the page is held a moment in case a second one makes it a
+  // double tap (magnify a line); the reader hands it over when the wait is
+  // over.
+  static bool tapHeld = false;
   if (pending.n) {
     const uint32_t t = millis();
     Locked lock;
@@ -1572,6 +1581,11 @@ void loop() {
     }
     tEvents = millis() - t - tLock;
     if (devlog::on()) syncLogZone();  // a zone picked on the clock screen
+    tapHeld = (result & MIDAD_RESULT_HELD) != 0;
+  } else if (tapHeld) {
+    Locked lock;
+    result = midad_tick(reader);
+    tapHeld = (result & MIDAD_RESULT_HELD) != 0;
   }
   if (result & MIDAD_RESULT_REDRAW) {
     const uint32_t t = millis();
@@ -1579,7 +1593,7 @@ void loop() {
     if (devlog::on()) {
       // From the update that saw the edge to the panel done with the
       // frame (the press itself was up to a poll earlier).
-      char evs[80];
+      char evs[80] = "held tap";  // a tap handed over by midad_tick
       size_t len = 0;
       for (int i = 0; i < pending.n && len < sizeof evs - 1; i++) {
         const int w = snprintf(evs + len, sizeof evs - len, "%s%s", i ? "+" : "", evName(pending.ev[i]));
