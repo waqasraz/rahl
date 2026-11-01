@@ -435,88 +435,172 @@ struct Pending {
   }
 };
 
-// Gather this update's button and touch edges as reader events. Returns
-// true when the power key asks for sleep.
-static bool collect(Pending& out) {
-  const uint32_t now = millis();
+// ------------------------------------------------------------ input task
+//
+// The keys and the touch panel are read by their own task every 10 ms, so a
+// press or a tap while the loop waits on the panel (a page turn is 0.5-3.5 s
+// of render and refresh) is kept, not lost: InputManager only reports edges
+// it sees on an update, and a tap that begins and ends between two updates
+// was never seen. Each update with something in it becomes an InputFrame on
+// a queue; the loop takes them in order, with the time they happened.
+// After the task starts only it calls input.update(); the loop reads the
+// frames (and inputDown for keys still held).
+
+struct InputFrame {
+  uint32_t ms;
+  uint8_t pressed, released, down;  // button bit masks
+  bool touchDown, touchUp, homeDown, homeTap, homeLong, swipe, tap;
+  float tx, ty;          // touch down point
+  float nx, ny, ex, ey;  // tap point, or swipe start and end
+};
+static QueueHandle_t inputQueue = nullptr;
+static SemaphoreHandle_t inputGate = nullptr;  // held by the task while it polls
+static TaskHandle_t inputTask = nullptr;
+static volatile bool inputPaused = false;
+static volatile uint8_t inputDown = 0;           // buttons down at the last poll
+static volatile uint32_t inputActivity = 0;      // counts polls that saw input
+static volatile uint32_t inputDropped = 0;       // frames lost to a full queue
+
+static void inputPoll() {
+  input.update();
+  InputFrame f{};
+  f.ms = millis();
+  for (uint8_t b = 0; b < 7; b++) {
+    if (input.wasPressed(b)) f.pressed |= 1u << b;
+    if (input.wasReleased(b)) f.released |= 1u << b;
+    if (input.isPressed(b)) f.down |= 1u << b;
+  }
+  inputDown = f.down;
+  bool any = f.pressed || f.released;
+#if FREEINK_CAP_TOUCH
+  f.touchDown = input.wasTouchPressedAt(f.tx, f.ty);
+  f.touchUp = input.wasTouchReleased();
+  f.homeDown = input.wasHomeKeyPressed();
+  f.homeTap = input.wasHomeKeyTapped();
+  f.homeLong = input.wasHomeKeyLongPressed();
+  f.swipe = input.wasSwipe(f.nx, f.ny, f.ex, f.ey);
+  if (!f.swipe) f.tap = input.wasTouchTap(f.nx, f.ny);
+  const bool edge = f.touchDown || f.touchUp || f.homeDown || f.homeTap || f.homeLong || f.swipe || f.tap;
+  if (edge || input.wasTouchActivity()) inputActivity = inputActivity + 1;
+  any = any || edge;
+#endif
+  if (f.pressed || f.released) inputActivity = inputActivity + 1;
+  if (any && xQueueSend(inputQueue, &f, 0) != pdTRUE) inputDropped = inputDropped + 1;
+}
+
+static void inputTaskFn(void*) {
+  for (;;) {
+    xSemaphoreTake(inputGate, portMAX_DELAY);
+    if (!inputPaused) inputPoll();
+    xSemaphoreGive(inputGate);
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+static void startInputTask() {
+  inputQueue = xQueueCreate(32, sizeof(InputFrame));
+  inputGate = xSemaphoreCreateMutex();
+  // Above the loop (priority 1) on the loop's core, so it gets its turn
+  // while the loop renders or waits on the panel.
+  xTaskCreatePinnedToCore(inputTaskFn, "input", 4096, nullptr, 3, &inputTask, CONFIG_ARDUINO_RUNNING_CORE);
+}
+
+// Stop polling (before the touch panel and the keys go down for sleep);
+// returns once a poll in progress is over.
+static void inputPause() {
+  if (!inputTask) return;
+  xSemaphoreTake(inputGate, portMAX_DELAY);
+  inputPaused = true;
+  xSemaphoreGive(inputGate);
+}
+
+// Poll again, forgetting anything queued before the pause.
+static void inputResume() {
+  if (!inputTask) return;
+  xSemaphoreTake(inputGate, portMAX_DELAY);
+  xQueueReset(inputQueue);
+  inputPaused = false;
+  xSemaphoreGive(inputGate);
+}
+
+static bool keyDown(uint8_t b) { return (inputDown >> b) & 1u; }
+
+// Turn one frame's edges into reader events. Returns true when the power
+// key asks for sleep. `at[]` gets each event's time.
+static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
+  const uint32_t now = f.ms;
+  const int before = out.n;
   bool sleepNow = false;
+  const auto pressed = [&](uint8_t b) { return (f.pressed >> b) & 1u; };
+  const auto released = [&](uint8_t b) { return (f.released >> b) & 1u; };
 
   // Developer log: every edge the driver reports, as it reports it, so a
   // press that went nowhere (or a tap the driver never resolved) shows.
   if (devlog::on()) {
     static const char* const kKeys[] = {"back", "confirm", "left", "right", "left side", "right side", "power"};
+    const uint32_t late = millis() - f.ms;
     for (uint8_t b = 0; b < 7; b++) {
-      if (input.wasPressed(b)) midad_devlogf("key %s down", kKeys[b]);
-      if (input.wasReleased(b)) midad_devlogf("key %s up", kKeys[b]);
+      if (pressed(b)) midad_devlogf("key %s down (%lu ms ago)", kKeys[b], static_cast<unsigned long>(late));
+      if (released(b)) midad_devlogf("key %s up (%lu ms ago)", kKeys[b], static_cast<unsigned long>(late));
     }
 #if FREEINK_CAP_TOUCH
-    float tx, ty;
-    if (input.wasTouchPressedAt(tx, ty)) {
+    if (f.touchDown) {
       touchDownMs = now;
       int x, y;
-      touchToPortrait(tx, ty, x, y);
-      midad_devlogf("touch down %d,%d", x, y);
+      touchToPortrait(f.tx, f.ty, x, y);
+      midad_devlogf("touch down %d,%d (%lu ms ago)", x, y, static_cast<unsigned long>(late));
     }
-    if (input.wasTouchReleased()) midad_devlogf("touch up after %lu ms", static_cast<unsigned long>(now - touchDownMs));
-    if (input.wasHomeKeyPressed()) midad_devlogf("home pad down");
+    if (f.touchUp) midad_devlogf("touch up after %lu ms", static_cast<unsigned long>(now - touchDownMs));
+    if (f.homeDown) midad_devlogf("home pad down");
 #endif
   }
 
-  // Power: act on the release of a press seen here, with a one-second hold
-  // fallback for a driver that reports the press edge only. A press that
-  // was already down when the page came back (the one that woke the
-  // reader, or another while it woke: a wake takes seconds, and a second
-  // press is the natural "did it hear me?") is not a request; it is over
-  // once the key is up.
-  if (input.wasPressed(InputManager::BTN_POWER)) {
+  // Power: act on the release of a press seen here (the one-second hold
+  // fallback is in checkHolds). A press that was already down when the
+  // page came back (the one that woke the reader, or another while it
+  // woke: a wake takes seconds, and a second press is the natural "did it
+  // hear me?") is not a request; it is over once the key is up.
+  if (pressed(InputManager::BTN_POWER)) {
     if (powerIgnoreUntilRelease) {
       logf("power key ignored: pressed while waking");
     } else {
-      lastPowerPress = now;
+      lastPowerPress = now ? now : 1;
     }
   }
-  const bool powerReleased = input.wasReleased(InputManager::BTN_POWER);
-  const bool powerHeld = lastPowerPress && (now - lastPowerPress >= 1000) && input.isPressed(InputManager::BTN_POWER);
-  if ((powerReleased && lastPowerPress) || powerHeld) {
+  if (released(InputManager::BTN_POWER)) {
+    if (lastPowerPress) sleepNow = true;
     lastPowerPress = 0;
-    sleepNow = true;
-  }
-  if (powerIgnoreUntilRelease && !input.isPressed(InputManager::BTN_POWER) && !powerKeyDown()) {
     powerIgnoreUntilRelease = false;
   }
 
   // Side keys: Left (BTN_UP) turns forward, Right (BTN_DOWN) back; the
   // reader applies the direction setting and moves list cursors itself.
-  if (input.wasPressed(InputManager::BTN_UP)) out.push(MIDAD_EV_NEXT);
-  if (input.wasPressed(InputManager::BTN_DOWN)) out.push(MIDAD_EV_PREV);
+  if (pressed(InputManager::BTN_UP)) out.push(MIDAD_EV_NEXT);
+  if (pressed(InputManager::BTN_DOWN)) out.push(MIDAD_EV_PREV);
   // Bottom cluster (X4 Classic, X4 and X3): Left/Right page too so a
   // one-handed grip works either way; Confirm selects / opens the menu.
-  if (input.wasPressed(InputManager::BTN_LEFT)) out.push(MIDAD_EV_NEXT);
-  if (input.wasPressed(InputManager::BTN_RIGHT)) out.push(MIDAD_EV_PREV);
-  if (input.wasPressed(InputManager::BTN_CONFIRM)) out.push(MIDAD_EV_SELECT);
-  // Back: short = back, held one second = toggle bookmark (fires once).
-  if (input.wasPressed(InputManager::BTN_BACK)) {
-    lastBackPress = now;
+  if (pressed(InputManager::BTN_LEFT)) out.push(MIDAD_EV_NEXT);
+  if (pressed(InputManager::BTN_RIGHT)) out.push(MIDAD_EV_PREV);
+  if (pressed(InputManager::BTN_CONFIRM)) out.push(MIDAD_EV_SELECT);
+  // Back: short = back, held one second = toggle bookmark (fires once,
+  // while held from checkHolds, or here when the release shows the hold).
+  if (pressed(InputManager::BTN_BACK)) {
+    lastBackPress = now ? now : 1;
     backLongFired = false;
   }
-  if (lastBackPress && !backLongFired && input.isPressed(InputManager::BTN_BACK) && now - lastBackPress >= 1000) {
-    backLongFired = true;
-    out.push(MIDAD_EV_BOOKMARK);
-  }
-  if (input.wasReleased(InputManager::BTN_BACK)) {
-    if (!backLongFired) out.push(MIDAD_EV_BACK);
+  if (released(InputManager::BTN_BACK)) {
+    if (lastBackPress && !backLongFired) out.push(now - lastBackPress >= 1000 ? MIDAD_EV_BOOKMARK : MIDAD_EV_BACK);
     lastBackPress = 0;
   }
 
 #if FREEINK_CAP_TOUCH
   // Capacitive Home pad (X4 Pro): tap = menu, hold = bookmark.
-  if (input.wasHomeKeyTapped()) out.push(MIDAD_EV_MENU);
-  if (input.wasHomeKeyLongPressed()) out.push(MIDAD_EV_BOOKMARK);
-  float nx, ny, ex, ey;
-  if (input.wasSwipe(nx, ny, ex, ey)) {
+  if (f.homeTap) out.push(MIDAD_EV_MENU);
+  if (f.homeLong) out.push(MIDAD_EV_BOOKMARK);
+  if (f.swipe) {
     int x0, y0, x1, y1;
-    touchToPortrait(nx, ny, x0, y0);
-    touchToPortrait(ex, ey, x1, y1);
+    touchToPortrait(f.nx, f.ny, x0, y0);
+    touchToPortrait(f.ex, f.ey, x1, y1);
     const int dx = x1 - x0, dy = y1 - y0;
     if (abs(dx) >= abs(dy)) {
       out.push(MIDAD_EV_SWIPE, dx);
@@ -524,21 +608,32 @@ static bool collect(Pending& out) {
       out.push(MIDAD_EV_SCROLL, dy < 0 ? 1 : 0);
     }
     logf("swipe (%d,%d)->(%d,%d)", x0, y0, x1, y1);
-  } else if (input.wasTouchTap(nx, ny)) {
+  } else if (f.tap) {
     int x, y;
-    touchToPortrait(nx, ny, x, y);
+    touchToPortrait(f.nx, f.ny, x, y);
     out.push(MIDAD_EV_TAP, x, y);
-    logf("tap %d,%d (raw %.3f,%.3f)", x, y, nx, ny);
+    logf("tap %d,%d (raw %.3f,%.3f)", x, y, f.nx, f.ny);
   }
 #endif
+  for (int i = before; i < out.n; i++) at[i] = f.ms;
   return sleepNow;
 }
 
-static bool anyInput() {
-  if (input.wasAnyPressed() || input.wasAnyReleased()) return true;
-#if FREEINK_CAP_TOUCH
-  if (input.wasTouchActivity()) return true;
-#endif
+// Keys still held: power for a second sleeps (for a driver that reports
+// the press edge only), Back for a second toggles the bookmark.
+static bool checkHolds(Pending& out, uint32_t* at, uint32_t now) {
+  if (lastBackPress && !backLongFired && keyDown(InputManager::BTN_BACK) && now - lastBackPress >= 1000) {
+    backLongFired = true;
+    if (out.n < 8) at[out.n] = now;
+    out.push(MIDAD_EV_BOOKMARK);
+  }
+  if (powerIgnoreUntilRelease && !keyDown(InputManager::BTN_POWER) && !powerKeyDown()) {
+    powerIgnoreUntilRelease = false;
+  }
+  if (lastPowerPress && now - lastPowerPress >= 1000 && keyDown(InputManager::BTN_POWER)) {
+    lastPowerPress = 0;
+    return true;
+  }
   return false;
 }
 
@@ -969,6 +1064,9 @@ static constexpr uint64_t kWakeMarginUs = 1000000ULL;
 // press and any while the sleep screen goes up are the same request. The
 // caller puts the page back (backToPage).
 static void goToSleep(const char* why, bool keyAsked) {
+  // The keys are watched by the sleep code from here (the power key's
+  // interrupt); the touch panel goes down with the rest.
+  inputPause();
   pushTime(true);
   if (devlog::on()) devlog::vitals("sleep", prefetchTask, batteryPercent(), battery.readMillivolts(), usbPresent());
   int due, wantClock;
@@ -1106,6 +1204,8 @@ static void backToPage() {
   if (!showWakeFrame()) redraw(true);
   lastActivity = millis();
   powerIgnoreUntilRelease = powerKeyDown();
+  lastPowerPress = lastBackPress = 0;
+  inputResume();
 }
 
 // A timer wake while the clock shows: move it on and sleep again, without
@@ -1211,6 +1311,7 @@ static void clockWake() {
 // Hand the card to the host until it ejects or the cable goes; then reboot
 // (the pack and state are re-read, and the serial console comes back).
 static void usbDrive() {
+  inputPause();  // the power key is read here, below
   xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the restart: the host owns the card
   logf("usb drive: handing the card to the host");
   if (reader) midad_save(reader);
@@ -1225,6 +1326,7 @@ static void usbDrive() {
     SdMan.begin();
     xSemaphoreGive(readerLock);  // redraw takes it again
     if (reader) redraw(true);
+    inputResume();
     return;
   }
   uint32_t suspendedSince = 0;
@@ -1491,13 +1593,11 @@ void setup() {
   // A key still down now was pressed to wake the reader (or again while it
   // woke): its release must not put it back to sleep.
   powerIgnoreUntilRelease = powerKeyDown();
+  // From here the input task reads the keys and the touch panel.
+  startInputTask();
 }
 
 void loop() {
-  {
-    devlog::Stage stage("input.update");
-    input.update();
-  }
   const uint32_t now = millis();
   static uint32_t lastClock = 0, lastBattery = 0;
   if (now - lastClock >= 1000) {
@@ -1511,9 +1611,25 @@ void loop() {
     if (b && devlog::on()) devlog::vitals("awake", prefetchTask, batteryPercent(), battery.readMillivolts(), usbPresent());
   }
 
+  // Input since the last pass, in order (a few frames at most while the
+  // loop drew; the rest stay queued for the next pass).
   Pending pending;
-  const bool sleepNow = collect(pending);
-  if (anyInput()) lastActivity = now;
+  uint32_t at[8] = {};
+  bool sleepNow = false;
+  InputFrame frame;
+  while (!sleepNow && pending.n <= 5 && xQueueReceive(inputQueue, &frame, 0) == pdTRUE) {
+    sleepNow = collect(frame, pending, at);
+  }
+  if (!sleepNow) sleepNow = checkHolds(pending, at, now);
+  static uint32_t seenActivity = 0, seenDropped = 0;
+  if (inputActivity != seenActivity) {
+    seenActivity = inputActivity;
+    lastActivity = now;
+  }
+  if (inputDropped != seenDropped) {
+    logf("input: %lu frames lost (queue full)", static_cast<unsigned long>(inputDropped - seenDropped));
+    seenDropped = inputDropped;
+  }
 
   // The power key sleeps from any screen, the USB prompt included (the
   // prompt block below returns early, and the release edge is not kept).
@@ -1577,7 +1693,7 @@ void loop() {
     tLock = millis() - t;
     devlog::Stage stage("event handling");
     for (int i = 0; i < pending.n; i++) {
-      result |= midad_event(reader, pending.ev[i], pending.a[i], pending.b[i]);
+      result |= midad_event_at(reader, pending.ev[i], pending.a[i], pending.b[i], at[i]);
     }
     tEvents = millis() - t - tLock;
     if (devlog::on()) syncLogZone();  // a zone picked on the clock screen
@@ -1605,7 +1721,7 @@ void loop() {
         page = midad_page(reader);
       }
       midad_devlogf("latency: %s -> page %u on the panel %lu ms after the input (lock wait %lu, events %lu, redraw %lu: render %lu, panel %lu)",
-                    evs, page, static_cast<unsigned long>(millis() - now), static_cast<unsigned long>(tLock),
+                    evs, page, static_cast<unsigned long>(millis() - (pending.n ? at[0] : now)), static_cast<unsigned long>(tLock),
                     static_cast<unsigned long>(tEvents), static_cast<unsigned long>(millis() - t), static_cast<unsigned long>(lastRenderMs),
                     static_cast<unsigned long>(lastPanelMs));
     }
