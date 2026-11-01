@@ -459,6 +459,7 @@ static TaskHandle_t inputTask = nullptr;
 static volatile bool inputPaused = false;
 static volatile uint32_t inputActivity = 0;      // counts polls that saw input
 static volatile uint32_t inputDropped = 0;       // frames lost to a full queue
+static volatile uint8_t inputLiveDown = 0;       // buttons down at the last poll
 
 static void inputPoll() {
   input.update();
@@ -484,6 +485,7 @@ static void inputPoll() {
 #endif
   if (f.pressed || f.released) inputActivity = inputActivity + 1;
   if (any && xQueueSend(inputQueue, &f, 0) != pdTRUE) inputDropped = inputDropped + 1;
+  inputLiveDown = f.down;  // after the frame is queued
 }
 
 static void inputTaskFn(void*) {
@@ -1628,18 +1630,24 @@ void loop() {
   while (!sleepNow && pending.n <= 5 && xQueueReceive(inputQueue, &frame, 0) == pdTRUE) {
     sleepNow = collect(frame, pending, at);
   }
-  // Holds only once every queued edge is in: a release still queued must
-  // end its press before the clock can call it a hold.
-  if (!sleepNow && uxQueueMessagesWaiting(inputQueue) == 0) sleepNow = checkHolds(pending, at);
   static uint32_t seenActivity = 0, seenDropped = 0;
   if (inputActivity != seenActivity) {
     seenActivity = inputActivity;
     lastActivity = now;
   }
-  if (inputDropped != seenDropped) {
+  const bool drained = uxQueueMessagesWaiting(inputQueue) == 0;
+  if (drained && inputDropped != seenDropped) {
+    // A lost frame may have been a release: take the keys as they are
+    // now, and forget presses whose key is up.
     logf("input: %lu frames lost (queue full)", static_cast<unsigned long>(inputDropped - seenDropped));
     seenDropped = inputDropped;
+    seenDown = inputLiveDown;
+    if (!keyDown(InputManager::BTN_BACK)) lastBackPress = 0;
+    if (!keyDown(InputManager::BTN_POWER)) lastPowerPress = 0;
   }
+  // Holds only once every queued edge is in: a release still queued must
+  // end its press before the clock can call it a hold.
+  if (!sleepNow && drained) sleepNow = checkHolds(pending, at);
 
   // The power key sleeps from any screen, the USB prompt included (the
   // prompt block below returns early, and the release edge is not kept).
