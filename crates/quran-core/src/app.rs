@@ -167,11 +167,9 @@ pub struct Persisted {
     pub time: TimeState,
     /// The magnified line, so a wake or restart comes back to it.
     pub zoom: Option<Zoom>,
-    /// Places left by a jump, most recent first (see [`App::places`]).
+    /// The stack of places left by jumps, most recent first (see
+    /// [`App::places`]).
     pub places: Vec<u16>,
-    /// The page was jumped to and not read on from yet: a glance, which
-    /// the next jump forgets instead of keeping as a place.
-    pub place_fresh: bool,
 }
 
 impl Default for Persisted {
@@ -183,7 +181,6 @@ impl Default for Persisted {
             time: TimeState::default(),
             zoom: None,
             places: Vec::new(),
-            place_fresh: false,
         }
     }
 }
@@ -229,7 +226,6 @@ impl Persisted {
             let _ = write!(out, "{}{}", if i > 0 { "," } else { "" }, p);
         }
         let _ = writeln!(out);
-        let _ = writeln!(out, "place_fresh={}", self.place_fresh as u8);
         let t = &self.time;
         let _ = writeln!(out, "zone={}", t.zone);
         let _ = writeln!(out, "posix={}", t.posix);
@@ -289,7 +285,6 @@ impl Persisted {
                         }
                     }
                 }
-                "place_fresh" => p.place_fresh = num == Some(1),
                 "zone" => p.time.zone = if v == ZONE_AUTO || crate::tzdb::find(v).is_some() { String::from(v) } else { String::from(ZONE_AUTO) },
                 "posix" => p.time.posix = if crate::time::Tz::parse(v).is_some() { String::from(v) } else { String::new() },
                 "auto_zone" => p.time.auto_zone = String::from(v),
@@ -383,7 +378,10 @@ pub struct Zoom {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuId {
-    /// The card of places to go back to, showing `places()[App::card]`.
+    /// A place in the stack at the top of the menu: `places()[i]`.
+    Place(u8),
+    /// The stack on one row where there is no room for more (sideways):
+    /// `places()[App::card]`, with arrows to slide through the others.
     Places,
     GoTo,
     Surah,
@@ -462,9 +460,9 @@ const SETTINGS_ALL: [(SettingId, &str); 10] = [
     (SettingId::Ink, "Ink"),
 ];
 const UI_ZOOM: u32 = 3;
-/// Places kept to go back to (the menu's card shows them one at a time).
+/// Places kept in the stack to go back to.
 const MAX_PLACES: usize = 5;
-/// Width of the card's arrow zones, in pixels.
+/// Width of the one-row card's arrow zones, in pixels.
 const CARD_ARROW_W: i32 = 48;
 /// List rows a screen shows: portrait, and on the short sideways screen.
 const ROWS: u16 = 14;
@@ -496,7 +494,7 @@ pub struct App {
     /// The magnified line, while one is (kept in `state.zoom` too, so it
     /// survives sleep and restarts).
     pub zoom: Option<Zoom>,
-    /// The place the menu's card shows: an index into [`App::places`].
+    /// The place the one-row card shows: an index into [`App::places`].
     pub card: u8,
 }
 
@@ -525,7 +523,13 @@ impl App {
     /// The menu this device shows.
     fn menu(&self) -> Vec<(MenuId, &'static str)> {
         let items = self.menu_items();
-        let card = (self.card_rows() > 0).then_some((MenuId::Places, ""));
+        let n = self.places().len();
+        let rows = self.card_rows() as usize;
+        let card: Vec<(MenuId, &'static str)> = if rows >= n.min(2) {
+            (0..rows as u8).map(|i| (MenuId::Place(i), "")).collect()
+        } else {
+            alloc::vec![(MenuId::Places, "")]
+        };
         card.into_iter().chain(items).collect()
     }
 
@@ -543,39 +547,24 @@ impl App {
             .collect()
     }
 
-    /// Rows the card of places takes at the top of the menu: two, or one
-    /// where the screen has no room for two, none without places.
+    /// Rows the stack of places takes at the top of the menu: a row a
+    /// place, as many as there is room for; one row (sliding) at least.
     fn card_rows(&self) -> u16 {
-        if self.state.places.iter().all(|&p| p.abs_diff(self.state.page) <= 1) {
+        let n = self.places().len() as u16;
+        if n == 0 {
             return 0;
         }
-        (self.rows().saturating_sub(self.menu_items().len() as u16)).min(2)
+        let room = self.rows().saturating_sub(self.menu_items().len() as u16);
+        if room >= 2 { n.min(room) } else { 1 }
     }
 
-    /// The first screen row of menu entry `i` (the card is taller).
-    fn menu_row(&self, i: usize) -> u16 {
-        match self.card_rows() {
-            0 => i as u16,
-            _ if i == 0 => 0,
-            n => i as u16 - 1 + n,
-        }
-    }
-
-    /// The menu entry at screen row `row`.
-    fn menu_at(&self, row: u16) -> usize {
-        match self.card_rows() {
-            0 => row as usize,
-            n if row < n => 0,
-            n => (row - n) as usize + 1,
-        }
-    }
-
-    /// The place on the card, kept in range as places come and go.
+    /// The place the one-row card shows, kept in range as places come and go.
     fn card_place(&self) -> usize {
         (self.card as usize).min(self.places().len().saturating_sub(1))
     }
 
-    /// Show the next (older) or previous place on the card; false at an end.
+    /// Show the next (older) or previous place on the one-row card; false
+    /// at an end.
     fn card_step(&mut self, older: bool) -> bool {
         let (i, n) = (self.card_place(), self.places().len());
         let to = if older { i + 1 } else { i.wrapping_sub(1) };
@@ -586,35 +575,23 @@ impl App {
         true
     }
 
-    /// The card's box (x, y, w, h), shared by drawing and taps.
+    /// The card's box (x, y, w, h) around the stack's rows.
     fn card_rect(&self) -> (i32, i32, i32, i32) {
         let c = self.ui_cfg();
         let top = c.margin_top as f32 + self.row_h() * 1.2;
         let h = self.row_h() * self.card_rows() as f32;
-        // Clear of the title's rule and the first item; less on one row.
-        let gap = if self.card_rows() >= 2 { 6 } else { 2 };
-        (c.margin_left as i32, top as i32 + gap, (c.width - c.margin_left - c.margin_right) as i32, h as i32 - 2 * gap)
+        (c.margin_left as i32, top as i32 + 2, (c.width - c.margin_left - c.margin_right) as i32, h as i32 - 4)
     }
 
-    /// Centre x of the card's number `i` of `n` (1 2 3 4 5, at the right).
-    fn card_dot_x(&self, i: usize, n: usize) -> i32 {
-        let (x, _, w, _) = self.card_rect();
-        x + w - CARD_ARROW_W - 14 - (n - 1 - i) as i32 * 30
-    }
-
-    /// A tap on the card: an arrow or a number shows another place,
-    /// anywhere else goes to the place shown.
+    /// A tap on the one-row card: an arrow shows another place, anywhere
+    /// else goes to the place shown.
     fn card_tap(&mut self, x: u16) -> Action {
         let (cx, _, w, _) = self.card_rect();
         let x = x as i32;
-        let n = self.places().len();
         let moved = if x < cx + CARD_ARROW_W {
             self.card_step(false)
         } else if x > cx + w - CARD_ARROW_W {
             self.card_step(true)
-        } else if let Some(i) = (self.card_rows() >= 2).then(|| (0..n).find(|&i| (x - self.card_dot_x(i, n)).abs() <= 14)).flatten() {
-            self.card = i as u8;
-            true
         } else {
             let page = self.places()[self.card_place()];
             return self.jump(page);
@@ -622,32 +599,26 @@ impl App {
         if moved { Action::Redraw { full: false } } else { Action::None }
     }
 
-    /// Where the reader can go back to: pages read before a jump took them
-    /// elsewhere, most recent first, without the one being read now. A
-    /// place is a page the reader turned from (or resumed), not a page only
-    /// glanced at; reading on into a place merges the two.
+    /// Where the reader can go back to: the pages each jump left, most
+    /// recent first, without the one being read now (or next to it).
+    /// Reading on into a place merges the two.
     pub fn places(&self) -> Vec<u16> {
         let now = self.state.page;
         self.state.places.iter().copied().filter(|&p| p.abs_diff(now) > 1).collect()
     }
 
     /// Before a jump from the current page to `to` (a list, Go to page, the
-    /// card): keep the page as a place unless it was only a glance, and
-    /// resume a place `to` lands on or next to.
+    /// stack): push the page left onto the stack, and take off a place `to`
+    /// lands on or next to (the reader is there now).
     fn note_jump(&mut self, to: u16) {
         let from = self.state.page;
         if to == from {
             return;
         }
         let places = &mut self.state.places;
-        if !self.state.place_fresh {
-            places.retain(|&p| p != from);
-            places.insert(0, from);
-        }
-        let before = places.len();
+        places.retain(|&p| p != from);
+        places.insert(0, from);
         places.retain(|&p| p.abs_diff(to) > 1);
-        // Back to a place: the reader's own, so not fresh.
-        self.state.place_fresh = places.len() == before;
         places.truncate(MAX_PLACES);
     }
 
@@ -798,15 +769,6 @@ impl App {
 
     /// Advance by one unit of reading, `forward` as it is.
     fn advance(&mut self, forward: bool) -> Action {
-        let a = self.advance_inner(forward);
-        if a != Action::None {
-            // Reading on: this is a place now, not a glance.
-            self.state.place_fresh = false;
-        }
-        a
-    }
-
-    fn advance_inner(&mut self, forward: bool) -> Action {
         if self.sideways().is_some() {
             let third = self.state.settings.third.min(2);
             return match forward {
@@ -1039,8 +1001,9 @@ impl App {
                 _ => Action::None,
             },
             Screen::Menu { cursor } => match ev {
-                // Next / Prev (all the X4's side keys send) go through the
-                // card's places before moving on; Up / Down go row by row.
+                // On the one-row card, Next / Prev (all the X4's side keys
+                // send) go through its places before moving on; Up / Down
+                // go row by row.
                 Event::Prev if self.on_card(cursor) && self.card_step(false) => Action::Redraw { full: false },
                 Event::Next if self.on_card(cursor) && self.card_step(true) => Action::Redraw { full: false },
                 Event::Up | Event::Prev => {
@@ -1064,7 +1027,7 @@ impl App {
                 }
                 Event::Tap { x, y } => {
                     let row = self.row_at(y);
-                    let i = self.menu_at(row);
+                    let i = row as usize;
                     if row != u16::MAX && i < self.menu().len() {
                         self.screen = Screen::Menu { cursor: i as u8 };
                         if self.on_card(i as u8) {
@@ -1077,8 +1040,8 @@ impl App {
                     }
                 }
                 Event::Select => self.activate_menu(cursor, idx),
-                // A swipe slides the card: leftwards shows an older place.
-                Event::Swipe { dx } if self.card_rows() > 0 => {
+                // A swipe slides the one-row card: leftwards to an older place.
+                Event::Swipe { dx } if self.menu().iter().any(|(id, _)| *id == MenuId::Places) => {
                     if self.card_step(dx < 0) { Action::Redraw { full: false } } else { Action::None }
                 }
                 Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
@@ -1271,6 +1234,10 @@ impl App {
     fn activate_menu(&mut self, item: u8, idx: &PackIndex<'_>) -> Action {
         let Some(&(id, _)) = self.menu().get(item as usize) else { return Action::None };
         match id {
+            MenuId::Place(i) => {
+                let Some(&page) = self.places().get(i as usize) else { return Action::None };
+                return self.jump(page);
+            }
             MenuId::Places => {
                 let Some(&page) = self.places().get(self.card_place()) else { return Action::None };
                 return self.jump(page);
@@ -1458,13 +1425,23 @@ impl App {
             Screen::Menu { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Menu");
+                if self.card_rows() > 0 {
+                    let (x, y, w, h) = self.card_rect();
+                    ui.canvas.stroke_rounded_rect(x, y, w, h, 10, 2, 255);
+                }
                 for (i, (id, label)) in self.menu().into_iter().enumerate() {
-                    if id == MenuId::Places {
-                        ui.places_card(idx, i as u8 == *cursor);
-                        continue;
+                    match id {
+                        MenuId::Place(p) => {
+                            ui.place_row(idx, i as u16, p as usize, i as u8 == *cursor);
+                            continue;
+                        }
+                        MenuId::Places => {
+                            ui.places_card(idx, i as u8 == *cursor);
+                            continue;
+                        }
+                        _ => {}
                     }
-                    let i = self.menu_row(i) as usize;
-                    ui.row(i as u16, i as u16 == self.menu_row(*cursor as usize));
+                    ui.row(i as u16, i as u8 == *cursor);
                     let label: &str = match id {
                         MenuId::Bookmark => {
                             if self.is_bookmarked() {
@@ -1818,69 +1795,65 @@ impl<'a> Ui<'a> {
         (self.cfg.margin_left as i32, y as i32 + 2, (self.cfg.width - self.cfg.margin_left - self.cfg.margin_right) as i32, self.row_h as i32 - 4)
     }
 
-    /// The "continue reading" card: one place at a time, with arrows to
-    /// slide to the others and their numbers (1 = the latest) under it.
+    /// The ribbon, surah name and (`page_text`, right) of a place, on the
+    /// row whose middle is `mid`, between `left` and `right`.
+    fn place_text(&mut self, idx: &PackIndex<'_>, page: u16, left: i32, right: i32, mid: i32, page_text: &str) {
+        // The bookmark ribbon of the reading screen, smaller.
+        self.canvas.fill_rect(left, mid - 9, 8, 17, 255);
+        self.canvas.fill_rect(left + 2, mid + 3, 4, 5, 0);
+        let name = idx.surah(surah_of_page(idx, page)).map(|s| s.name).unwrap_or_default();
+        crate::uifont::draw_text(self.canvas, &name, left + 20, mid - (7 * UI_ZOOM as i32) / 2, UI_ZOOM, 255);
+        let small = UI_ZOOM - 1;
+        // A long name keeps only the number ("PAGE 576" -> "576").
+        let name_end = left + 20 + crate::uifont::text_width(&name, UI_ZOOM) as i32 + 24;
+        let fits = |t: &str| right - crate::uifont::text_width(t, small) as i32 >= name_end;
+        let text = if fits(page_text) { page_text } else { page_text.trim_start_matches("PAGE ") };
+        let vw = crate::uifont::text_width(text, small) as i32;
+        crate::uifont::draw_text(self.canvas, text, right - vw, mid - (7 * small as i32) / 2, small, 255);
+    }
+
+    /// Place `i` of the stack (1 = the page the last jump left): its
+    /// number, the surah and the page, a rule above all but the first.
+    fn place_row(&mut self, idx: &PackIndex<'_>, r: u16, i: usize, selected: bool) {
+        let Some(&page) = self.app.places().get(i) else { return };
+        let (x, y, w, h) = self.row_rect(r);
+        let mid = y + h / 2;
+        if i > 0 {
+            self.canvas.fill_rect(x + 12, y - 2, w - 24, 1, 120);
+        }
+        if selected {
+            self.canvas.stroke_rounded_rect(x + 6, y + 4, w - 12, h - 8, 6, 2, 255);
+        }
+        let small = UI_ZOOM - 1;
+        let mut n = String::new();
+        let _ = write!(n, "{}", i + 1);
+        crate::uifont::draw_text_centered(self.canvas, &n, x + 26, mid - (7 * small as i32) / 2, small, 150);
+        let mut v = String::new();
+        let _ = write!(v, "PAGE {page}");
+        self.place_text(idx, page, x + 44, x + w - 18, mid, &v);
+    }
+
+    /// The stack on one row (no room for more): the place shown, its
+    /// position, and arrows to slide to the others.
     fn places_card(&mut self, idx: &PackIndex<'_>, selected: bool) {
         let app = self.app;
         let places = app.places();
         let (n, at) = (places.len(), app.card_place());
-        let page = places[at];
-        let surah = idx.surah(surah_of_page(idx, page)).ok();
         let (x, y, w, h) = app.card_rect();
-        // The cursor shows as a heavier box.
-        self.canvas.stroke_rounded_rect(x, y, w, h, 10, if selected { 3 } else { 1 }, 255);
-        let two = app.card_rows() >= 2;
-        // Lines: the surah, then the page and the numbers (one row: all on one).
-        let mid1 = if two { y + h / 4 + 2 } else { y + h / 2 };
-        let mid2 = y + h * 3 / 4 - 2;
-        let small = UI_ZOOM - 1;
-        // Arrows where there is a place that way.
-        let ay = y + h / 2 - (7 * UI_ZOOM as i32) / 2;
+        if selected {
+            self.canvas.stroke_rounded_rect(x, y, w, h, 10, 3, 255);
+        }
+        let mid = y + h / 2;
+        let ay = mid - (7 * UI_ZOOM as i32) / 2;
         if at > 0 {
             crate::uifont::draw_text(self.canvas, "<", x + 16, ay, UI_ZOOM, 255);
         }
         if at + 1 < n {
             crate::uifont::draw_text(self.canvas, ">", x + w - 16 - 6 * UI_ZOOM as i32, ay, UI_ZOOM, 255);
         }
-        let left = x + CARD_ARROW_W;
-        let right = x + w - CARD_ARROW_W;
-        // The bookmark ribbon of the reading screen, smaller, and the name.
-        self.canvas.fill_rect(left, mid1 - 9, 8, 17, 255);
-        self.canvas.fill_rect(left + 2, mid1 + 3, 4, 5, 0);
-        let name = surah.as_ref().map(|s| s.name.as_str()).unwrap_or("");
-        let name_x = left + 20;
-        crate::uifont::draw_text(self.canvas, name, name_x, mid1 - (7 * UI_ZOOM as i32) / 2, UI_ZOOM, 255);
         let mut v = String::new();
-        if two {
-            let _ = write!(v, "PAGE {page}");
-            crate::uifont::draw_text(self.canvas, &v, name_x, mid2 - (7 * small as i32) / 2, small, 255);
-            for i in 0..n {
-                let cx = app.card_dot_x(i, n);
-                let mut d = String::new();
-                let _ = write!(d, "{}", i + 1);
-                crate::uifont::draw_text_centered(self.canvas, &d, cx, mid2 - (7 * small as i32) / 2, small, if i == at { 255 } else { 150 });
-                if i == at {
-                    self.canvas.stroke_rounded_rect(cx - 12, mid2 - 13, 24, 26, 6, 2, 255);
-                }
-            }
-            // The surah's calligraphic name on the right, when it fits.
-            let name_end = name_x + crate::uifont::text_width(name, UI_ZOOM) as i32 + 12;
-            if let (Some(face), Some(s)) = (self.fonts.face(quran_pack::FONT_ID_SURAH_NAMES), surah.as_ref().filter(|s| s.name_glyph != 0)) {
-                let gid = GlyphId(s.name_glyph);
-                if let Some(b) = face.glyph_bounding_box(gid) {
-                    let scale = self.row_h * 0.6 / (b.y_max - b.y_min).max(1) as f32;
-                    let adv = face.glyph_hor_advance(gid).unwrap_or(0) as f32 * scale;
-                    if right as f32 - adv >= name_end as f32 {
-                        let base = mid1 as f32 + (b.y_max + b.y_min) as f32 / 2.0 * scale;
-                        self.cache.draw(self.canvas, face, quran_pack::FONT_ID_SURAH_NAMES, s.name_glyph, scale, right as f32 - adv, base);
-                    }
-                }
-            }
-        } else {
-            let _ = write!(v, "P{page} {}/{n}", at + 1);
-            let vw = crate::uifont::text_width(&v, small) as i32;
-            crate::uifont::draw_text(self.canvas, &v, right - 4 - vw, mid1 - (7 * small as i32) / 2, small, 255);
-        }
+        let _ = write!(v, "P{} {}/{n}", places[at], at + 1);
+        self.place_text(idx, places[at], x + CARD_ARROW_W, x + w - CARD_ARROW_W - 4, mid, &v);
     }
 
     fn row(&mut self, r: u16, selected: bool) {
@@ -2261,85 +2234,77 @@ mod tests {
     }
 
     #[test]
-    fn places_remember_where_reading_left_off() {
+    fn places_stack_up_with_each_jump() {
         let mut app = App::new(Persisted::default());
-        app.state.page = 44;
-        app.turn(true); // reading al-Baqarah: 45
+        app.state.page = 45; // al-Baqarah
+        app.jump(293); // to al-Kahf, no page turned
         app.jump(440); // to Ya-Sin
-        app.turn(true);
-        assert_eq!((app.page(), app.places()), (441, alloc::vec![45]));
-        // A glance (jump, no turn) is not kept when the reader jumps on.
-        app.jump(300);
-        assert_eq!(app.places(), alloc::vec![441, 45]);
+        assert_eq!((app.page(), app.places()), (440, alloc::vec![293, 45]));
+        // Back to a place: it comes off the stack, the page left goes on top.
         app.jump(45);
-        assert_eq!((app.page(), app.places()), (45, alloc::vec![441]));
-        // Resumed, so it is kept even without a turn.
-        app.jump(2);
-        assert_eq!(app.places(), alloc::vec![45, 441]);
-        // Landing next to a place resumes it; reading into one merges.
-        app.jump(442);
-        assert_eq!(app.places(), alloc::vec![45]);
-        app.state.page = 43;
+        assert_eq!((app.page(), app.places()), (45, alloc::vec![440, 293]));
+        // Landing next to a place takes it off too; reading into one merges.
+        app.jump(292);
+        assert_eq!(app.places(), alloc::vec![45, 440]);
+        app.state.page = 438;
         app.turn(true);
         app.turn(true);
-        assert!(app.state.places.is_empty());
-        // At most MAX_PLACES; survives a restart.
+        assert_eq!(app.state.places, alloc::vec![45]);
+        // At most MAX_PLACES, newest first; survives a restart.
         for p in [100, 200, 300, 400, 500, 600] {
             app.jump(p);
-            app.turn(true);
         }
-        assert_eq!(app.places(), alloc::vec![501, 401, 301, 201, 101]);
+        assert_eq!(app.places(), alloc::vec![500, 400, 300, 200, 100]);
         let q = Persisted::from_text(&app.state.to_text());
         assert_eq!(q, app.state);
     }
 
     #[test]
-    fn menu_card_goes_back() {
+    fn menu_stack_goes_back() {
         let bytes = zoom_pack();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
         let mut app = App::new(Persisted::default());
-        assert_ne!(app.menu()[0].0, MenuId::Places);
-        for p in [10, 20, 30] {
-            app.state.page = p;
-            app.turn(true);
-            app.jump(p + 50);
+        assert!(!app.menu().iter().any(|(id, _)| matches!(id, MenuId::Place(_) | MenuId::Places)));
+        for p in [10, 20, 30, 40] {
+            app.jump(p);
         }
-        assert_eq!(app.places(), alloc::vec![31, 21, 11]);
-        // The menu opens on the card, on the latest place.
+        assert_eq!(app.places(), alloc::vec![30, 20, 10, 1]);
+        // Each place is a row at the top, newest first; the menu opens on it.
+        let ids: Vec<MenuId> = app.menu().iter().take(5).map(|m| m.0).collect();
+        assert_eq!(ids[..4], [MenuId::Place(0), MenuId::Place(1), MenuId::Place(2), MenuId::Place(3)]);
+        assert_ne!(ids[4], MenuId::Place(4));
         app.handle(Event::Menu, &idx);
-        assert_eq!((app.screen.clone(), app.card), (Screen::Menu { cursor: 0 }, 0));
-        // Next slides the card to older places, then leaves it.
         app.handle(Event::Next, &idx);
-        app.handle(Event::Next, &idx);
-        assert_eq!((app.screen.clone(), app.card), (Screen::Menu { cursor: 0 }, 2));
-        app.handle(Event::Next, &idx);
-        assert_eq!(app.screen, Screen::Menu { cursor: 1 });
-        // Back up onto the card: its last place; a swipe slides it.
-        app.handle(Event::Prev, &idx);
-        assert_eq!((app.screen.clone(), app.card), (Screen::Menu { cursor: 0 }, 2));
-        app.handle(Event::Swipe { dx: 40 }, &idx);
-        assert_eq!(app.card, 1);
-        assert_eq!(app.handle(Event::Swipe { dx: 40 }, &idx), Action::Redraw { full: false });
-        assert_eq!(app.handle(Event::Swipe { dx: 40 }, &idx), Action::None);
-        // Taps: the right arrow, a number, then the card itself.
-        let (x, y, w, h) = app.card_rect();
-        let mid = (y + h / 2) as u16;
-        app.handle(Event::Tap { x: (x + w - 10) as u16, y: mid }, &idx);
-        assert_eq!(app.card, 1);
-        app.handle(Event::Tap { x: app.card_dot_x(2, 3) as u16, y: mid }, &idx);
-        assert_eq!(app.card, 2);
-        app.handle(Event::Tap { x: (x + w / 3) as u16, y: mid }, &idx);
-        assert_eq!((app.screen.clone(), app.page()), (Screen::Reading, 11));
-        // The rows under the card still answer taps.
+        app.handle(Event::Select, &idx);
+        assert_eq!((app.screen.clone(), app.page()), (Screen::Reading, 20));
+        // A tap on a row goes there; the rows under the stack still work.
         app.open_menu();
-        let row = app.menu_row(1);
-        let y = (app.ui_cfg().margin_top as f32 + app.row_h() * (1.2 + row as f32 + 0.5)) as u16;
-        app.handle(Event::Tap { x: 100, y }, &idx);
+        let row_y = |app: &App, r: u16| (app.ui_cfg().margin_top as f32 + app.row_h() * (1.2 + r as f32 + 0.5)) as u16;
+        app.handle(Event::Tap { x: 200, y: row_y(&app, 3) }, &idx);
+        assert_eq!(app.page(), 1);
+        app.open_menu();
+        let goto = app.menu().iter().position(|(id, _)| *id == MenuId::GoTo).unwrap() as u16;
+        app.handle(Event::Tap { x: 100, y: row_y(&app, goto) }, &idx);
         assert_eq!(app.screen, Screen::GoToPage { digits: String::new() });
-        // Sideways, the card takes only the room left.
+        // Sideways with the X4's menu there is room for one row: it slides.
+        app.screen = Screen::Reading;
+        app.caps.clock = true;
+        app.caps.wifi = true;
         app.caps.sideways = true;
         app.state.settings.sideways = Sideways::Left;
-        assert!(app.menu().len() as u16 - 1 + app.card_rows() <= app.rows());
+        assert_eq!(app.menu()[0].0, MenuId::Places);
+        assert!(app.menu().len() as u16 <= app.rows());
+        app.handle(Event::Menu, &idx);
+        app.handle(Event::Next, &idx);
+        assert_eq!((app.screen.clone(), app.card), (Screen::Menu { cursor: 0 }, 1));
+        app.handle(Event::Swipe { dx: 40 }, &idx);
+        assert_eq!(app.card, 0);
+        let (x, y, w, h) = app.card_rect();
+        app.handle(Event::Tap { x: (x + w - 10) as u16, y: (y + h / 2) as u16 }, &idx);
+        assert_eq!(app.card, 1);
+        let back = app.places()[1];
+        app.handle(Event::Tap { x: (x + w / 2) as u16, y: (y + h / 2) as u16 }, &idx);
+        assert_eq!((app.screen.clone(), app.page()), (Screen::Reading, back));
     }
 
     #[test]
