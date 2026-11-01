@@ -1128,7 +1128,7 @@ impl App {
                     let row = self.row_at(y);
                     if row < self.settings_len() as u16 {
                         self.screen = Screen::Settings { cursor: row as u8 };
-                        self.set_slider(row as u8, x)
+                        self.set_slider(row as u8, x, y)
                     } else if row == u16::MAX {
                         self.back_to_menu(MenuId::Settings)
                     } else {
@@ -1326,13 +1326,19 @@ impl App {
 
     /// A tap on a slider row sets the value from the finger's x position,
     /// in steps of five; off the track the row cycles like any other.
-    fn set_slider(&mut self, item: u8, x: u16) -> Action {
+    fn set_slider(&mut self, item: u8, x: u16, y: u16) -> Action {
         let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
         let (x0, x1) = self.slider_track();
         let x = x as i32;
+        // A tall row has its label on top and the track under it (starting
+        // at the label's x): only the lower part, from below the label, is
+        // the track's.
+        let h = self.row_h();
+        let top = self.ui_cfg().margin_top as f32 + h * (1.2 + item as f32);
+        let on_label = h >= 58.0 && (y as f32 - top) < 8.0 + 7.0 * UI_ZOOM as f32;
         // A little slack around the track for the hit test; the value itself
         // comes from the real track so the knob lands under the finger.
-        if !Self::is_slider(id) || x < x0 - 8 || x > x1 + 8 {
+        if !Self::is_slider(id) || on_label || x < x0 - 8 || x > x1 + 8 {
             return self.cycle_setting(item);
         }
         let v = ((x - x0) * 100 / (x1 - x0).max(1)).clamp(0, 100);
@@ -2006,10 +2012,17 @@ mod tests {
             let mut app = sideways_app(sideways);
             app.screen = Screen::Settings { cursor: 0 };
             let row = app.settings().iter().position(|(id, _)| *id == SettingId::FrontLight).unwrap();
-            let y = (app.ui_cfg().margin_top as f32 + app.row_h() * (1.2 + row as f32 + 0.5)) as u16;
+            let top = app.ui_cfg().margin_top as f32 + app.row_h() * (1.2 + row as f32);
+            let y = (top + app.row_h() - 18.0) as u16; // the track (lower part on tall rows)
             let (x0, x1) = app.slider_track();
             app.handle(Event::Tap { x: ((x0 + x1) / 2) as u16, y }, &idx);
             assert_eq!(app.state.settings.brightness, 50);
+            // On a tall row the label sits over the track's left end: a tap
+            // there cycles the row instead of setting the light to 0.
+            if app.row_h() >= 58.0 {
+                app.handle(Event::Tap { x: (x0 + 4) as u16, y: (top + 12.0) as u16 }, &idx);
+                assert_ne!(app.state.settings.brightness, 0);
+            }
         }
     }
 
@@ -2383,6 +2396,22 @@ mod tests {
         assert!(room >= 2 && (room as usize) < app.places().len());
         assert_eq!(app.menu()[0].0, MenuId::Places);
         assert_eq!(app.card_rows(), 1);
+    }
+
+    #[test]
+    fn back_from_settings_lands_on_settings_with_places() {
+        let bytes = zoom_pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut app = App::new(Persisted::default());
+        for p in [100, 200, 300, 400, 500, 600] {
+            app.jump(p);
+        }
+        // The settings screen has fewer rows than the menu, so the places
+        // card is shaped differently there; the cursor must follow the menu's.
+        app.screen = Screen::Settings { cursor: 0 };
+        app.handle(Event::Back, &idx);
+        let Screen::Menu { cursor } = app.screen else { panic!("expected menu") };
+        assert_eq!(app.menu()[cursor as usize].0, MenuId::Settings);
     }
 
     #[test]

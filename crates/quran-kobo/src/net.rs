@@ -118,6 +118,12 @@ fn has_connection(status: &str, ssid: &str) -> bool {
         && field("ip_address=").is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0")
 }
 
+/// Seconds a join may take: a network that never showed up gives up
+/// sooner than one that was found (authentication may retry).
+fn join_deadline_s(found: bool) -> u64 {
+    if found { 25 } else { 12 }
+}
+
 /// `wpa_supplicant` writes SSIDs with printf-style escapes.
 fn unescape_ssid(s: &str) -> String {
     let b = s.as_bytes();
@@ -355,6 +361,9 @@ impl Wifi {
         ctrl.cmd("RECONFIGURE").map_err(|e| format!("Wi-Fi control: {e}"))?;
         let start = Instant::now();
         let mut last = String::new();
+        // Seen the network (associating or past it): this attempt keeps the
+        // long deadline even if the supplicant falls back to a search.
+        let mut found = false;
         loop {
             std::thread::sleep(Duration::from_millis(500));
             if cancel() {
@@ -369,10 +378,11 @@ impl Wifi {
             if state == "COMPLETED" {
                 break;
             }
-            // Leave time for authentication, but stop an unavailable-network
-            // search sooner instead of waiting for that longer deadline.
-            let searching = matches!(state.as_str(), "SCANNING" | "DISCONNECTED" | "INACTIVE");
-            if start.elapsed() > Duration::from_secs(if searching { 12 } else { 25 }) {
+            // Leave time for authentication, but stop the search for a
+            // network that never showed sooner than that longer deadline.
+            let searching = matches!(state.as_str(), "SCANNING" | "DISCONNECTED" | "INACTIVE" | "");
+            found |= !searching;
+            if start.elapsed() > Duration::from_secs(join_deadline_s(found)) {
                 return Err(match state.as_str() {
                     "4WAY_HANDSHAKE" | "GROUP_HANDSHAKE" => format!("{} did not accept the password.", w.ssid),
                     "SCANNING" | "DISCONNECTED" | "INACTIVE" => format!("{} is not in reach (or did not accept the password).", w.ssid),

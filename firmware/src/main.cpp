@@ -523,6 +523,10 @@ static void inputResume() {
   xSemaphoreGive(inputGate);
 }
 
+// Milliseconds from `since` to `now`, signed: a press time taken by the
+// input task can be a little after the loop's `now`, and millis() wraps.
+static int32_t msSince(uint32_t since, uint32_t now) { return static_cast<int32_t>(now - since); }
+
 static bool keyDown(uint8_t b) { return (inputDown >> b) & 1u; }
 
 // Turn one frame's edges into reader events. Returns true when the power
@@ -589,7 +593,7 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
     backLongFired = false;
   }
   if (released(InputManager::BTN_BACK)) {
-    if (lastBackPress && !backLongFired) out.push(now - lastBackPress >= 1000 ? MIDAD_EV_BOOKMARK : MIDAD_EV_BACK);
+    if (lastBackPress && !backLongFired) out.push(msSince(lastBackPress, now) >= 1000 ? MIDAD_EV_BOOKMARK : MIDAD_EV_BACK);
     lastBackPress = 0;
   }
 
@@ -621,8 +625,9 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
 
 // Keys still held: power for a second sleeps (for a driver that reports
 // the press edge only), Back for a second toggles the bookmark.
-static bool checkHolds(Pending& out, uint32_t* at, uint32_t now) {
-  if (lastBackPress && !backLongFired && keyDown(InputManager::BTN_BACK) && now - lastBackPress >= 1000) {
+static bool checkHolds(Pending& out, uint32_t* at) {
+  const uint32_t now = millis();  // after the frames were taken
+  if (lastBackPress && !backLongFired && keyDown(InputManager::BTN_BACK) && msSince(lastBackPress, now) >= 1000) {
     backLongFired = true;
     if (out.n < 8) at[out.n] = now;
     out.push(MIDAD_EV_BOOKMARK);
@@ -630,7 +635,7 @@ static bool checkHolds(Pending& out, uint32_t* at, uint32_t now) {
   if (powerIgnoreUntilRelease && !keyDown(InputManager::BTN_POWER) && !powerKeyDown()) {
     powerIgnoreUntilRelease = false;
   }
-  if (lastPowerPress && now - lastPowerPress >= 1000 && keyDown(InputManager::BTN_POWER)) {
+  if (lastPowerPress && msSince(lastPowerPress, now) >= 1000 && keyDown(InputManager::BTN_POWER)) {
     lastPowerPress = 0;
     return true;
   }
@@ -1620,7 +1625,7 @@ void loop() {
   while (!sleepNow && pending.n <= 5 && xQueueReceive(inputQueue, &frame, 0) == pdTRUE) {
     sleepNow = collect(frame, pending, at);
   }
-  if (!sleepNow) sleepNow = checkHolds(pending, at, now);
+  if (!sleepNow) sleepNow = checkHolds(pending, at);
   static uint32_t seenActivity = 0, seenDropped = 0;
   if (inputActivity != seenActivity) {
     seenActivity = inputActivity;
