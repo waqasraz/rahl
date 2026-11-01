@@ -167,11 +167,24 @@ pub struct Persisted {
     pub time: TimeState,
     /// The magnified line, so a wake or restart comes back to it.
     pub zoom: Option<Zoom>,
+    /// Places left by a jump, most recent first (see [`App::places`]).
+    pub places: Vec<u16>,
+    /// The page was jumped to and not read on from yet: a glance, which
+    /// the next jump forgets instead of keeping as a place.
+    pub place_fresh: bool,
 }
 
 impl Default for Persisted {
     fn default() -> Self {
-        Persisted { page: 1, bookmarks: Vec::new(), settings: Settings::default(), time: TimeState::default(), zoom: None }
+        Persisted {
+            page: 1,
+            bookmarks: Vec::new(),
+            settings: Settings::default(),
+            time: TimeState::default(),
+            zoom: None,
+            places: Vec::new(),
+            place_fresh: false,
+        }
     }
 }
 
@@ -211,6 +224,12 @@ impl Persisted {
                 let _ = writeln!(out, "zoom=off");
             }
         }
+        let _ = write!(out, "places=");
+        for (i, p) in self.places.iter().enumerate() {
+            let _ = write!(out, "{}{}", if i > 0 { "," } else { "" }, p);
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "place_fresh={}", self.place_fresh as u8);
         let t = &self.time;
         let _ = writeln!(out, "zone={}", t.zone);
         let _ = writeln!(out, "posix={}", t.posix);
@@ -262,6 +281,15 @@ impl Persisted {
                         Some(Zoom { line, forward: d.trim() != "b" })
                     })
                 }
+                "places" => {
+                    p.places.clear();
+                    for n in v.split(',').filter_map(|b| b.trim().parse::<u16>().ok()).filter(|n| (1..=PAGE_COUNT).contains(n)) {
+                        if !p.places.contains(&n) && p.places.len() < MAX_PLACES {
+                            p.places.push(n);
+                        }
+                    }
+                }
+                "place_fresh" => p.place_fresh = num == Some(1),
                 "zone" => p.time.zone = if v == ZONE_AUTO || crate::tzdb::find(v).is_some() { String::from(v) } else { String::from(ZONE_AUTO) },
                 "posix" => p.time.posix = if crate::time::Tz::parse(v).is_some() { String::from(v) } else { String::new() },
                 "auto_zone" => p.time.auto_zone = String::from(v),
@@ -355,6 +383,8 @@ pub struct Zoom {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuId {
+    /// The card of places to go back to: `places()[i]`.
+    Resume(u8),
     GoTo,
     Surah,
     Juz,
@@ -432,6 +462,9 @@ const SETTINGS_ALL: [(SettingId, &str); 10] = [
     (SettingId::Ink, "Ink"),
 ];
 const UI_ZOOM: u32 = 3;
+/// Places kept to go back to, and how many the menu's card shows.
+const MAX_PLACES: usize = 3;
+const CARD_PLACES: usize = 2;
 /// List rows a screen shows: portrait, and on the short sideways screen.
 const ROWS: u16 = 14;
 const SIDEWAYS_ROWS: u16 = 9;
@@ -487,7 +520,7 @@ impl App {
 
     /// The menu this device shows.
     fn menu(&self) -> Vec<(MenuId, &'static str)> {
-        MENU_ALL
+        let items: Vec<(MenuId, &'static str)> = MENU_ALL
             .iter()
             .copied()
             .filter(|(id, _)| match id {
@@ -497,7 +530,40 @@ impl App {
                 MenuId::Zoom => self.caps.buttons_only && self.state.settings.mode == Mode::Mushaf,
                 _ => true,
             })
-            .collect()
+            .collect();
+        // The card of places goes first, as room allows.
+        let room = (self.rows() as usize).saturating_sub(items.len());
+        let n = self.places().len().min(CARD_PLACES).min(room);
+        (0..n as u8).map(|i| (MenuId::Resume(i), "")).chain(items).collect()
+    }
+
+    /// Where the reader can go back to: pages read before a jump took them
+    /// elsewhere, most recent first, without the one being read now. A
+    /// place is a page the reader turned from (or resumed), not a page only
+    /// glanced at; reading on into a place merges the two.
+    pub fn places(&self) -> Vec<u16> {
+        let now = self.state.page;
+        self.state.places.iter().copied().filter(|&p| p.abs_diff(now) > 1).collect()
+    }
+
+    /// Before a jump from the current page to `to` (a list, Go to page, the
+    /// card): keep the page as a place unless it was only a glance, and
+    /// resume a place `to` lands on or next to.
+    fn note_jump(&mut self, to: u16) {
+        let from = self.state.page;
+        if to == from {
+            return;
+        }
+        let places = &mut self.state.places;
+        if !self.state.place_fresh {
+            places.retain(|&p| p != from);
+            places.insert(0, from);
+        }
+        let before = places.len();
+        places.retain(|&p| p.abs_diff(to) > 1);
+        // Back to a place: the reader's own, so not fresh.
+        self.state.place_fresh = places.len() == before;
+        places.truncate(MAX_PLACES);
     }
 
     /// The settings this device shows, in order.
@@ -620,6 +686,8 @@ impl App {
             return Action::Redraw { full: false };
         }
         self.state.page = page;
+        // Reading on into a place: they are one place now.
+        self.state.places.retain(|&p| p != page);
         self.turns_since_full += 1;
         let full = self.turns_since_full >= self.state.settings.full_refresh_every;
         if full {
@@ -645,6 +713,15 @@ impl App {
 
     /// Advance by one unit of reading, `forward` as it is.
     fn advance(&mut self, forward: bool) -> Action {
+        let a = self.advance_inner(forward);
+        if a != Action::None {
+            // Reading on: this is a place now, not a glance.
+            self.state.place_fresh = false;
+        }
+        a
+    }
+
+    fn advance_inner(&mut self, forward: bool) -> Action {
         if self.sideways().is_some() {
             let third = self.state.settings.third.min(2);
             return match forward {
@@ -929,6 +1006,7 @@ impl App {
                     let page = digits.parse::<u16>().unwrap_or(0);
                     self.screen = Screen::Reading;
                     if (1..=PAGE_COUNT).contains(&page) {
+                        self.note_jump(page);
                         let a = self.go_to(page);
                         if a == Action::Save { a } else { Action::Redraw { full: true } }
                     } else {
@@ -1006,6 +1084,7 @@ impl App {
             View::Full => View::Full,
             _ => View::TopHalf,
         };
+        self.note_jump(page);
         let a = self.go_to(page);
         if a == Action::Save { a } else { Action::Redraw { full: true } }
     }
@@ -1080,6 +1159,10 @@ impl App {
     fn activate_menu(&mut self, item: u8, idx: &PackIndex<'_>) -> Action {
         let Some(&(id, _)) = self.menu().get(item as usize) else { return Action::None };
         match id {
+            MenuId::Resume(i) => {
+                let Some(&page) = self.places().get(i as usize) else { return Action::None };
+                return self.jump(page);
+            }
             MenuId::GoTo => self.screen = Screen::GoToPage { digits: String::new() },
             MenuId::Surah => {
                 // Start the cursor on the surah containing the current page.
@@ -1263,7 +1346,22 @@ impl App {
             Screen::Menu { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Menu");
-                for (i, (id, label)) in self.menu().into_iter().enumerate() {
+                let menu = self.menu();
+                let places = self.places();
+                let card = menu.iter().filter(|(id, _)| matches!(id, MenuId::Resume(_))).count() as u16;
+                if card > 0 {
+                    ui.card(card);
+                }
+                for (i, (id, label)) in menu.into_iter().enumerate() {
+                    if let MenuId::Resume(p) = id {
+                        if i as u8 == *cursor {
+                            ui.place_cursor(i as u16);
+                        }
+                        let page = places[p as usize];
+                        let name = idx.surah(surah_of_page(idx, page)).map(|s| s.name).unwrap_or_default();
+                        ui.place_row(i as u16, &name, page);
+                        continue;
+                    }
                     ui.row(i as u16, i as u8 == *cursor);
                     let label: &str = match id {
                         MenuId::Bookmark => {
@@ -1345,7 +1443,7 @@ impl App {
                         break;
                     }
                     let page = self.state.bookmarks[i as usize];
-                    let surah = (1..=idx.surah_count()).rev().find(|&s| idx.surah(s).map(|x| x.first_page <= page).unwrap_or(false)).unwrap_or(1);
+                    let surah = surah_of_page(idx, page);
                     let name_glyph = idx.surah(surah).map(|s| s.name_glyph).unwrap_or(0);
                     ui.row(r, i == *cursor);
                     ui.surah_row(r, name_glyph, i as u32 + 1, page as u32);
@@ -1497,6 +1595,11 @@ impl App {
     }
 }
 
+/// The surah being read on `page`: the last one that starts on or before it.
+fn surah_of_page(idx: &PackIndex<'_>, page: u16) -> u16 {
+    (1..=idx.surah_count()).rev().find(|&s| idx.surah(s).map(|x| x.first_page <= page).unwrap_or(false)).unwrap_or(1)
+}
+
 /// First index of the previous / next page of a list, wrapping around.
 fn list_page(cursor: u16, len: u16, forward: bool, rows: u16) -> u16 {
     let first = cursor - cursor % rows;
@@ -1611,6 +1714,36 @@ impl<'a> Ui<'a> {
     fn row_rect(&self, r: u16) -> (i32, i32, i32, i32) {
         let y = self.top + r as f32 * self.row_h;
         (self.cfg.margin_left as i32, y as i32 + 2, (self.cfg.width - self.cfg.margin_left - self.cfg.margin_right) as i32, self.row_h as i32 - 4)
+    }
+
+    /// The "continue reading" card: a rounded box around the first `n` rows.
+    fn card(&mut self, n: u16) {
+        let (x, y, w, _) = self.row_rect(0);
+        let (_, y1, _, h1) = self.row_rect(n - 1);
+        // Clear of the title's rule above and the first item below.
+        self.canvas.stroke_rounded_rect(x, y + 4, w, y1 + h1 - y - 8, 8, 2, 255);
+    }
+
+    /// The cursor on a place: a box inside the card's.
+    fn place_cursor(&mut self, r: u16) {
+        let (x, y, w, h) = self.row_rect(r);
+        self.canvas.stroke_rounded_rect(x + 7, y + 7, w - 14, h - 14, 5, 2, 255);
+    }
+
+    /// A place in the card: a ribbon, the surah's name and the page.
+    fn place_row(&mut self, r: u16, surah: &str, page: u16) {
+        let (x, y, w, h) = self.row_rect(r);
+        let mid = y + h / 2;
+        // The bookmark ribbon of the reading screen, smaller.
+        self.canvas.fill_rect(x + 22, mid - 9, 8, 17, 255);
+        self.canvas.fill_rect(x + 24, mid + 3, 4, 5, 0);
+        let ty = mid - (7 * UI_ZOOM as i32) / 2;
+        crate::uifont::draw_text(self.canvas, surah, x + 42, ty, UI_ZOOM, 255);
+        let small = UI_ZOOM - 1;
+        let mut v = String::new();
+        let _ = write!(v, "PAGE {page}");
+        let vw = crate::uifont::text_width(&v, small) as i32;
+        crate::uifont::draw_text(self.canvas, &v, x + w - 22 - vw, mid - (7 * small as i32) / 2, small, 255);
     }
 
     fn row(&mut self, r: u16, selected: bool) {
@@ -1988,6 +2121,62 @@ mod tests {
         app.zoom = Some(Zoom { line: 9, forward: true });
         app.jump(3);
         assert_eq!(zoomed(&app, &bytes), Some((3, 2)));
+    }
+
+    #[test]
+    fn places_remember_where_reading_left_off() {
+        let mut app = App::new(Persisted::default());
+        app.state.page = 44;
+        app.turn(true); // reading al-Baqarah: 45
+        app.jump(440); // to Ya-Sin
+        app.turn(true);
+        assert_eq!((app.page(), app.places()), (441, alloc::vec![45]));
+        // A glance (jump, no turn) is not kept when the reader jumps on.
+        app.jump(300);
+        assert_eq!(app.places(), alloc::vec![441, 45]);
+        app.jump(45);
+        assert_eq!((app.page(), app.places()), (45, alloc::vec![441]));
+        // Resumed, so it is kept even without a turn.
+        app.jump(2);
+        assert_eq!(app.places(), alloc::vec![45, 441]);
+        // Landing next to a place resumes it; reading into one merges.
+        app.jump(442);
+        assert_eq!(app.places(), alloc::vec![45]);
+        app.state.page = 43;
+        app.turn(true);
+        app.turn(true);
+        assert!(app.state.places.is_empty());
+        // At most MAX_PLACES; survives a restart.
+        for p in [100, 200, 300, 400, 500] {
+            app.jump(p);
+            app.turn(true);
+        }
+        assert_eq!(app.places(), alloc::vec![401, 301, 201]);
+        let q = Persisted::from_text(&app.state.to_text());
+        assert_eq!(q, app.state);
+    }
+
+    #[test]
+    fn menu_card_goes_back() {
+        let bytes = zoom_pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut app = App::new(Persisted::default());
+        assert!(!matches!(app.menu()[0].0, MenuId::Resume(_)));
+        app.state.page = 2;
+        app.turn(true);
+        app.jump(9);
+        assert_eq!(app.menu()[0].0, MenuId::Resume(0));
+        // The menu opens on the card: Menu then Select goes back.
+        app.handle(Event::Menu, &idx);
+        app.handle(Event::Select, &idx);
+        assert_eq!((app.screen.clone(), app.page()), (Screen::Reading, 3));
+        // Sideways, the card takes only the room left.
+        app.state.page = 20;
+        app.turn(true);
+        app.jump(30);
+        app.caps.sideways = true;
+        app.state.settings.sideways = Sideways::Left;
+        assert!(app.menu().len() <= app.rows() as usize);
     }
 
     #[test]
