@@ -525,7 +525,9 @@ impl App {
         let items = self.menu_items();
         let n = self.places().len();
         let rows = self.card_rows() as usize;
-        let card: Vec<(MenuId, &'static str)> = if rows >= n.min(2) {
+        let card: Vec<(MenuId, &'static str)> = if n == 0 {
+            Vec::new()
+        } else if rows == n {
             (0..rows as u8).map(|i| (MenuId::Place(i), "")).collect()
         } else {
             alloc::vec![(MenuId::Places, "")]
@@ -548,14 +550,15 @@ impl App {
     }
 
     /// Rows the stack of places takes at the top of the menu: a row a
-    /// place, as many as there is room for; one row (sliding) at least.
+    /// place when they all fit, else one sliding row (so every place can
+    /// still be reached).
     fn card_rows(&self) -> u16 {
         let n = self.places().len() as u16;
         if n == 0 {
             return 0;
         }
         let room = self.rows().saturating_sub(self.menu_items().len() as u16);
-        if room >= 2 { n.min(room) } else { 1 }
+        if room >= n { n } else { 1 }
     }
 
     /// The place the one-row card shows, kept in range as places come and go.
@@ -742,8 +745,8 @@ impl App {
             return Action::Redraw { full: false };
         }
         self.state.page = page;
-        // Reading on into a place: they are one place now.
-        self.state.places.retain(|&p| p != page);
+        // Reading on into a place (or next to it): they are one place now.
+        self.state.places.retain(|&p| p.abs_diff(page) > 1);
         self.turns_since_full += 1;
         let full = self.turns_since_full >= self.state.settings.full_refresh_every;
         if full {
@@ -1041,7 +1044,7 @@ impl App {
                 }
                 Event::Select => self.activate_menu(cursor, idx),
                 // A swipe slides the one-row card: leftwards to an older place.
-                Event::Swipe { dx } if self.menu().iter().any(|(id, _)| *id == MenuId::Places) => {
+                Event::Swipe { dx } if self.on_card(cursor) => {
                     if self.card_step(dx < 0) { Action::Redraw { full: false } } else { Action::None }
                 }
                 Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
@@ -2305,6 +2308,38 @@ mod tests {
         let back = app.places()[1];
         app.handle(Event::Tap { x: (x + w / 2) as u16, y: (y + h / 2) as u16 }, &idx);
         assert_eq!((app.screen.clone(), app.page()), (Screen::Reading, back));
+        // A swipe on another row leaves the menu and keeps the card as it was.
+        app.open_menu();
+        app.screen = Screen::Menu { cursor: 1 };
+        let card = app.card;
+        app.handle(Event::Swipe { dx: -40 }, &idx);
+        assert_eq!((app.screen.clone(), app.card), (Screen::Reading, card));
+        // Room for some rows but not all places: one sliding row, so every
+        // place can still be picked.
+        app.caps.wifi = false;
+        app.caps.clock = false;
+        for p in [100, 200, 300, 400, 500] {
+            app.jump(p);
+        }
+        let room = app.rows() - app.menu_items().len() as u16;
+        assert!(room >= 2 && (room as usize) < app.places().len());
+        assert_eq!(app.menu()[0].0, MenuId::Places);
+        assert_eq!(app.card_rows(), 1);
+    }
+
+    #[test]
+    fn turning_next_to_a_place_merges_it() {
+        let mut app = App::new(Persisted::default());
+        app.state.page = 100;
+        app.jump(300);
+        app.jump(98);
+        assert_eq!(app.state.places, alloc::vec![300, 100]);
+        // Turning onto 99 (next to 100) merges it for good: turning on to 97
+        // does not bring it back.
+        app.turn(true);
+        assert_eq!(app.page(), 99);
+        app.go_to(97);
+        assert_eq!(app.places(), alloc::vec![300]);
     }
 
     #[test]
