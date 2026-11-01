@@ -659,11 +659,12 @@ impl PageLayout {
         let room_w = usable - 2.0 * ZOOM_SIDE;
         let mut zoom = (room_w / widest).clamp(1.0, ZOOM_MAX);
         let one_row = width(words) * zoom <= room_w;
-        let rows: Vec<&[Word]> = if one_row {
-            alloc::vec![&words[..]]
-        } else {
-            let (k, _) = best_split(words);
-            alloc::vec![&words[..k], &words[k..]]
+        // Two rows only when a split leaves words on both sides (a one-word
+        // line too wide even at 1x stays one row).
+        let split = if one_row { None } else { Some(best_split(words).0).filter(|&k| k > 0 && k < words.len()) };
+        let rows: Vec<&[Word]> = match split {
+            Some(k) => alloc::vec![&words[..k], &words[k..]],
+            None => alloc::vec![&words[..]],
         };
         // The card must fit the text area.
         let room = text_bot - text_top - 2.0 * pad;
