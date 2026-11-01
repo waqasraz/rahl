@@ -339,6 +339,9 @@ impl App {
     /// Back to the menu with the cursor on `id`'s row (rows depend on
     /// the device: no RTC, no clock row).
     pub(super) fn back_to_menu(&mut self, id: MenuId) -> Action {
+        // On the menu first: its rows (and so the places card) depend on
+        // the screen.
+        self.screen = Screen::Menu { cursor: 0 };
         let cursor = self.menu().iter().position(|(m, _)| *m == id).unwrap_or(0) as u8;
         self.screen = Screen::Menu { cursor };
         Action::Redraw { full: false }

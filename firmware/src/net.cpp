@@ -155,9 +155,9 @@ bool join(const char* ssid, const char* pass, char* why, size_t whyCap) {
       WiFi.disconnect(false, true);
       return false;
     }
-    // The driver has already finished searching all channels. Do not
-    // keep the reader waiting for the generic connection deadline.
-    if (r == WIFI_REASON_NO_AP_FOUND) break;
+    // Not found on any channel: the driver retries the scan by itself, so
+    // give that a few seconds, but not the whole connection deadline.
+    if (r == WIFI_REASON_NO_AP_FOUND && millis() - t > 5000) break;
     delay(100);
   }
   const int r = gDisconnectReason;
