@@ -201,16 +201,24 @@ impl GlyphCache {
         self.map.insert(key, Entry { bitmap, last_used: self.clock });
     }
 
+    /// Make room for `incoming` bytes. One scan sorts the entries by age
+    /// and frees the oldest down to 7/8 of the budget, so a full cache
+    /// scans once per many new glyphs instead of once per glyph (hits stay
+    /// a plain map lookup).
     fn evict_for(&mut self, incoming: usize) {
-        while self.used + incoming > self.budget && !self.map.is_empty() {
-            let (key, bytes) = self
-                .map
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, e)| (*k, e.bitmap.as_ref().map(|b| b.bytes()).unwrap_or(32)))
-                .unwrap();
-            self.map.remove(&key);
-            self.used -= bytes;
+        if self.used + incoming <= self.budget || self.map.is_empty() {
+            return;
+        }
+        let target = (self.budget - self.budget / 8).saturating_sub(incoming);
+        let mut by_age: Vec<(u64, GlyphKey)> = self.map.iter().map(|(k, e)| (e.last_used, *k)).collect();
+        by_age.sort_unstable_by_key(|&(t, _)| t);
+        for (_, key) in by_age {
+            if self.used <= target {
+                break;
+            }
+            if let Some(e) = self.map.remove(&key) {
+                self.used -= e.bitmap.as_ref().map(|b| b.bytes()).unwrap_or(32);
+            }
         }
     }
 }
@@ -230,6 +238,26 @@ mod tests {
         assert_eq!(c.get(2, 2), 100);
         assert_eq!(c.get(3, 3), 255);
         assert_eq!(c.get(3, 2), 200);
+    }
+
+    #[test]
+    fn eviction_frees_the_oldest_in_a_batch() {
+        let mut c = GlyphCache::new(10 * 32);
+        let key = |g: u16| GlyphKey { font_id: 1, glyph_id: g, scale_q: 4096, phase: 0 };
+        // Ten outline-less entries (32 bytes each) fill the budget.
+        for g in 0..10 {
+            c.clock += 1;
+            c.used += 32;
+            c.map.insert(key(g), Entry { bitmap: None, last_used: c.clock });
+        }
+        // Glyph 0 used again: it is the newest now.
+        c.map.get_mut(&key(0)).unwrap().last_used = 100;
+        c.evict_for(32);
+        // Down to 7/8 of the budget less the newcomer: the oldest go first.
+        assert!(c.used + 32 <= 10 * 32 - 10 * 32 / 8);
+        assert!(c.map.contains_key(&key(0)) && c.map.contains_key(&key(9)));
+        assert!(!c.map.contains_key(&key(1)) && !c.map.contains_key(&key(2)));
+        assert_eq!(c.used, c.map.len() * 32);
     }
 
     #[test]

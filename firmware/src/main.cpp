@@ -132,8 +132,17 @@ static bool usbWasPresent = false;
 // thread-safe on their own).
 static SemaphoreHandle_t readerLock = nullptr;
 static TaskHandle_t prefetchTask = nullptr;
+// The loop's side: when the prefetch holds the lock, it is asked to stop
+// after the step it is on (fonts or one render), so a key press waits for
+// that step rather than for the rest of the prefetch. The prefetch task
+// takes the lock directly (it must not pause itself).
 struct Locked {
-  Locked() { xSemaphoreTake(readerLock, portMAX_DELAY); }
+  Locked() {
+    if (xSemaphoreTake(readerLock, 0) != pdTRUE) {
+      midad_prefetch_pause(1);
+      xSemaphoreTake(readerLock, portMAX_DELAY);
+    }
+  }
   ~Locked() { xSemaphoreGive(readerLock); }
 };
 void reader_lock() { xSemaphoreTake(readerLock, portMAX_DELAY); }
@@ -391,12 +400,12 @@ static void redraw(bool full) {
 static void prefetchTaskFn(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    midad_prefetch_pause(0);  // a new screen is up: prefetch for it
     for (;;) {
       int more;
-      {
-        Locked lock;
-        more = midad_prefetch(reader);
-      }
+      xSemaphoreTake(readerLock, portMAX_DELAY);
+      more = midad_prefetch(reader);
+      xSemaphoreGive(readerLock);
       if (!more) break;
       delay(1);
     }
