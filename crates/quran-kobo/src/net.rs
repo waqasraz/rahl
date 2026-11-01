@@ -451,8 +451,13 @@ pub fn set_clock(log: &Log, unix_ms: i64) -> bool {
 
 /// The current time if the clock looks set (not the RTC's 2011 default).
 pub fn now() -> Option<i64> {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-    (t >= midad_ota::TIME_FLOOR - 86_400).then_some(t)
+    now_ms().map(|ms| ms / 1000)
+}
+
+/// The same in milliseconds.
+pub fn now_ms() -> Option<i64> {
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+    (ms >= (midad_ota::TIME_FLOOR - 86_400) * 1000).then_some(ms)
 }
 
 /// The update check's verdict for this device and pack.

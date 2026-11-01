@@ -33,7 +33,8 @@
 //
 // Config keys read here (/midad/midad.cfg): rotate=1|2 (CW default),
 // idle_sleep_min=10, usb_auto_s=20, log=1, antialias=1, touch_mirror_x,
-// touch_mirror_y (0/1).
+// touch_mirror_y (0/1), devlog=0 (the developer log on a test device,
+// devlog.h and docs/x4.md), devlog_stall_ms=100.
 // USB PHY selection registers: the OTG stack (USB drive mode) takes the
 // internal PHY, and the choice lives in the RTC domain, so it survives
 // esp_restart. See usbPhyToSerialJtag().
@@ -68,6 +69,7 @@ static void usbPhyToSerialJtag();  // defined above setup()
 #include <esp_ota_ops.h>
 #include <sys/time.h>
 
+#include "devlog.h"
 #include "midad.h"
 #include "net.h"
 #include "ota.h"
@@ -238,6 +240,69 @@ static void logf(const char* fmt, ...) {
   x4_log(reinterpret_cast<const uint8_t*>(buf), n < 0 ? 0 : (n >= static_cast<int>(sizeof buf) ? sizeof buf - 1 : n));
 }
 
+// Developer log (devlog.h): when each stage of the boot was done, logged
+// once the page is up.
+struct BootMarks {
+  static constexpr int kMax = 12;
+  const char* name[kMax];
+  uint32_t at[kMax];
+  int n = 0;
+  void mark(const char* s) {
+    if (n < kMax) {
+      name[n] = s;
+      at[n] = millis();
+      n++;
+    }
+  }
+  void log() const {
+    if (!devlog::on()) return;
+    char buf[200];
+    size_t len = 0;
+    for (int i = 0; i < n && len < sizeof buf - 1; i++) {
+      const int w = snprintf(buf + len, sizeof buf - len, "%s%s %lu", i ? ", " : "", name[i], static_cast<unsigned long>(at[i]));
+      if (w > 0) len += static_cast<size_t>(w);
+    }
+    buf[sizeof buf - 1] = 0;
+    midad_devlogf("boot timeline (ms since the app started): %s", buf);
+  }
+};
+static BootMarks bootMarks;
+
+static const char* evName(int ev) {
+  switch (ev) {
+    case MIDAD_EV_NEXT:
+      return "next";
+    case MIDAD_EV_PREV:
+      return "prev";
+    case MIDAD_EV_MENU:
+      return "menu";
+    case MIDAD_EV_UP:
+      return "up";
+    case MIDAD_EV_DOWN:
+      return "down";
+    case MIDAD_EV_SELECT:
+      return "select";
+    case MIDAD_EV_BACK:
+      return "back";
+    case MIDAD_EV_DIGIT:
+      return "digit";
+    case MIDAD_EV_BOOKMARK:
+      return "bookmark";
+    case MIDAD_EV_TAP:
+      return "tap";
+    case MIDAD_EV_SWIPE:
+      return "swipe";
+    case MIDAD_EV_SCROLL:
+      return "scroll";
+    default:
+      return "?";
+  }
+}
+
+// What the last redraw cost, for the developer log's latency line.
+static uint32_t lastRenderMs = 0, lastPanelMs = 0;
+static uint32_t touchDownMs = 0;
+
 // ------------------------------------------------------------------ panel
 
 static size_t frameBytes() { return display.getBufferSize(); }
@@ -310,6 +375,8 @@ static void redraw(bool full) {
   // refreshes here, so the next turn in either direction is a copy.
   if (reading && prefetchTask) xTaskNotifyGive(prefetchTask);
   show(full, kind == 0 && antialias);
+  lastRenderMs = tRender;
+  lastPanelMs = millis() - t - tRender;
   logf("refresh %s%s %lu ms (render %lu ms)", full ? "full" : "fast", kind == 0 ? " gray" : "",
        static_cast<unsigned long>(millis() - t), static_cast<unsigned long>(tRender));
 }
@@ -368,6 +435,27 @@ struct Pending {
 static bool collect(Pending& out) {
   const uint32_t now = millis();
   bool sleepNow = false;
+
+  // Developer log: every edge the driver reports, as it reports it, so a
+  // press that went nowhere (or a tap the driver never resolved) shows.
+  if (devlog::on()) {
+    static const char* const kKeys[] = {"back", "confirm", "left", "right", "left side", "right side", "power"};
+    for (uint8_t b = 0; b < 7; b++) {
+      if (input.wasPressed(b)) midad_devlogf("key %s down", kKeys[b]);
+      if (input.wasReleased(b)) midad_devlogf("key %s up", kKeys[b]);
+    }
+#if FREEINK_CAP_TOUCH
+    float tx, ty;
+    if (input.wasTouchPressedAt(tx, ty)) {
+      touchDownMs = now;
+      int x, y;
+      touchToPortrait(tx, ty, x, y);
+      midad_devlogf("touch down %d,%d", x, y);
+    }
+    if (input.wasTouchReleased()) midad_devlogf("touch up after %lu ms", static_cast<unsigned long>(now - touchDownMs));
+    if (input.wasHomeKeyPressed()) midad_devlogf("home pad down");
+#endif
+  }
 
   // Power: act on the release of a press seen here, with a one-second hold
   // fallback for a driver that reports the press edge only. A press that
@@ -474,6 +562,14 @@ static void pushTime(bool withBattery) {
 static bool usbPresent();
 static void redraw(bool full);
 
+// The library's time zone, for the developer log's wall-clock stamps.
+// Under the reader lock.
+static void syncLogZone() {
+  char posix[96];
+  midad_zone_posix(reader, posix, sizeof posix);
+  devlog::setZone(posix);
+}
+
 // Download progress: the "updating" screen's bar, every few seconds (a
 // panel refresh costs about a second of the download).
 static void installProgress(size_t done, size_t total) {
@@ -537,6 +633,8 @@ static int doRequest(int req, bool background) {
       return midad_reply_joined(reader);
     }
     case MIDAD_REQ_SYNC: {
+      const int64_t before = clockNow();
+      const uint32_t t0 = millis();
       int64_t now = net::sntpTime(8000);
       char tz[64] = {0}, posix[80] = {0};
       int zoneAuto;
@@ -559,13 +657,19 @@ static int doRequest(int req, bool background) {
         }
       }
       if (now == 0) return fail("No time server answered.");
+      // How far the clock the RTC kept had drifted since it was last set.
+      if (before > 0) {
+        logf("clock: moved by %+lld s against the RTC", static_cast<long long>(now - (before + (millis() - t0) / 1000)));
+      }
       // The minute's wakes and the next boot take the time from the RTC: a
       // time that did not reach it is not set (one retry for a bus glitch).
       if (rtcclock::present() && !rtcclock::set(now) && !rtcclock::set(now)) {
         return fail("The clock chip did not take the time; try again.");
       }
       Locked lock;
-      return midad_reply_time(reader, now, tz, posix);
+      const int res = midad_reply_time(reader, now, tz, posix);
+      syncLogZone();
+      return res;
     }
     case MIDAD_REQ_CHECK: {
       size_t len = 0;
@@ -650,6 +754,8 @@ static void serveRequests(bool background) {
 // the power key (watched by the caller) stops it where it is.
 static void upkeep() {
   upkeepTried = true;
+  const uint32_t t = millis();
+  const int before = devlog::on() ? batteryPercent() : -1;
   {
     Locked lock;
     midad_start_upkeep(reader);
@@ -657,6 +763,10 @@ static void upkeep() {
   net::setCancel(wakeRequested);
   serveRequests(true);
   net::setCancel(nullptr);
+  if (devlog::on()) {
+    midad_devlogf("upkeep: %s after %lu ms, battery %d%% -> %d%%", wakeRequested() ? "stopped" : "done",
+                  static_cast<unsigned long>(millis() - t), before, batteryPercent());
+  }
 }
 
 // ------------------------------------------------------------------- power
@@ -855,14 +965,19 @@ static constexpr uint64_t kWakeMarginUs = 1000000ULL;
 // caller puts the page back (backToPage).
 static void goToSleep(const char* why, bool keyAsked) {
   pushTime(true);
+  if (devlog::on()) devlog::vitals("sleep", prefetchTask, batteryPercent(), battery.readMillivolts(), usbPresent());
   int due, wantClock;
   {
     Locked lock;
     due = midad_upkeep_due(reader) && !upkeepTried;
     wantClock = midad_get(reader, MIDAD_GET_SLEEP_CLOCK) == 1;
     logf("sleep (%s), page %u", why, midad_page(reader));
-    midad_save(reader);
+    {
+      devlog::Stage stage("state save");
+      midad_save(reader);
+    }
     // Before the sleep screen replaces it: the page, for a quick wake.
+    devlog::Stage stage("wake frame keep");
     keepWakeFrame();
   }
   if (frontlight.present()) frontlight.off();
@@ -891,6 +1006,7 @@ static void goToSleep(const char* why, bool keyAsked) {
   }
   {
     Locked lock;
+    devlog::Stage stage("wake frame write", 1500);
     writeWakeFrame();
   }
   bool corrected = false;  // the upkeep may have moved the clock under the face
@@ -956,6 +1072,9 @@ static void goToSleep(const char* why, bool keyAsked) {
     logf("power key before sleeping: awake again");
     return;
   }
+  // For the next boot's developer log: how long the sleep lasts and what
+  // it costs the battery.
+  devlog::noteSleep(now, devlog::on() ? batteryPercent() : -1);
   display.deepSleep();
   SdMan.shutdown();
   input.prepareForDeepSleep();
@@ -1064,6 +1183,11 @@ static void clockWake() {
     display.deepSleep();
     st.shown = minute;
   }
+  // How long this wake kept the chip up (from the app's start; the ROM and
+  // the bootloader add a little), for the next full boot's log.
+  const uint32_t awake = millis();
+  st.awakeMsTotal += awake;
+  if (awake > st.awakeMsMax) st.awakeMsMax = awake;
   rtcclock::save(st);
   // A restart, not a return: the display is set up already. The boot that
   // follows ignores the key's release.
@@ -1234,28 +1358,37 @@ void setup() {
   logf("panel probe: ver %02x %02x %02x %02x %02x flg %02x verdict %u", diag.ver[0], diag.ver[1], diag.ver[2], diag.ver[3],
        diag.ver[4], diag.flg, diag.verdict);
   display.begin();
+  bootMarks.mark("display");
   logf("display %ux%u, gray %s", display.getDisplayWidth(), display.getDisplayHeight(), panelHasGray() ? "yes" : "no");
 
   input.begin();
   input.update();
   frontlight.begin();
+  bootMarks.mark("input");
   logf("input: touch %s, frontlight %s", input.hasTouch() ? "yes" : "no", frontlight.present() ? "yes" : "no");
   // Wall-clock time from the RTC (UTC), when it has been set.
   const int64_t rtcTime = rtcclock::syncSystem();
+  bootMarks.mark("rtc");
   logf("rtc: %s, time %lld", rtcclock::present() ? "present" : "missing", static_cast<long long>(rtcTime));
 
   if (!SdMan.begin()) {
     logf("SD card failed to mount");
     haltWithMessage("NO SD CARD", "insert the card with /quran and restart");
   }
+  bootMarks.mark("card");
   SdMan.mkdir("/midad");
-  midad_log_setup(midad_cfg_int("log", 1) != 0);
+  midad_log_setup(midad_cfg_int("log", 1) != 0, midad_cfg_int("devlog", 0) != 0,
+                  static_cast<uint32_t>(midad_cfg_int("devlog_stall_ms", 100)));
+  // A test device: what the previous run left (a crash's last lines and
+  // its core dump, the sleep's length and what it cost the battery).
+  devlog::bootReport(clockNow(), batteryPercent());
   {
     // The clock's minute wakes never reach the log themselves.
     rtcclock::State prev;
     if (rtcclock::load(prev) && prev.wakes) {
-      logf("clock: %lu minute wakes since the face went up, %lu without an RTC reading",
-           static_cast<unsigned long>(prev.wakes), static_cast<unsigned long>(prev.rtcFails));
+      logf("clock: %lu minute wakes since the face went up, %lu without an RTC reading, awake %lu ms each on average, %lu at most",
+           static_cast<unsigned long>(prev.wakes), static_cast<unsigned long>(prev.rtcFails),
+           static_cast<unsigned long>(prev.awakeMsTotal / prev.wakes), static_cast<unsigned long>(prev.awakeMsMax));
     }
   }
   // A build installed over the air counts its boots until it draws a screen.
@@ -1276,6 +1409,7 @@ void setup() {
   usbAutoMs = static_cast<uint32_t>(midad_cfg_int("usb_auto_s", 20)) * 1000u;
   logf("card %llu MB, battery %u%%, usb %s", static_cast<unsigned long long>(SdMan.sdTotalBytes() >> 20),
        battery.readPercentage(), usbPresent() ? "present" : "absent");
+  bootMarks.mark("cfg");
 
   // Before the first path that may touch the card under it.
   readerLock = xSemaphoreCreateMutex();
@@ -1302,7 +1436,12 @@ void setup() {
     haltWithMessage(midad_error(), "put the pack in /quran on the card");
   }
   logf("reader open in %lu ms, page %u", static_cast<unsigned long>(millis() - t), midad_page(reader));
+  bootMarks.mark("reader");
   midad_set_device(reader, kDeviceId);
+  {
+    Locked lock;
+    syncLogZone();
+  }
   // The Arduino loop runs on one core; the prefetch renders on the other.
   xTaskCreatePinnedToCore(prefetchTaskFn, "prefetch", 48 * 1024, nullptr, 1, &prefetchTask,
                           1 - CONFIG_ARDUINO_RUNNING_CORE);
@@ -1328,7 +1467,11 @@ void setup() {
   applyFrontlight();
   // The page kept at sleep, when it is still the page (up about a second
   // sooner: nothing to render first); else drawn.
-  if (!showWakeFrame()) redraw(true);
+  const bool quick = showWakeFrame();
+  if (!quick) redraw(true);
+  bootMarks.mark(quick ? "page up (wake frame)" : "page up (rendered)");
+  bootMarks.log();
+  if (devlog::on()) devlog::vitals("boot", prefetchTask, batteryPercent(), battery.readMillivolts(), usbPresent());
   {
     // The build works: it opened the pack and drew a page. Under the lock:
     // the prefetch task is reading the card by now.
@@ -1346,14 +1489,21 @@ void setup() {
 }
 
 void loop() {
-  input.update();
+  {
+    devlog::Stage stage("input.update");
+    input.update();
+  }
   const uint32_t now = millis();
   static uint32_t lastClock = 0, lastBattery = 0;
   if (now - lastClock >= 1000) {
     lastClock = now;
     const bool b = now - lastBattery >= 60000;
     if (b) lastBattery = now;
-    pushTime(b);
+    {
+      devlog::Stage stage("time and battery");
+      pushTime(b);
+    }
+    if (b && devlog::on()) devlog::vitals("awake", prefetchTask, batteryPercent(), battery.readMillivolts(), usbPresent());
   }
 
   Pending pending;
@@ -1411,15 +1561,44 @@ void loop() {
   }
 
   int result = 0;
+  uint32_t tLock = 0, tEvents = 0;  // waiting for the reader lock, handling
   if (pending.n) {
+    const uint32_t t = millis();
     Locked lock;
+    tLock = millis() - t;
+    devlog::Stage stage("event handling");
     for (int i = 0; i < pending.n; i++) {
       result |= midad_event(reader, pending.ev[i], pending.a[i], pending.b[i]);
     }
+    tEvents = millis() - t - tLock;
+    if (devlog::on()) syncLogZone();  // a zone picked on the clock screen
   }
   if (result & MIDAD_RESULT_REDRAW) {
+    const uint32_t t = millis();
     redraw((result & MIDAD_RESULT_FULL) != 0);
-    applyFrontlight();
+    if (devlog::on()) {
+      // From the update that saw the edge to the panel done with the
+      // frame (the press itself was up to a poll earlier).
+      char evs[80];
+      size_t len = 0;
+      for (int i = 0; i < pending.n && len < sizeof evs - 1; i++) {
+        const int w = snprintf(evs + len, sizeof evs - len, "%s%s", i ? "+" : "", evName(pending.ev[i]));
+        if (w > 0) len += static_cast<size_t>(w);
+      }
+      uint16_t page;
+      {
+        Locked lock;
+        page = midad_page(reader);
+      }
+      midad_devlogf("latency: %s -> page %u on the panel %lu ms after the input (lock wait %lu, events %lu, redraw %lu: render %lu, panel %lu)",
+                    evs, page, static_cast<unsigned long>(millis() - now), static_cast<unsigned long>(tLock),
+                    static_cast<unsigned long>(tEvents), static_cast<unsigned long>(millis() - t), static_cast<unsigned long>(lastRenderMs),
+                    static_cast<unsigned long>(lastPanelMs));
+    }
+    {
+      devlog::Stage stage("frontlight");
+      applyFrontlight();
+    }
     // Network work the event asked for (its "working" screen is up).
     serveRequests(false);
     delay(1);
@@ -1439,9 +1618,13 @@ void loop() {
   }
   if (usbPromptSince) return;
 
-  {
-    Locked lock;
+  // Best effort: while the prefetch task holds the lock (a neighbour page
+  // rendering on the other core) the loop goes on reading the keys rather
+  // than waiting here; the flush comes round again in a moment.
+  if (xSemaphoreTake(readerLock, 0) == pdTRUE) {
+    devlog::Stage stage("log flush", 300);
     midad_log_flush(false);
+    xSemaphoreGive(readerLock);
   }
   if (idleSleepMs && now - lastActivity >= idleSleepMs) {
     goToSleep("idle", false);

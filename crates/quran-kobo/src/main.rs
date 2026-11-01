@@ -29,6 +29,7 @@
 //!   watchdog_s=20             a blocking step longer than this restarts the reader
 //!   update_server=https://…   where the clock's time zone and updates come from
 //!   log=1
+//!   devlog=0                  1 = the developer log on a test device (sys::Log, docs/kobo.md)
 //!
 //! Wi-Fi (`DIR/wifi.txt`, written by the Wi-Fi screen or by hand: `ssid=`,
 //! `password=`) is switched on only to set the clock and fetch updates.
@@ -772,6 +773,7 @@ fn doze(
 /// false when it did.
 fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log, cancel: &mut dyn FnMut() -> bool) -> bool {
     log.line("upkeep: setting the clock, checking for updates");
+    let t = Instant::now();
     reader.app.start_upkeep();
     // The try, kept whatever comes of it: one that fails waits six hours.
     reader.save_state(log);
@@ -790,6 +792,7 @@ fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log, cancel: &mut dyn 
                 if reader.app.reply(r) == Action::Save {
                     reader.save_state(log);
                 }
+                log.set_tz(reader.app.tz());
             }
             Done::Reboot => {
                 online.wifi.down(log);
@@ -810,6 +813,7 @@ fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log, cancel: &mut dyn 
     }
     online.wifi.down(log);
     reader.app.now = net::now();
+    log.dev_line(|| format!("upkeep: {} after {:.1} s", if finished { "done" } else { "stopped" }, t.elapsed().as_secs_f64()));
     finished
 }
 
@@ -834,6 +838,8 @@ fn sleep_cycle(
 ) {
     log.line(&format!("{why}: sleeping"));
     let asleep_at = Instant::now();
+    let battery_before = if log.dev() { sys::battery_percent() } else { None };
+    log.dev_line(|| sys::vitals("sleep"));
     reader.save_state(log);
     fb.wait_previous();
     reader.app.now = net::now();
@@ -1071,6 +1077,10 @@ fn sleep_cycle(
     // Whatever the wake-up press produced is not a page turn.
     std::thread::sleep(Duration::from_millis(150));
     drain_inputs(keys, touch);
+    log.dev_line(|| {
+        let pct = |b: Option<u8>| b.map(|b| format!("{b}%")).unwrap_or_else(|| "?".into());
+        format!("slept {} s: battery {} -> {}", asleep_at.elapsed().as_secs(), pct(battery_before), pct(sys::battery_percent()))
+    });
     reader.app.now = net::now();
     reader.redraw(fb, waveform, log);
 }
@@ -1110,8 +1120,14 @@ impl Online {
             Request::Scan => Done::Reply(Reply::Networks(self.wifi.scan(log)?)),
             Request::Join => Done::Reply(Reply::Joined),
             Request::SyncTime => {
+                let before = net::now_ms();
+                let t = Instant::now();
                 let (ms, source, st) = midad_net::sync_time(self.client()?, zone_auto).map_err(|e| format!("Could not reach a time server: {e}"))?;
                 log.line(&format!("clock: {ms} ms from {source:?}, zone {:?}", st.as_ref().and_then(|s| s.tz.clone())));
+                // How far the clock the RTC kept had drifted since it was last set.
+                if let Some(b) = before {
+                    log.line(&format!("clock: moved by {:+} ms against the RTC", ms - (b + t.elapsed().as_millis() as i64)));
+                }
                 if !net::set_clock(log, ms) {
                     return Err("The clock chip did not take the time; try again.".into());
                 }
@@ -1136,13 +1152,16 @@ impl Online {
     }
 
     fn execute(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64), cancel: &mut dyn FnMut() -> bool) -> Done {
-        match self.run(req, target, zone_auto, log, progress, cancel) {
+        let t = Instant::now();
+        let done = match self.run(req, target, zone_auto, log, progress, cancel) {
             Ok(d) => d,
             Err(why) => {
                 log.line(&format!("{req:?} failed: {why}"));
                 Done::Reply(Reply::Failed(why))
             }
-        }
+        };
+        log.dev_line(|| format!("{req:?}: {:.1} s", t.elapsed().as_secs_f64()));
+        done
     }
 }
 
@@ -1171,6 +1190,7 @@ fn serve_requests(reader: &mut Reader, fb: &mut Framebuffer, online: &mut Online
                 if reader.app.reply(r) == Action::Save {
                     reader.save_state(log);
                 }
+                log.set_tz(reader.app.tz());
                 match reader.frame() {
                     Ok(lum) => {
                         fb.blit(&lum);
@@ -1318,17 +1338,25 @@ fn open_keys(spec: &str, touch_dev: &str, log: &Log) -> Vec<(String, Device)> {
 /// The launcher watches the heartbeat file for the one case this cannot
 /// handle, the main thread stuck inside the kernel.
 fn start_watchdog(cfg: &Config, log: &Log) {
-    let (log_path, t0) = log.path_and_start();
+    let (log_path, t0, stamper) = log.path_and_start();
     let fb_path = cfg.get("fb", "/dev/fb0");
     let budget = Duration::from_secs(cfg.get_u32("watchdog_s", DEFAULT_WATCHDOG_S).max(5) as u64);
+    // With log=0 the watchdog's lines go to stderr only, like the rest.
+    let log_path = log.enabled().then_some(log_path);
     let slow_log = log_path.clone();
+    let slow_stamper = stamper.clone();
     watchdog::start(watchdog::Hooks {
         budget,
+        // The developer log hears of every step over half a second.
+        slow_after: log.dev().then(|| Duration::from_millis(500)),
         heartbeat: Some(PathBuf::from(HEARTBEAT)),
         on_slow: Box::new(move |f| {
-            // The watchdog thread never touches the card itself.
-            let (p, msg) = (slow_log.clone(), format!("watchdog: slow: {}", f.describe()));
-            let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || sys::append_line(&p, t0, &msg));
+            // The watchdog thread never writes anything itself: stderr may
+            // be a file on the card too.
+            let (p, st, msg) = (slow_log.clone(), slow_stamper.clone(), format!("watchdog: slow: {}", f.describe()));
+            let _ = std::thread::Builder::new()
+                .stack_size(32 * 1024)
+                .spawn(move || sys::append_line(p.as_deref(), t0, &st, &msg));
         }),
         on_fire: Box::new(move |f| {
             // The log line and the sync run on a thread of their own: if
@@ -1337,7 +1365,7 @@ fn start_watchdog(cfg: &Config, log: &Log) {
             let msg = format!("watchdog: main thread {}; restarting", f.describe());
             let (tx, rx) = std::sync::mpsc::channel();
             let _ = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-                sys::append_line(&log_path, t0, &msg);
+                sys::append_line(log_path.as_deref(), t0, &stamper, &msg);
                 unsafe { libc::sync() };
                 let _ = tx.send(());
             });
@@ -1392,8 +1420,11 @@ fn main() {
         }
         return;
     }
-    let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1");
+    let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1", cfg.get("devlog", "0") == "1");
     log.line(&format!("midad start, base {}", base.display()));
+    if log.dev() {
+        log.line("developer log on");
+    }
     start_watchdog(&cfg, &log);
     for l in sys::diagnostics() {
         log.line(&l);
@@ -1484,6 +1515,7 @@ fn main() {
     app.wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
     app.now = net::now();
     app.battery = sys::battery_percent();
+    log.set_tz(app.tz());
     let pack_version = PackIndex::parse(&idx_bytes).map(|i| i.version()).unwrap_or(0);
     let server = cfg.get("update_server", midad_net::DEFAULT_SERVER);
     let client = midad_net::Client::new(&server, &format!("midad-kobo/{}", midad_ota::VERSION));
@@ -1535,6 +1567,7 @@ fn main() {
     let ok_path = base.join("ok");
     let mut confirmed = ok_path.exists();
     log.line(&format!("page {} first frame {:.1} ms", reader.app.page(), t.elapsed().as_secs_f64() * 1e3));
+    log.dev_line(|| sys::vitals("boot"));
 
     // Rebooted to install an update found while asleep: go back to sleep,
     // once udev's replay of the plug rule at boot is over, and without
@@ -1555,6 +1588,7 @@ fn main() {
     let mut last_power = Instant::now() - Duration::from_secs(60);
     let mut power_pressed: Option<Instant> = None;
     let mut last_usb_poll = Instant::now();
+    let mut last_vitals = Instant::now();
     let started = Instant::now();
     let mut last_plug_prompt = Instant::now() - Duration::from_secs(60);
     let mut usb_online = sys::usb_powered().unwrap_or(false);
@@ -1597,6 +1631,7 @@ fn main() {
         }
         watchdog::set(Phase::Idle, 0);
         let n = poll(&mut fds, timeout);
+        let t_in = Instant::now();
         // A dead descriptor (the touch panel or the switch going away after a
         // resume) makes poll return at once forever: reopen it, or drop it.
         if n > 0 {
@@ -1686,6 +1721,10 @@ fn main() {
                     }
                 }
             }
+            if log.dev() && last_vitals.elapsed() >= Duration::from_secs(60) {
+                last_vitals = Instant::now();
+                log.line(&sys::vitals("awake"));
+            }
             if usb == Usb::Idle {
                 log.sync_if_dirty();
             }
@@ -1714,6 +1753,7 @@ fn main() {
                 gestures.clear();
                 t.process(&raw, &mut gestures);
                 for g in &gestures {
+                    log.dev_line(|| format!("touch: {g:?} after {} ms down", t.last_hold_ms));
                     events.push(match *g {
                         Gesture::Tap { x, y } => Event::Tap { x, y },
                         Gesture::Swipe { dx } => Event::Swipe { dx },
@@ -1733,6 +1773,7 @@ fn main() {
                     continue;
                 }
                 if e.code == KEY_POWER {
+                    log.dev_line(|| format!("power switch value {}", e.value));
                     // Sleep when the slider is released (what the stock reader
                     // does); a press without a release within a second counts
                     // too. The press that woke us is not a request to sleep.
@@ -1834,6 +1875,9 @@ fn main() {
                 redraw = Some(redraw.unwrap_or(false) | full);
             }
         }
+        if log.dev() {
+            log.set_tz(reader.app.tz());  // a zone picked on the clock screen
+        }
         if let Some(full) = redraw {
             let t = Instant::now();
             let hit = reader.prefetched.as_ref().map(|(k, _)| *k == Reader::key(&reader.app)).unwrap_or(false);
@@ -1854,6 +1898,19 @@ fn main() {
                         t_blit.as_secs_f64() * 1e3,
                         full
                     ));
+                    // From the poll that saw the input to the panel update
+                    // handed to the driver (which then takes 400-600 ms).
+                    log.dev_line(|| {
+                        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+                        format!(
+                            "latency: {:.1} ms from the input to the panel update (events {:.1}, render {:.1}, blit {:.1}, refresh {:.1})",
+                            ms(t_in.elapsed()),
+                            ms(t.duration_since(t_in)),
+                            ms(t_render),
+                            ms(t_blit),
+                            ms(t.elapsed().saturating_sub(t_render).saturating_sub(t_blit))
+                        )
+                    });
                 }
                 Err(e) => log.line(&format!("render error: {e}")),
             }

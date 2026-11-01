@@ -96,6 +96,9 @@ void midad_set_device(midad_reader* r, const char* id);
 int midad_take_request(midad_reader* r);
 int midad_wifi_target(midad_reader* r, char* ssid, size_t ssid_cap, char* pass, size_t pass_cap);
 int midad_zone_auto(midad_reader* r);
+// The POSIX rule of the time zone in effect (empty when none is set) into
+// `out`, NUL-terminated; returns 1 when a zone is set.
+int midad_zone_posix(midad_reader* r, char* out, size_t cap);
 int midad_upkeep_due(midad_reader* r);
 // When the next daily upkeep is due (Unix seconds), 0 for none.
 int64_t midad_upkeep_at(midad_reader* r);
