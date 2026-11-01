@@ -451,13 +451,13 @@ const SETTINGS_ALL: [(SettingId, &str); 10] = [
     (SettingId::Sideways, "Sideways"),
     (SettingId::View, "View"),
     (SettingId::Mode, "Mode"),
-    (SettingId::Rendering, "Rendering"),
-    (SettingId::Direction, "Direction"),
-    (SettingId::FullRefresh, "Full refresh"),
+    (SettingId::Rendering, "Text rendering"),
+    (SettingId::Direction, "Page buttons"),
+    (SettingId::FullRefresh, "Clear ghosting"),
     (SettingId::FrontLight, "Front light"),
     (SettingId::Warmth, "Warmth"),
-    (SettingId::Frame, "Frame"),
-    (SettingId::Ink, "Ink"),
+    (SettingId::Frame, "Page border"),
+    (SettingId::Ink, "Ink weight"),
 ];
 const UI_ZOOM: u32 = 3;
 /// Places kept in the stack to go back to.
@@ -681,6 +681,8 @@ impl App {
     fn rows(&self) -> u16 {
         if self.sideways().is_some() {
             SIDEWAYS_ROWS
+        } else if matches!(self.screen, Screen::Settings { .. } | Screen::ClockSettings { .. } | Screen::Network { .. }) {
+            10
         } else {
             ROWS
         }
@@ -1127,12 +1129,14 @@ impl App {
                     if row < self.settings_len() as u16 {
                         self.screen = Screen::Settings { cursor: row as u8 };
                         self.set_slider(row as u8, x)
+                    } else if row == u16::MAX {
+                        self.back_to_menu(MenuId::Settings)
                     } else {
-                        self.back_to_reading()
+                        Action::None
                     }
                 }
                 Event::Select => self.cycle_setting(cursor),
-                Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_reading(),
+                Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(MenuId::Settings),
                 _ => Action::None,
             },
             // Handled by handle_extra above.
@@ -1313,7 +1317,7 @@ impl App {
         let x = c.margin_left as i32;
         let w = (c.width - c.margin_left - c.margin_right) as i32;
         // Past the longest label ("Front light" at the UI zoom), up to the value.
-        (x + w * 52 / 100, x + w - 14 - 62)
+        (if self.row_h() >= 58.0 { x + 18 } else { x + w * 52 / 100 }, x + w - 18 - 62)
     }
 
     fn is_slider(id: SettingId) -> bool {
@@ -1534,7 +1538,7 @@ impl App {
             }
             Screen::Settings { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
-                ui.title("Settings");
+                ui.title("Reading settings");
                 let s = &self.state.settings;
                 let mut every = String::new();
                 let _ = write!(every, "{} pages", s.full_refresh_every);
@@ -1547,7 +1551,7 @@ impl App {
                         SettingId::Sideways => match s.sideways { Sideways::Off => "off", Sideways::Left => "turned left", Sideways::Right => "turned right" },
                         SettingId::View => match s.view { View::Full => "full page", _ => "half page" },
                         SettingId::Mode => match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
-                        SettingId::Rendering => if s.onebit { "1-bit" } else { "grayscale" },
+                        SettingId::Rendering => if s.onebit { "Black & white" } else { "Smooth grayscale" },
                         SettingId::Direction => if s.swap_direction { "swapped" } else { "normal" },
                         SettingId::FullRefresh => &every,
                         SettingId::FrontLight => &bright,
@@ -1557,13 +1561,15 @@ impl App {
                     }
                 };
                 for (i, (id, label)) in self.settings().into_iter().enumerate() {
-                    ui.row(i as u16, i as u8 == *cursor);
+                    ui.preference_outline(i as u16, i as u8 == *cursor);
                     match id {
                         SettingId::FrontLight => ui.slider_row(i as u16, label, s.brightness),
                         SettingId::Warmth => ui.slider_row(i as u16, label, s.warmth),
-                        _ => ui.label_row(i as u16, label, Some(value(id))),
+                        _ => ui.preference_row(i as u16, label, value(id)),
                     }
                 }
+                let hint = if self.caps.buttons_only { "Select to change. Back for menu." } else { "Tap to change. Changes save automatically." };
+                ui.notes(self.settings_len() as u16, &[hint]);
             }
             // Drawn by render_extra above.
             Screen::ClockSettings { .. }
@@ -1718,10 +1724,11 @@ impl<'a> Ui<'a> {
     /// the value, a knob, and the percentage.
     fn slider_row(&mut self, r: u16, label: &str, pct: u8) {
         let (x, y, w, h) = self.row_rect(r);
-        let ty = y + h / 2 - (7 * UI_ZOOM as i32) / 2;
-        crate::uifont::draw_text(self.canvas, label, x + 14, ty, UI_ZOOM, 255);
+        let tall = self.row_h >= 58.0;
+        let ty = if tall { y + 8 } else { y + h / 2 - 10 };
+        crate::uifont::draw_text(self.canvas, label, x + 18, ty, if tall { UI_ZOOM } else { UI_ZOOM - 1 }, 255);
         let (x0, x1) = self.app.slider_track();
-        let mid = y + h / 2;
+        let mid = if tall { y + h - 18 } else { y + h / 2 };
         let pos = x0 + (x1 - x0) * pct.min(100) as i32 / 100;
         // Track: a thin outline, filled up to the knob.
         self.canvas.stroke_rect(x0, mid - 4, x1 - x0, 8, 1, 255);
@@ -1736,7 +1743,7 @@ impl<'a> Ui<'a> {
         let mut v = String::new();
         let _ = write!(v, "{}%", pct);
         let vw = crate::uifont::text_width(&v, small) as i32;
-        crate::uifont::draw_text(self.canvas, &v, x + w - 14 - vw, y + h / 2 - (7 * small as i32) / 2, small, 255);
+        crate::uifont::draw_text(self.canvas, &v, x + w - 14 - vw, mid - (7 * small as i32) / 2, small, 255);
     }
 
     fn title(&mut self, text: &str) {
@@ -1771,6 +1778,34 @@ impl<'a> Ui<'a> {
             let vw = crate::uifont::text_width(v, UI_ZOOM) as i32;
             crate::uifont::draw_text(self.canvas, v, x + w - 14 - vw, ty, UI_ZOOM, 255);
         }
+    }
+
+    /// Preference cards keep labels and current values visually distinct.
+    fn preference_outline(&mut self, r: u16, selected: bool) {
+        let (x, y, w, h) = self.row_rect(r);
+        self.canvas.stroke_rounded_rect(x, y, w, h, 6, if selected { 2 } else { 1 }, 255);
+        if selected {
+            self.canvas.fill_rect(x + 5, y + 8, 3, h - 16, 255);
+        }
+    }
+
+    fn preference_row(&mut self, r: u16, label: &str, value: &str) {
+        let (x, y, w, h) = self.row_rect(r);
+        let tall = self.row_h >= 58.0;
+        let size = if tall { UI_ZOOM } else { UI_ZOOM - 1 };
+        let ly = if tall { y + 8 } else { y + h / 2 - 7 };
+        crate::uifont::draw_text(self.canvas, label, x + 18, ly, size, 255);
+        let available = if tall { w - 64 } else { w - 64 - crate::uifont::text_width(label, size) as i32 - 16 };
+        let limit = (available / 12).max(0) as usize;
+        let text = if value.chars().count() > limit {
+            let mut t: String = value.chars().take(limit.saturating_sub(3)).collect();
+            t.push_str("...");
+            t
+        } else { String::from(value) };
+        let vx = if tall { x + 18 } else { x + w - 36 - crate::uifont::text_width(&text, 2) as i32 };
+        let vy = if tall { y + h - 22 } else { ly };
+        crate::uifont::draw_text(self.canvas, &text, vx, vy, 2, 255);
+        crate::uifont::draw_text(self.canvas, ">", x + w - 24, y + h / 2 - 7, 2, 255);
     }
 
     /// Paging controls under the rows, only when the list has more than one page.
@@ -1954,6 +1989,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_taps_and_back_preserve_navigation() {
+        let bytes = zoom_pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut app = App::new(Persisted::default());
+        app.screen = Screen::Settings { cursor: 0 };
+        let y = (app.ui_cfg().margin_top as f32 + app.row_h() * (1.2 + app.settings_len() as f32 + 0.5)) as u16;
+        assert_eq!(app.handle(Event::Tap { x: 100, y }, &idx), Action::None);
+        assert_eq!(app.screen, Screen::Settings { cursor: 0 });
+        app.handle(Event::Back, &idx);
+        let Screen::Menu { cursor } = app.screen else { panic!("expected menu") };
+        assert_eq!(app.menu()[cursor as usize].0, MenuId::Settings);
+        for sideways in [Sideways::Off, Sideways::Left] {
+            let mut app = sideways_app(sideways);
+            app.screen = Screen::Settings { cursor: 0 };
+            let row = app.settings().iter().position(|(id, _)| *id == SettingId::FrontLight).unwrap();
+            let y = (app.ui_cfg().margin_top as f32 + app.row_h() * (1.2 + row as f32 + 0.5)) as u16;
+            let (x0, x1) = app.slider_track();
+            app.handle(Event::Tap { x: ((x0 + x1) / 2) as u16, y }, &idx);
+            assert_eq!(app.state.settings.brightness, 50);
+        }
+    }
 
     #[test]
     fn persisted_roundtrip() {

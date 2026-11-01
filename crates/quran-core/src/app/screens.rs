@@ -186,6 +186,13 @@ impl App {
     }
 
     fn busy(&mut self, req: Request) -> Action {
+        if matches!(req, Request::SyncTime | Request::CheckUpdate | Request::Install) && !self.wifi.is_set() {
+            return self.notice(
+                "Connect to Wi-Fi",
+                alloc::vec![String::from("Choose Wi-Fi to add a network, then try again. Your Quran is always available offline.")],
+                Screen::Network { cursor: 0 },
+            );
+        }
         self.request = Some(req);
         self.origin = Origin::Screen;
         self.screen = Screen::Working { request: req, progress: None };
@@ -200,10 +207,10 @@ impl App {
     fn net_rows(&self) -> Vec<(NetRow, &'static str)> {
         let set = self.wifi.is_set();
         let mut v = alloc::vec![(NetRow::Wifi, "Wi-Fi")];
-        if set {
+        if self.caps.clock {
             v.push((NetRow::SyncTime, "Set the clock now"));
-            v.push((NetRow::Check, "Check for updates"));
         }
+        v.push((NetRow::Check, "Check for updates"));
         if set && self.known_update().is_some() {
             v.push((NetRow::Install, "Install update"));
         }
@@ -331,7 +338,7 @@ impl App {
 
     /// Back to the menu with the cursor on `id`'s row (rows depend on
     /// the device: no RTC, no clock row).
-    fn back_to_menu(&mut self, id: MenuId) -> Action {
+    pub(super) fn back_to_menu(&mut self, id: MenuId) -> Action {
         let cursor = self.menu().iter().position(|(m, _)| *m == id).unwrap_or(0) as u8;
         self.screen = Screen::Menu { cursor };
         Action::Redraw { full: false }
@@ -725,7 +732,12 @@ impl App {
                     Request::CheckUpdate => ("Update check failed", Screen::Network { cursor: 0 }),
                     Request::Install => ("Update not installed", Screen::Network { cursor: 0 }),
                 };
-                self.notice(title, alloc::vec![why], back)
+                let mut lines = alloc::vec![why];
+                if matches!(req, Request::SyncTime | Request::CheckUpdate | Request::Install) {
+                    lines.push(String::from("Check that your Wi-Fi router is on and has internet access. Choose Wi-Fi to change networks, then try again."));
+                    lines.push(String::from("You can keep reading offline."));
+                }
+                self.notice(title, lines, back)
             }
         }
     }
@@ -824,7 +836,7 @@ impl App {
                     _ => "-2 days",
                 };
                 for (i, (id, label)) in CLOCK_ROWS.iter().enumerate() {
-                    ui.row(i as u16, i as u8 == *cursor);
+                    ui.preference_outline(i as u16, i as u8 == *cursor);
                     let value = match id {
                         ClockRow::SleepScreen => match s.sleep_screen {
                             SleepScreen::Hadith => "hadith",
@@ -848,11 +860,7 @@ impl App {
                         ClockRow::Hijri => hijri,
                         ClockRow::Preview => "",
                     };
-                    if matches!(id, ClockRow::Zone | ClockRow::Hijri) {
-                        ui.label_row_small_value(i as u16, label, value);
-                    } else {
-                        ui.label_row(i as u16, label, (!value.is_empty()).then_some(value));
-                    }
+                    ui.preference_row(i as u16, label, value);
                 }
                 let status = match self.now {
                     Some(now) => {
@@ -866,7 +874,11 @@ impl App {
                 let mut sync = String::from("Clock set from the internet: ");
                 sync.push_str(&self.ago(self.state.time.last_sync));
                 sync.push('.');
-                ui.notes(CLOCK_ROWS.len() as u16 + 1, &[status.as_str(), sync.as_str()]);
+                if self.sideways().is_some() {
+                    ui.notes(CLOCK_ROWS.len() as u16, &[status.as_str()]);
+                } else {
+                    ui.notes(CLOCK_ROWS.len() as u16, &[status.as_str(), sync.as_str()]);
+                }
             }
             Screen::Zones { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -904,20 +916,23 @@ impl App {
                 ui.title("Wi-Fi & updates");
                 let rows = self.net_rows();
                 for (i, (id, label)) in rows.iter().enumerate() {
-                    ui.row(i as u16, i as u8 == *cursor);
+                    ui.preference_outline(i as u16, i as u8 == *cursor);
                     let value: String = match id {
                         NetRow::Wifi => {
                             if self.wifi.is_set() {
-                                self.wifi.ssid.chars().take(14).collect()
+                                alloc::format!("Saved: {}", self.wifi.ssid)
                             } else {
-                                String::from("not set")
+                                String::from("Choose a network")
                             }
                         }
                         NetRow::Install => String::from(self.known_update().map(|u| u.1).unwrap_or("")),
                         NetRow::Auto => String::from(if self.state.settings.auto_update { "automatic" } else { "ask first" }),
-                        _ => String::new(),
+                        NetRow::Check | NetRow::SyncTime if !self.wifi.is_set() => String::from("Wi-Fi required"),
+                        NetRow::Check => String::from("Look for a newer version"),
+                        NetRow::SyncTime => String::from("Use internet time"),
+                        NetRow::Forget => String::from("Remove saved Wi-Fi"),
                     };
-                    ui.label_row(i as u16, label, (!value.is_empty()).then_some(value.as_str()));
+                    ui.preference_row(i as u16, label, &value);
                 }
                 let mut v = String::from("This is Midad ");
                 v.push_str(self.firmware.0);
@@ -933,7 +948,11 @@ impl App {
                 } else {
                     "Wi-Fi is switched on only to set the clock and fetch updates, then off again."
                 });
-                ui.notes(rows.len() as u16 + 1, &notes);
+                if self.sideways().is_some() {
+                    ui.notes(rows.len() as u16, &[v.as_str(), "Wi-Fi connects only when needed."]);
+                } else {
+                    ui.notes(rows.len() as u16, &notes);
+                }
             }
             Screen::WifiList { networks, cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -1013,7 +1032,7 @@ impl App {
             }
             Screen::Notice { title, lines, .. } => {
                 let (_, y) = self.card(canvas, title, lines);
-                uifont::draw_text_centered(canvas, "Tap to continue", self.cfg.width as i32 / 2, y + 30, 2, 160);
+                uifont::draw_text_centered(canvas, if self.caps.buttons_only { "Press Select to continue" } else { "Tap to continue" }, self.ui_cfg().width as i32 / 2, y + 30, 2, 160);
             }
             Screen::Confirm { title, lines, action, .. } => {
                 self.card(canvas, title, lines);
@@ -1093,22 +1112,9 @@ impl App {
 }
 
 impl Ui<'_> {
-    /// Label on the left at the UI size, a long value on the right in the
-    /// small size (zone names).
-    fn label_row_small_value(&mut self, r: u16, label: &str, value: &str) {
-        let (x, y, w, h) = self.row_rect(r);
-        let ty = y + h / 2 - (7 * UI_ZOOM as i32) / 2;
-        uifont::draw_text(self.canvas, label, x + 14, ty, UI_ZOOM, 255);
-        let small = UI_ZOOM - 1;
-        let room = (w - 28 - uifont::text_width(label, UI_ZOOM) as i32 - 16) / (6 * small as i32);
-        let v: String = value.chars().take(room.max(0) as usize).collect();
-        let vw = uifont::text_width(&v, small) as i32;
-        uifont::draw_text(self.canvas, &v, x + w - 14 - vw, y + h / 2 - (7 * small as i32) / 2, small, 255);
-    }
-
     /// Paragraphs of small text from the top of row `r` down (not
     /// selectable), word-wrapped to the list's width.
-    fn notes(&mut self, r: u16, texts: &[&str]) {
+    pub(super) fn notes(&mut self, r: u16, texts: &[&str]) {
         let (x, y0, w, _) = self.row_rect(r);
         let small = UI_ZOOM - 1;
         let room = ((w - 28) / (6 * small as i32)).max(1) as usize;
@@ -1200,6 +1206,35 @@ mod tests {
 
     fn press(a: &mut App, ev: Event) -> Action {
         a.handle_extra(ev).unwrap_or(Action::None)
+    }
+
+    #[test]
+    fn online_actions_without_wifi_do_not_start_network_work() {
+        for request in [Request::SyncTime, Request::CheckUpdate, Request::Install] {
+            let mut a = app();
+            a.busy(request);
+            assert_eq!(a.take_request(), None);
+            assert!(matches!(&a.screen, Screen::Notice { title, .. } if title == "Connect to Wi-Fi"));
+            press(&mut a, Event::Select);
+            assert_eq!(a.screen, Screen::Network { cursor: 0 });
+            press(&mut a, Event::Select);
+            assert_eq!(a.take_request(), Some(Request::Scan));
+        }
+    }
+
+    #[test]
+    fn saved_wifi_can_reconnect_and_failed_checks_can_be_retried() {
+        let mut a = app();
+        a.wifi = WifiConfig { ssid: String::from("Home"), password: String::from("password") };
+        a.busy(Request::CheckUpdate);
+        assert_eq!(a.take_request(), Some(Request::CheckUpdate));
+        a.reply(Reply::Failed(String::from("Home is not in reach.")));
+        let Screen::Notice { lines, .. } = &a.screen else { panic!("expected recovery notice") };
+        assert!(lines.iter().any(|l| l.contains("change networks")));
+        assert_eq!(a.wifi.ssid, "Home");
+        press(&mut a, Event::Select);
+        a.net_activate(NetRow::Check);
+        assert_eq!(a.take_request(), Some(Request::CheckUpdate));
     }
 
     #[test]
