@@ -170,6 +170,8 @@ pub struct Touch {
     abs_in_frame: bool,
     start: Option<(i32, i32, Instant)>,
     pub last_raw: (i32, i32),
+    /// How long the finger was down for the last gesture (developer log).
+    pub last_hold_ms: u64,
 }
 
 impl Touch {
@@ -193,6 +195,7 @@ impl Touch {
             abs_in_frame: false,
             start: None,
             last_raw: (0, 0),
+            last_hold_ms: 0,
         })
     }
 
@@ -261,8 +264,9 @@ impl Touch {
                     let (x, y) = self.map_point(self.raw_x, self.raw_y);
                     match (self.down, self.start) {
                         (true, None) if self.have_xy => self.start = Some((x, y, Instant::now())),
-                        (false, Some((sx, sy, _))) => {
+                        (false, Some((sx, sy, since))) => {
                             self.start = None;
+                            self.last_hold_ms = since.elapsed().as_millis() as u64;
                             let (dx, dy) = (x - sx, y - sy);
                             if dx.abs() > self.width / 8 && dy.abs() < dx.abs() {
                                 out.push(Gesture::Swipe { dx: dx.clamp(-32000, 32000) as i16 });

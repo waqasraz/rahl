@@ -35,6 +35,7 @@ DEFAULT_CFG = """# Midad on the Xteink X4 (see docs/x4.md). All keys optional.
 # inset_top=10 inset_right=8 inset_bottom=4 inset_left=8   pixels the case hides at each edge
 # update_server=https://midad-ota-production.up.railway.app   time zone and updates (docs/ota.md)
 # log=1
+# devlog=0            1 = the developer log on a test device (docs/x4.md); devlog_stall_ms=100
 #
 # Wi-Fi (used only to set the clock and fetch updates): Menu > Wi-Fi & updates,
 # or a file midad/wifi.txt with two lines:  ssid=NETWORK  and  password=SECRET
