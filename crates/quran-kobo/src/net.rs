@@ -110,6 +110,14 @@ impl Drop for Ctrl {
     }
 }
 
+/// Only reuse a connection with an authenticated link and an address.
+fn has_connection(status: &str, ssid: &str) -> bool {
+    let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+    field("wpa_state=") == Some("COMPLETED")
+        && field("ssid=").is_some_and(|value| unescape_ssid(value) == ssid)
+        && field("ip_address=").is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0")
+}
+
 /// `wpa_supplicant` writes SSIDs with printf-style escapes.
 fn unescape_ssid(s: &str) -> String {
     let b = s.as_bytes();
@@ -332,7 +340,14 @@ impl Wifi {
     /// `cancel` as for [`Wifi::up`].
     pub fn join(&mut self, log: &Log, w: &WifiConfig, cancel: &mut dyn FnMut() -> bool) -> Result<(), String> {
         if self.joined.as_deref() == Some(w.ssid.as_str()) {
-            return Ok(());
+            // A previous request may have succeeded before the router went
+            // away. Verify the link before starting HTTP or time requests.
+            if let Ok(status) = Ctrl::open(&self.iface).and_then(|c| c.status()) {
+                if has_connection(&status, &w.ssid) {
+                    return Ok(());
+                }
+            }
+            self.joined = None;
         }
         self.up(log, cancel)?;
         write_conf(Some(w)).map_err(|e| format!("wpa config: {e}"))?;
@@ -354,7 +369,10 @@ impl Wifi {
             if state == "COMPLETED" {
                 break;
             }
-            if start.elapsed() > Duration::from_secs(25) {
+            // Leave time for authentication, but stop an unavailable-network
+            // search sooner instead of waiting for that longer deadline.
+            let searching = matches!(state.as_str(), "SCANNING" | "DISCONNECTED" | "INACTIVE");
+            if start.elapsed() > Duration::from_secs(if searching { 12 } else { 25 }) {
                 return Err(match state.as_str() {
                     "4WAY_HANDSHAKE" | "GROUP_HANDSHAKE" => format!("{} did not accept the password.", w.ssid),
                     "SCANNING" | "DISCONNECTED" | "INACTIVE" => format!("{} is not in reach (or did not accept the password).", w.ssid),
@@ -517,6 +535,19 @@ pub fn stage_update(client: &midad_net::Client, m: &midad_ota::Manifest, log: &L
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cached_connection_requires_a_live_link_and_address() {
+        assert!(super::has_connection("wpa_state=COMPLETED\nssid=Home\nip_address=192.168.1.2\n", "Home"));
+        for status in [
+            "wpa_state=DISCONNECTED\nssid=Home\nip_address=192.168.1.2\n",
+            "wpa_state=COMPLETED\nssid=Other\nip_address=192.168.1.2\n",
+            "wpa_state=COMPLETED\nssid=Home\nip_address=0.0.0.0\n",
+            "wpa_state=COMPLETED\nssid=Home\n",
+        ] {
+            assert!(!super::has_connection(status, "Home"));
+        }
+    }
+
     use super::*;
 
     #[test]
