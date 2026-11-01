@@ -38,9 +38,10 @@ typedef struct midad_reader midad_reader;
 #define MIDAD_EV_SWIPE 11    // a = dx (< 0 leftwards)
 #define MIDAD_EV_SCROLL 12   // a = 1 when the finger moved up (reveal what follows)
 
-// Bits returned by midad_event().
+// Bits returned by midad_event() and midad_tick().
 #define MIDAD_RESULT_REDRAW 1
 #define MIDAD_RESULT_FULL 2
+#define MIDAD_RESULT_HELD 4  // a tap on the page waits for a double tap: call midad_tick until clear
 
 // Rotation for midad_render() and friends.
 #define MIDAD_ROT_NONE 0
@@ -61,6 +62,8 @@ void midad_close(midad_reader* r);
 const char* midad_error(void);
 
 int midad_event(midad_reader* r, int ev, int a, int b);
+// Hands over a tap held for a double tap once its wait (double_tap_ms) is over.
+int midad_tick(midad_reader* r);
 // 0 = gray planes written, 1 = B/W only (lsb/msb untouched, may be null), -1 = error.
 int midad_render(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
 int midad_prefetch(midad_reader* r);

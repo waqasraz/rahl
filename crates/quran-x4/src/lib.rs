@@ -49,11 +49,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 
-use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View};
+use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View, Zoom};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
 use quran_core::output::{pack_1bpp, planes_by, to_1bit, Ink, Planes, ToneBands, ToneCurve, ToneMethod};
-use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig};
+use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig, TapGate};
 use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
 use rotate::{rotate_set, stride, Rotation};
@@ -344,6 +344,8 @@ struct FrameKey {
     /// Frame style and ink weight, both baked into a rendered frame.
     frame: u8,
     ink: u8,
+    /// The magnified line, if one is.
+    zoom: Option<Zoom>,
 }
 
 /// Capability bits passed to `midad_open`.
@@ -395,6 +397,10 @@ pub struct Reader {
     /// Fingerprints of pack.idx and midad.cfg, for `midad_wake_key`.
     pack_hash: u64,
     cfg_hash: u64,
+    /// Taps on the page wait for a possible second one (double tap).
+    taps: TapGate,
+    /// The last page record read, for the magnifier's line steps.
+    record: Option<(u16, Vec<u8>)>,
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -503,12 +509,15 @@ impl Reader {
             hasher: None,
             pack_hash,
             cfg_hash,
+            // double_tap_ms=0 in midad.cfg: taps act at once, no zooming by touch.
+            taps: TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000)),
+            record: None,
         })
     }
 
     fn key(app: &App) -> FrameKey {
         let s = &app.state.settings;
-        FrameKey { page: app.page(), view: s.view, sideways: s.sideways as u8, third: s.third, onebit: s.onebit, frame: s.frame as u8, ink: s.ink as u8 }
+        FrameKey { page: app.page(), view: s.view, sideways: s.sideways as u8, third: s.third, onebit: s.onebit, frame: s.frame as u8, ink: s.ink as u8, zoom: app.zoom }
     }
 
     /// The shared fonts and the page's own font: what one frame needs.
@@ -548,13 +557,13 @@ impl Reader {
         }
     }
 
-    fn render_app(&mut self, app: &App) -> Result<Frame, String> {
+    /// Page `page`'s record from the card. A missing or empty record is
+    /// `None` ("no page"); a record that points outside pages.bin (a partial
+    /// card copy) is an error, not a panic, so the firmware keeps the screen
+    /// instead of restarting into the same page forever.
+    fn read_record(&self, page: u16) -> Result<Option<Vec<u8>>, String> {
         let idx = PackIndex::parse(&self.idx_bytes).map_err(|e| format!("{e:?}"))?;
-        // A missing or empty record renders as "no page"; a record that
-        // points outside pages.bin (a partial card copy) is an error, not a
-        // panic, so the firmware keeps the screen instead of restarting into
-        // the same page forever.
-        let record = match idx.page_loc(app.page()) {
+        let record = match idx.page_loc(page) {
             Ok(l) if l.len > 0 => {
                 let start = l.offset as usize;
                 start
@@ -563,7 +572,7 @@ impl Reader {
                     .ok_or_else(|| {
                         format!(
                             "page {} record at {}+{} lies outside pages.bin ({} bytes): incomplete pack on the card?",
-                            app.page(),
+                            page,
                             l.offset,
                             l.len,
                             self.pages_len
@@ -573,6 +582,23 @@ impl Reader {
             }
             _ => None,
         };
+        Ok(record)
+    }
+
+    /// The current page's record, read once per page (the magnifier's line
+    /// steps need it for every event and every neighbour key).
+    fn page_record(&mut self) -> Option<Vec<u8>> {
+        let p = self.app.page();
+        if self.record.as_ref().map(|(q, _)| *q) != Some(p) {
+            let bytes = self.read_record(p).ok().flatten()?;
+            self.record = Some((p, bytes));
+        }
+        self.record.as_ref().map(|(_, b)| b.clone())
+    }
+
+    fn render_app(&mut self, app: &App) -> Result<Frame, String> {
+        let idx = PackIndex::parse(&self.idx_bytes).map_err(|e| format!("{e:?}"))?;
+        let record = self.read_record(app.page())?;
         let page = record.as_deref().and_then(|b| PageData::parse(b).ok());
         let (w, h) = app.screen_size();
         shape_canvas(&mut self.canvas, w as usize, h as usize);
@@ -610,14 +636,26 @@ impl Reader {
         Ok(frame)
     }
 
+    /// The current page's record while the magnifier (or `ev`, a double
+    /// tap that may start it) needs it; `None` otherwise, so plain page
+    /// turns read nothing extra from the card.
+    fn zoom_record(&mut self, ev: Option<Event>) -> Option<Vec<u8>> {
+        if self.app.zoom.is_some() || matches!(ev, Some(Event::DoubleTap { .. })) {
+            self.page_record()
+        } else {
+            None
+        }
+    }
+
     /// The reader as it would be after `ev` from here, missing pages
-    /// skipped the way `handle` skips them.
-    fn turned(&self, ev: Event) -> App {
+    /// skipped the way `handle` skips them. `page` = the current page's
+    /// record, for a magnified line's steps.
+    fn turned(&self, ev: Event, page: Option<&PageData<'_>>) -> App {
         let mut tmp = self.app.clone();
         tmp.screen = Screen::Reading;
         let (before, third) = (tmp.page(), tmp.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
-        tmp.handle(ev, &idx);
+        tmp.handle_page(ev, &idx, page);
         let page = self.skipped(before, tmp.page());
         Self::land(&mut tmp, before, third, page);
         tmp
@@ -625,8 +663,10 @@ impl Reader {
 
     /// The frames a turn can need from here: this screen, the next, the
     /// previous (in a half-page view those differ in view, not only page).
-    fn wanted_keys(&self) -> [FrameKey; 3] {
-        [Self::key(&self.app), Self::key(&self.turned(Event::Next)), Self::key(&self.turned(Event::Prev))]
+    fn wanted_keys(&mut self) -> [FrameKey; 3] {
+        let rec = self.zoom_record(None);
+        let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
+        [Self::key(&self.app), Self::key(&self.turned(Event::Next, pd.as_ref())), Self::key(&self.turned(Event::Prev, pd.as_ref()))]
     }
 
     /// Drop every cached frame a turn from here cannot show.
@@ -644,10 +684,13 @@ impl Reader {
         }
         self.trim_frames();
         let cur = Self::key(&self.app);
+        let rec = self.zoom_record(None);
+        let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
         // The next page first (the likelier turn), then the previous one;
-        // one page per call so the caller can interleave other work.
+        // one page per call so the caller can interleave other work. (With
+        // a line magnified: the next and previous lines.)
         for ev in [Event::Next, Event::Prev] {
-            let tmp = self.turned(ev);
+            let tmp = self.turned(ev, pd.as_ref());
             let key = Self::key(&tmp);
             if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) || self.failed.contains(&key) {
                 continue;
@@ -720,12 +763,14 @@ impl Reader {
     fn handle(&mut self, ev: Event) -> Option<bool> {
         let (before, third) = (self.app.page(), self.app.state.settings.third);
         let from_menu = self.app.screen != Screen::Reading;
+        let rec = self.zoom_record(Some(ev));
+        let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         let ev = match (ev, &self.app.screen) {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
         };
-        let action = self.app.handle(ev, &idx);
+        let action = self.app.handle_page(ev, &idx, pd.as_ref());
         self.skip_missing(before, third);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
         match action {
@@ -887,6 +932,9 @@ pub extern "C" fn midad_error() -> *const c_char {
 /// Bits returned by `midad_event`.
 pub const RESULT_REDRAW: i32 = 1;
 pub const RESULT_FULL: i32 = 2;
+/// A tap is held for a possible double tap: call `midad_tick` until this
+/// bit clears.
+pub const RESULT_HELD: i32 = 4;
 
 /// Feed one input event. Returns `RESULT_*` bits (0 = nothing to do).
 ///
@@ -897,10 +945,36 @@ pub unsafe extern "C" fn midad_event(r: *mut Reader, ev: i32, a: i32, b: i32) ->
     let Some(reader) = r.as_mut() else { return 0 };
     let Some(ev) = event_from(ev, a, b) else { return 0 };
     let ev = reader.sideways_event(ev);
-    match reader.handle(ev) {
+    // A tap on the page waits to see whether it is the first of a double
+    // tap (the gate hands back what is due now, held taps first).
+    let hold = reader.app.holds_taps();
+    let mut out = 0;
+    for ev in reader.taps.feed(ev, millis(), hold).into_iter().flatten() {
+        out |= result_bits(reader.handle(ev));
+    }
+    out | if reader.taps.pending() { RESULT_HELD } else { 0 }
+}
+
+fn result_bits(redraw: Option<bool>) -> i32 {
+    match redraw {
         None => 0,
         Some(full) => RESULT_REDRAW | if full { RESULT_FULL } else { 0 },
     }
+}
+
+/// Deliver a tap held for a double tap once its wait is over. Call it while
+/// the last result had `RESULT_HELD` set. Returns `RESULT_*` bits.
+///
+/// # Safety
+/// `r` must come from `midad_open`.
+#[no_mangle]
+pub unsafe extern "C" fn midad_tick(r: *mut Reader) -> i32 {
+    let Some(reader) = r.as_mut() else { return 0 };
+    let out = match reader.taps.poll(millis()) {
+        Some(ev) => result_bits(reader.handle(ev)),
+        None => 0,
+    };
+    out | if reader.taps.pending() { RESULT_HELD } else { 0 }
 }
 
 /// Render the current screen into panel buffers (packed 1 bpp, MSB first,
@@ -1024,7 +1098,8 @@ pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     let k = Reader::key(&reader.app);
     let s = &reader.app.state.settings;
     let mut h = fnv64(FNV_OFFSET, &k.page.to_le_bytes());
-    let looks = [k.view as u8, k.sideways, k.third, k.onebit as u8, k.frame, k.ink, s.mode as u8, s.reflow_em_px, reader.app.is_bookmarked() as u8, reader.gray as u8];
+    let zoom = k.zoom.map(|z| [1, z.line, z.forward as u8]).unwrap_or([0; 3]);
+    let looks = [k.view as u8, k.sideways, k.third, k.onebit as u8, k.frame, k.ink, s.mode as u8, s.reflow_em_px, reader.app.is_bookmarked() as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2]];
     h = fnv64(h, &looks);
     h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
     h = fnv64(h, &reader.pack_hash.to_le_bytes());

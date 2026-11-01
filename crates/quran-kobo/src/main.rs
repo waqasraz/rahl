@@ -46,13 +46,13 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::{Duration, Instant};
 
-use quran_core::app::{Action, App, Caps, Event, Persisted, Reply, Request, Screen, View, WifiConfig};
+use quran_core::app::{Action, App, Caps, Event, Persisted, Reply, Request, Screen, View, WifiConfig, Zoom};
 use quran_core::clock;
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
 use quran_core::output::{finish, to_gray, ToneCurve};
 use quran_core::uifont;
-use quran_core::{Canvas, GlyphCache, LayoutConfig};
+use quran_core::{Canvas, GlyphCache, LayoutConfig, TapGate};
 use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
 use fb::Framebuffer;
@@ -95,6 +95,7 @@ struct FrameKey {
     page: u16,
     view: View,
     onebit: bool,
+    zoom: Option<Zoom>,
 }
 
 /// The hadith card file: only its header/index stays in memory; one card is
@@ -193,6 +194,12 @@ struct Reader {
     prefetched: Option<(FrameKey, Vec<u8>)>,
 }
 
+/// Page `p`'s record, `None` when the pack lacks it.
+fn page_data<'a>(idx: &PackIndex<'_>, pages_bin: &'a [u8], p: u16) -> Option<PageData<'a>> {
+    let l = idx.page_loc(p).ok().filter(|l| l.len > 0)?;
+    pages_bin.get(l.offset as usize..(l.offset + l.len) as usize).and_then(|b| PageData::parse(b).ok())
+}
+
 fn render_screen(
     app: &App,
     idx_bytes: &[u8],
@@ -205,11 +212,7 @@ fn render_screen(
 ) -> Result<Vec<u8>, String> {
     let _phase = watchdog::enter(Phase::Render, if app.screen == Screen::Reading { app.page() as u32 } else { 0 });
     let idx = PackIndex::parse(idx_bytes).map_err(|e| format!("{e:?}"))?;
-    let page = idx
-        .page_loc(app.page())
-        .ok()
-        .filter(|l| l.len > 0)
-        .and_then(|l| PageData::parse(&pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
+    let page = page_data(&idx, pages_bin, app.page());
     let faces = fonts.faces();
     app.render(&idx, page.as_ref(), &faces, canvas, cache).map_err(|e| format!("{e:?}"))?;
     Ok(finish(canvas, curve, app.state.settings.ink, app.state.settings.onebit, threshold))
@@ -217,7 +220,7 @@ fn render_screen(
 
 impl Reader {
     fn key(app: &App) -> FrameKey {
-        FrameKey { page: app.page(), view: app.state.settings.view, onebit: app.state.settings.onebit }
+        FrameKey { page: app.page(), view: app.state.settings.view, onebit: app.state.settings.onebit, zoom: app.zoom }
     }
 
     /// Keep the shared fonts, the page font and its neighbours resident.
@@ -258,7 +261,8 @@ impl Reader {
         let mut tmp = self.app.clone();
         tmp.screen = Screen::Reading;
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
-        tmp.handle(Event::Next, &idx);
+        // With a line magnified, the next line's frame.
+        tmp.handle_page(Event::Next, &idx, page_data(&idx, &self.pages_bin, self.app.page()).as_ref());
         let key = Self::key(&tmp);
         if key == Self::key(&self.app) || tmp.screen != Screen::Reading {
             return;
@@ -331,7 +335,8 @@ impl Reader {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
         };
-        let action = self.app.handle(ev, &idx);
+        let page = page_data(&idx, &self.pages_bin, self.app.page());
+        let action = self.app.handle_page(ev, &idx, page.as_ref());
         self.skip_missing(before);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
         match action {
@@ -1595,6 +1600,11 @@ fn main() {
     let mut raw: Vec<RawEvent> = Vec::new();
     let mut gestures: Vec<Gesture> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
+    // Taps on the page wait a moment for a second one (double tap: magnify
+    // a line); double_tap_ms=0 in midad.cfg makes them act at once.
+    let mut taps = TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000));
+    let clock_start = Instant::now();
+    let clock_ms = || clock_start.elapsed().as_millis() as u32;
 
     // A cable already present at start (the reset-pinhole recovery path:
     // plug in, reset, wait) is offered right away.
@@ -1622,12 +1632,15 @@ fn main() {
             fds.push(libc::pollfd { fd: f.fd(), events: libc::POLLIN, revents: 0 });
         }
         let mut timeout = match usb {
-            Usb::Idle if need_prefetch => 0,
+            Usb::Idle if need_prefetch && !taps.pending() => 0,
             Usb::Prompt { deadline: Some(d) } => d.saturating_duration_since(Instant::now()).as_millis().clamp(50, 2000) as i32,
             _ => 2000,
         };
         if let Some(p) = power_pressed {
             timeout = timeout.min((Duration::from_secs(1).saturating_sub(p.elapsed()).as_millis() as i32).max(20));
+        }
+        if let Some(d) = taps.due_in(clock_ms()) {
+            timeout = timeout.min(d as i32 + 1);
         }
         watchdog::set(Phase::Idle, 0);
         let n = poll(&mut fds, timeout);
@@ -1688,7 +1701,7 @@ fn main() {
         }
 
         if n == 0 && !sleep_now {
-            if need_prefetch && usb == Usb::Idle {
+            if need_prefetch && usb == Usb::Idle && !taps.pending() {
                 let t = Instant::now();
                 reader.prefetch();
                 need_prefetch = false;
@@ -1729,6 +1742,7 @@ fn main() {
                 log.sync_if_dirty();
             }
             if !idle_sleep.is_zero() && last_activity.elapsed() >= idle_sleep && usb == Usb::Idle {
+                taps.cancel();
                 sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "idle", &mut online);
                 touch_errors.reset();
                 key_errors.iter_mut().for_each(Flaky::reset);
@@ -1739,7 +1753,7 @@ fn main() {
                 need_prefetch = true;
                 continue;
             }
-            if lines.is_empty() {
+            if lines.is_empty() && !taps.pending() {
                 continue;
             }
         }
@@ -1815,7 +1829,17 @@ fn main() {
             }
         }
 
+        // Through the double-tap gate: a tap on the page is held until a
+        // second one or the end of its wait (then it is handed over here).
+        let mut gated: Vec<Event> = Vec::with_capacity(events.len() + 1);
+        for ev in events {
+            gated.extend(taps.feed(ev, clock_ms(), reader.app.holds_taps()).into_iter().flatten());
+        }
+        gated.extend(taps.poll(clock_ms()));
+        let events = gated;
+
         if sleep_now && usb == Usb::Idle {
+            taps.cancel();
             sleep_cycle(&mut reader, &mut fb, &mut keys, &mut touch, &mut fifo, &mut lines, cards.as_ref(), &log, waveform, "power switch", &mut online);
             touch_errors.reset();
             key_errors.iter_mut().for_each(Flaky::reset);
