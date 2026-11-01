@@ -444,7 +444,7 @@ struct Pending {
 // was never seen. Each update with something in it becomes an InputFrame on
 // a queue; the loop takes them in order, with the time they happened.
 // After the task starts only it calls input.update(); the loop reads the
-// frames (and inputDown for keys still held).
+// frames (keys still held: the down mask of the last frame it took).
 
 struct InputFrame {
   uint32_t ms;
@@ -457,7 +457,6 @@ static QueueHandle_t inputQueue = nullptr;
 static SemaphoreHandle_t inputGate = nullptr;  // held by the task while it polls
 static TaskHandle_t inputTask = nullptr;
 static volatile bool inputPaused = false;
-static volatile uint8_t inputDown = 0;           // buttons down at the last poll
 static volatile uint32_t inputActivity = 0;      // counts polls that saw input
 static volatile uint32_t inputDropped = 0;       // frames lost to a full queue
 
@@ -470,7 +469,6 @@ static void inputPoll() {
     if (input.wasReleased(b)) f.released |= 1u << b;
     if (input.isPressed(b)) f.down |= 1u << b;
   }
-  inputDown = f.down;
   bool any = f.pressed || f.released;
 #if FREEINK_CAP_TOUCH
   f.touchDown = input.wasTouchPressedAt(f.tx, f.ty);
@@ -527,7 +525,10 @@ static void inputResume() {
 // input task can be a little after the loop's `now`, and millis() wraps.
 static int32_t msSince(uint32_t since, uint32_t now) { return static_cast<int32_t>(now - since); }
 
-static bool keyDown(uint8_t b) { return (inputDown >> b) & 1u; }
+// Buttons down as of the last frame the loop took: in step with the press
+// times collect() keeps (a later press still queued does not count yet).
+static uint8_t seenDown = 0;
+static bool keyDown(uint8_t b) { return (seenDown >> b) & 1u; }
 
 // Turn one frame's edges into reader events. Returns true when the power
 // key asks for sleep. `at[]` gets each event's time.
@@ -535,6 +536,7 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
   const uint32_t now = f.ms;
   const int before = out.n;
   bool sleepNow = false;
+  seenDown = f.down;
   const auto pressed = [&](uint8_t b) { return (f.pressed >> b) & 1u; };
   const auto released = [&](uint8_t b) { return (f.released >> b) & 1u; };
 
@@ -1331,6 +1333,7 @@ static void usbDrive() {
     SdMan.begin();
     xSemaphoreGive(readerLock);  // redraw takes it again
     if (reader) redraw(true);
+    lastPowerPress = lastBackPress = 0;  // their releases may be lost with the pause
     inputResume();
     return;
   }
@@ -1625,7 +1628,9 @@ void loop() {
   while (!sleepNow && pending.n <= 5 && xQueueReceive(inputQueue, &frame, 0) == pdTRUE) {
     sleepNow = collect(frame, pending, at);
   }
-  if (!sleepNow) sleepNow = checkHolds(pending, at);
+  // Holds only once every queued edge is in: a release still queued must
+  // end its press before the clock can call it a hold.
+  if (!sleepNow && uxQueueMessagesWaiting(inputQueue) == 0) sleepNow = checkHolds(pending, at);
   static uint32_t seenActivity = 0, seenDropped = 0;
   if (inputActivity != seenActivity) {
     seenActivity = inputActivity;
