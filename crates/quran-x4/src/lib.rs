@@ -49,7 +49,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View, Zoom};
 use quran_core::fontstore::{FontLoader, FontStore};
@@ -692,7 +692,7 @@ impl Reader {
     /// Render what a forward turn from the current position would show.
     /// Returns true when work was done.
     fn prefetch(&mut self) -> bool {
-        if self.app.screen != Screen::Reading || PREFETCH_PAUSED.load(Ordering::Relaxed) {
+        if self.app.screen != Screen::Reading || PREFETCH_WAITERS.load(Ordering::Acquire) > 0 {
             return false;
         }
         self.trim_frames();
@@ -1051,15 +1051,22 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
     }
 }
 
-/// Set by the firmware (without the reader lock) when input is waiting on
-/// the lock the prefetch holds: the prefetch stops after its current step.
-static PREFETCH_PAUSED: AtomicBool = AtomicBool::new(false);
+/// How many foreground callers wait for the reader lock the prefetch
+/// holds (counted, without the lock): while any do, the prefetch stops
+/// after its current step. Only the waiters themselves take it back down,
+/// so nothing else can clear a pause that is still wanted.
+static PREFETCH_WAITERS: AtomicU32 = AtomicU32::new(0);
 
-/// 1 = the prefetch stops after the step it is on (input is waiting for the
-/// lock); 0 = it may run again. Safe to call without the reader lock.
+/// 1 = a caller starts waiting for the lock (the prefetch stops after the
+/// step it is on); 0 = that caller has the lock now. Calls pair up. Safe
+/// to call without the reader lock.
 #[no_mangle]
 pub extern "C" fn midad_prefetch_pause(on: i32) {
-    PREFETCH_PAUSED.store(on != 0, Ordering::Relaxed);
+    if on != 0 {
+        PREFETCH_WAITERS.fetch_add(1, Ordering::AcqRel);
+    } else {
+        let _ = PREFETCH_WAITERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
 }
 
 /// Idle work: render the next page into the prefetch slot. Returns 1 when
@@ -1415,10 +1422,14 @@ mod tests {
                 assert!(rounds <= 3, "prefetch does not settle in the half-page view");
             }
             assert_eq!((rounds, (*r).frames.len()), (3, 3));
-            // Paused (input waiting for the lock): nothing until resumed.
+            // Paused (input waiting for the lock): nothing until every
+            // waiter has the lock.
             (*r).frames.clear();
             midad_prefetch_pause(1);
+            midad_prefetch_pause(1);
             assert_eq!(midad_prefetch(r), 0);
+            midad_prefetch_pause(0);
+            assert_eq!(midad_prefetch(r), 0, "one waiter left");
             midad_prefetch_pause(0);
             assert_eq!(midad_prefetch(r), 1);
             // A frame rendered with another ink weight is not reused.
