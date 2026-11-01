@@ -279,6 +279,9 @@ pub enum Event {
     Bookmark,
     /// Touch at device coordinates.
     Tap { x: u16, y: u16 },
+    /// Two taps in quick succession (see [`crate::gesture::TapGate`]), at
+    /// the first one's position: magnify the line there, or stop.
+    DoubleTap { x: u16, y: u16 },
     /// Horizontal swipe: `dx < 0` means leftwards.
     Swipe { dx: i16 },
     /// Vertical swipe; `forward` = the finger moved up (reveal what follows).
@@ -323,6 +326,17 @@ pub enum Screen {
     ClockPreview,
 }
 
+/// The line magnified on the reading screen (double tap; see
+/// [`crate::layout::PageLayout::magnify`]). `line` is where the reader is,
+/// as a line of the page: when it is not an ayah line (a surah header, or
+/// the first line of a page just turned to) the nearest ayah line shown is
+/// magnified, looking forward from it, or back when `forward` is false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Zoom {
+    pub line: u8,
+    pub forward: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MenuId {
     GoTo,
@@ -333,9 +347,10 @@ enum MenuId {
     Clock,
     Network,
     Bookmark,
+    Zoom,
 }
 
-const MENU_ALL: [(MenuId, &str); 8] = [
+const MENU_ALL: [(MenuId, &str); 9] = [
     (MenuId::GoTo, "Go to page"),
     (MenuId::Surah, "Surah"),
     (MenuId::Juz, "Juz"),
@@ -344,6 +359,7 @@ const MENU_ALL: [(MenuId, &str); 8] = [
     (MenuId::Clock, "Clock & sleep"),
     (MenuId::Network, "Wi-Fi & updates"),
     (MenuId::Bookmark, "Toggle bookmark"),
+    (MenuId::Zoom, "Zoom a line"),
 ];
 /// What the device can do; settings that need a missing capability are not
 /// shown (a setting that does nothing is worse than no setting).
@@ -427,6 +443,9 @@ pub struct App {
     pub firmware: (&'static str, u32),
     request: Option<Request>,
     origin: Origin,
+    /// The magnified line, while one is (not persisted: a restart shows
+    /// the page as it is).
+    pub zoom: Option<Zoom>,
 }
 
 impl App {
@@ -445,6 +464,7 @@ impl App {
             firmware: ("dev", 0),
             request: None,
             origin: Origin::Screen,
+            zoom: None,
         }
     }
 
@@ -456,6 +476,8 @@ impl App {
             .filter(|(id, _)| match id {
                 MenuId::Clock => self.caps.clock,
                 MenuId::Network => self.caps.wifi,
+                // Touch screens zoom with a double tap; buttons need a way in.
+                MenuId::Zoom => self.caps.buttons_only && self.state.settings.mode == Mode::Mushaf,
                 _ => true,
             })
             .collect()
@@ -591,12 +613,21 @@ impl App {
             self.state.settings.view = View::TopHalf;
         }
         self.state.settings.third = 0;
+        // A magnified line stays magnified: the new page's first one.
+        if self.zoom.is_some() {
+            self.zoom = Some(Zoom { line: 0, forward: true });
+        }
         Action::Save
     }
 
-    /// Advance by one unit of reading (half page in half views).
+    /// Advance by one unit of reading (half page in half views), the
+    /// direction setting applied.
     fn turn(&mut self, forward: bool) -> Action {
-        let forward = forward != self.state.settings.swap_direction;
+        self.advance(forward != self.state.settings.swap_direction)
+    }
+
+    /// Advance by one unit of reading, `forward` as it is.
+    fn advance(&mut self, forward: bool) -> Action {
         if self.sideways().is_some() {
             let third = self.state.settings.third.min(2);
             return match forward {
@@ -660,11 +691,137 @@ impl App {
         Action::Save
     }
 
+    /// The frontend should hold taps for a moment to see whether a second
+    /// one follows (see [`crate::gesture::TapGate`]): only the Mushaf
+    /// reading screen uses double taps, every other screen wants its taps
+    /// at once.
+    pub fn holds_taps(&self) -> bool {
+        self.screen == Screen::Reading && self.state.settings.mode == Mode::Mushaf
+    }
+
+    /// Lines of the page this screen shows: `first..end`.
+    fn shown_lines(&self, page: Option<&PageData<'_>>) -> (u8, u8) {
+        let c = self.layout_config();
+        let end = c.first_line + c.line_count;
+        (c.first_line, page.map(|p| end.min(p.line_count())).unwrap_or(end))
+    }
+
+    /// The line magnified on `page`, if one is: the ayah line nearest to
+    /// [`Zoom::line`] among the lines shown, in its direction.
+    pub fn zoom_line(&self, page: &PageData<'_>) -> Option<u8> {
+        let z = self.zoom?;
+        let (first, end) = self.shown_lines(Some(page));
+        if end <= first {
+            return None;
+        }
+        let ayah = |&i: &u8| page.line(i).map(|l| l.kind == quran_pack::LineKind::Ayah && l.glyph_count > 0).unwrap_or(false);
+        let at = z.line.clamp(first, end - 1);
+        if z.forward {
+            (at..end).find(ayah).or_else(|| (first..at).rev().find(ayah))
+        } else {
+            (first..=at).rev().find(ayah).or_else(|| (at..end).find(ayah))
+        }
+    }
+
+    /// The page line at screen height `y`.
+    fn line_at(&self, y: u16) -> u8 {
+        let c = self.layout_config();
+        let slot = ((y as f32 - c.text_top()) / c.line_pitch()).max(0.0) as u8;
+        c.first_line + slot.min(c.line_count.saturating_sub(1))
+    }
+
+    /// Move the magnifier one ayah line on (`forward`) or back. Past the
+    /// last line shown it moves on to the next half, third or page, and
+    /// magnifies its first line (going back, its last).
+    fn zoom_step(&mut self, forward: bool, page: Option<&PageData<'_>>) -> Action {
+        let Some(z) = self.zoom else { return Action::None };
+        let (first, end) = self.shown_lines(page);
+        let next = match page {
+            Some(pd) => {
+                let ayah = |&i: &u8| pd.line(i).map(|l| l.kind == quran_pack::LineKind::Ayah && l.glyph_count > 0).unwrap_or(false);
+                self.zoom_line(pd).and_then(|cur| if forward { (cur + 1..end).find(ayah) } else { (first..cur).rev().find(ayah) })
+            }
+            // Without the page, line by line.
+            None => {
+                let cur = z.line.clamp(first, end.saturating_sub(1).max(first));
+                if forward { (cur + 1 < end).then_some(cur + 1) } else { (cur > first).then(|| cur - 1) }
+            }
+        };
+        if let Some(line) = next {
+            self.zoom = Some(Zoom { line, forward });
+            return Action::Redraw { full: false };
+        }
+        let a = self.advance(forward);
+        if a != Action::None {
+            let c = self.layout_config();
+            self.zoom = Some(if forward { Zoom { line: c.first_line, forward } } else { Zoom { line: c.first_line + c.line_count - 1, forward } });
+        }
+        a
+    }
+
+    /// The reading screen while a line is magnified, and the double tap
+    /// that starts it: the buttons, taps and swipes move the magnifier
+    /// instead of the page. `None` = not a zoom event.
+    fn handle_zoom(&mut self, ev: Event, page: Option<&PageData<'_>>) -> Option<Action> {
+        if self.state.settings.mode != Mode::Mushaf {
+            self.zoom = None;
+            return None;
+        }
+        if let Event::DoubleTap { y, .. } = ev {
+            if self.zoom.take().is_some() {
+                return Some(Action::Redraw { full: false });
+            }
+            let z = Zoom { line: self.line_at(y), forward: true };
+            self.zoom = Some(z);
+            // Nothing to magnify here (a page of headers only): stay as is.
+            if page.is_some_and(|p| self.zoom_line(p).is_none()) {
+                self.zoom = None;
+                return Some(Action::None);
+            }
+            return Some(Action::Redraw { full: false });
+        }
+        self.zoom?;
+        let swap = self.state.settings.swap_direction;
+        Some(match ev {
+            Event::Next => self.zoom_step(!swap, page),
+            Event::Prev => self.zoom_step(swap, page),
+            Event::Swipe { dx } => self.zoom_step((dx < 0) != swap, page),
+            // Up and down, as the magnified text reads: the upper half of
+            // the screen goes back a line, the lower half on.
+            Event::Tap { y, .. } => self.zoom_step(y as u32 >= self.base().height / 2, page),
+            Event::Scroll { forward } => self.zoom_step(forward, page),
+            Event::Down => self.zoom_step(true, page),
+            Event::Up => self.zoom_step(false, page),
+            Event::Back => {
+                self.zoom = None;
+                Action::Redraw { full: false }
+            }
+            _ => return None,
+        })
+    }
+
     pub fn handle(&mut self, ev: Event, idx: &PackIndex<'_>) -> Action {
+        self.handle_page(ev, idx, None)
+    }
+
+    /// [`handle`](Self::handle) with the current page's record, which a
+    /// magnified line needs to find the next ayah line (without it, it
+    /// steps through the page's lines one by one).
+    pub fn handle_page(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
+        // Only the reading screen knows double taps.
+        let ev = match ev {
+            Event::DoubleTap { x, y } if self.screen != Screen::Reading || self.state.settings.mode != Mode::Mushaf => Event::Tap { x, y },
+            ev => ev,
+        };
         if let Some(a) = self.handle_extra(ev) {
             return a;
         }
         let screen = self.screen.clone();
+        if screen == Screen::Reading {
+            if let Some(a) = self.handle_zoom(ev, page) {
+                return a;
+            }
+        }
         match screen {
             Screen::Reading => match ev {
                 Event::Next => self.turn(true),
@@ -914,6 +1071,14 @@ impl App {
                 self.screen = Screen::Reading;
                 return self.toggle_bookmark();
             }
+            MenuId::Zoom => {
+                self.screen = Screen::Reading;
+                self.zoom = match self.zoom {
+                    Some(_) => None,
+                    None => Some(Zoom { line: self.layout_config().first_line, forward: true }),
+                };
+                return Action::Redraw { full: true };
+            }
         }
         Action::Redraw { full: false }
     }
@@ -1024,7 +1189,11 @@ impl App {
                     cfg.height - cfg.inset_top - cfg.inset_bottom,
                 );
                 if let Some(pd) = page {
-                    let layout = layout_page(pd, fonts, &cfg)?;
+                    let mut layout = layout_page(pd, fonts, &cfg)?;
+                    let card = self.zoom_line(pd).and_then(|l| layout.magnify(pd, fonts, &cfg, l));
+                    if let Some(c) = card {
+                        canvas.stroke_rounded_rect(c.x, c.y, c.w, c.h, 10, 2, 255);
+                    }
                     layout.draw_cached(fonts, canvas, cache);
                     self.draw_running_header(idx, pd, fonts, canvas, cache, &cfg);
                 }
@@ -1077,6 +1246,7 @@ impl App {
                                 "Add bookmark"
                             }
                         }
+                        MenuId::Zoom if self.zoom.is_some() => "Stop zooming",
                         _ => label,
                     };
                     let value = (id == MenuId::Network && self.known_update().is_some()).then_some("update!");
@@ -1638,6 +1808,140 @@ mod tests {
         assert_eq!(ids(&app)[0], SettingId::Sideways);
         app.caps.sideways = false;
         assert!(!ids(&app).contains(&SettingId::Sideways));
+    }
+
+    /// A pack whose pages 1-3 each have a surah header, a basmalah and 13
+    /// ayah lines (page 3 has an empty last line).
+    fn zoom_pack() -> quran_pack::PackBytes {
+        use quran_pack::{GlyphRec, LineAlign, LineKind, LineRec, PackModel, PageModel};
+        let page = |n: u16| {
+            let g = GlyphRec { font_id: n, glyph_id: 1, x_advance: 100, x_offset: 0, y_offset: 0, flags: quran_pack::GLYPH_WORD_START, ayah: 0, cluster: 0 };
+            let lines = (0..15u16)
+                .map(|i| {
+                    let kind = match i {
+                        0 => LineKind::SurahHeader,
+                        1 => LineKind::Basmalah,
+                        14 if n == 3 => LineKind::Empty,
+                        _ => LineKind::Ayah,
+                    };
+                    let count = if kind == LineKind::Empty { 0 } else { 1 };
+                    LineRec { kind, align: LineAlign::Justify, surah: 0, glyph_start: i, glyph_count: count, advance: 100, font_id: n }
+                })
+                .collect();
+            PageModel { page: n, font_id: n, word_gap: 0, lines, glyphs: alloc::vec![g; 15] }
+        };
+        PackModel { pages: alloc::vec![page(1), page(2), page(3)], ..Default::default() }.serialize()
+    }
+
+    fn page_of(bytes: &quran_pack::PackBytes, n: u16) -> PageData<'_> {
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let l = idx.page_loc(n).unwrap();
+        PageData::parse(&bytes.pages[l.offset as usize..(l.offset + l.len) as usize]).unwrap()
+    }
+
+    /// Feed `ev` with the current page's record, as the frontends do.
+    fn zoom_ev(app: &mut App, bytes: &quran_pack::PackBytes, ev: Event) -> Action {
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let pd = page_of(bytes, app.page());
+        app.handle_page(ev, &idx, Some(&pd))
+    }
+
+    fn zoomed(app: &App, bytes: &quran_pack::PackBytes) -> Option<(u16, u8)> {
+        app.zoom_line(&page_of(bytes, app.page())).map(|l| (app.page(), l))
+    }
+
+    #[test]
+    fn double_tap_magnifies_the_line_and_steps_through_the_page() {
+        let bytes = zoom_pack();
+        let mut app = App::new(Persisted::default());
+        app.state.page = 2;
+        assert!(app.holds_taps());
+        // A double tap on the surah header magnifies the first ayah line.
+        let cfg = app.layout_config();
+        let y = |line: u8| (cfg.text_top() + (line as f32 + 0.5) * cfg.line_pitch()) as u16;
+        assert_eq!(zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: y(0) }), Action::Redraw { full: false });
+        assert_eq!(zoomed(&app, &bytes), Some((2, 2)));
+        // A double tap on a line magnifies that line; another one stops.
+        zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: y(6) });
+        assert_eq!(app.zoom, None);
+        zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: y(6) });
+        assert_eq!(zoomed(&app, &bytes), Some((2, 6)));
+        // The lower half of the screen goes on a line, the upper half back;
+        // the buttons step lines instead of pages.
+        zoom_ev(&mut app, &bytes, Event::Tap { x: 240, y: 700 });
+        assert_eq!(zoomed(&app, &bytes), Some((2, 7)));
+        zoom_ev(&mut app, &bytes, Event::Tap { x: 240, y: 100 });
+        zoom_ev(&mut app, &bytes, Event::Prev);
+        assert_eq!(zoomed(&app, &bytes), Some((2, 5)));
+        zoom_ev(&mut app, &bytes, Event::Next);
+        assert_eq!(zoomed(&app, &bytes), Some((2, 6)));
+        // Back stops zooming without leaving the page.
+        zoom_ev(&mut app, &bytes, Event::Back);
+        assert_eq!((app.zoom, app.page(), app.screen.clone()), (None, 2, Screen::Reading));
+        // Not zoomed, the same tap turns the page.
+        zoom_ev(&mut app, &bytes, Event::Tap { x: 10, y: 700 });
+        assert_eq!(app.page(), 3);
+    }
+
+    #[test]
+    fn zoom_crosses_pages_skipping_headers() {
+        let bytes = zoom_pack();
+        let mut app = App::new(Persisted::default());
+        app.state.page = 2;
+        app.zoom = Some(Zoom { line: 14, forward: true });
+        assert_eq!(zoomed(&app, &bytes), Some((2, 14)));
+        // Past the last line: the next page, its first ayah line.
+        assert_eq!(zoom_ev(&mut app, &bytes, Event::Next), Action::Save);
+        assert_eq!(zoomed(&app, &bytes), Some((3, 2)));
+        // Back before the first: the previous page's last ayah line.
+        zoom_ev(&mut app, &bytes, Event::Prev);
+        assert_eq!(zoomed(&app, &bytes), Some((2, 14)));
+        // Page 3's last line is empty: going back onto it lands on line 13.
+        app.state.page = 3;
+        app.zoom = Some(Zoom { line: 14, forward: false });
+        assert_eq!(zoomed(&app, &bytes), Some((3, 13)));
+        // The swap setting swaps the buttons here too: Prev goes on, past
+        // the page's last ayah line to the top of the next page.
+        app.state.settings.swap_direction = true;
+        zoom_ev(&mut app, &bytes, Event::Prev);
+        assert_eq!((app.page(), app.zoom), (4, Some(Zoom { line: 0, forward: true })));
+    }
+
+    #[test]
+    fn zoom_in_a_half_view_moves_to_the_other_half() {
+        let bytes = zoom_pack();
+        let mut app = App::new(Persisted::default());
+        app.state.page = 2;
+        app.state.settings.view = View::TopHalf;
+        app.zoom = Some(Zoom { line: 7, forward: true });
+        zoom_ev(&mut app, &bytes, Event::Next);
+        // Lines 8-15 show line 8 again (index 7): the half starts there.
+        assert_eq!(app.state.settings.view, View::BottomHalf);
+        assert_eq!(zoomed(&app, &bytes), Some((2, 7)));
+        zoom_ev(&mut app, &bytes, Event::Prev);
+        assert_eq!((app.state.settings.view, zoomed(&app, &bytes)), (View::TopHalf, Some((2, 7))));
+    }
+
+    #[test]
+    fn other_screens_take_double_taps_as_taps() {
+        let bytes = zoom_pack();
+        let mut app = App::new(Persisted::default());
+        app.screen = Screen::Menu { cursor: 0 };
+        assert!(!app.holds_taps());
+        // On the menu's title band: back to the page, nothing magnified.
+        zoom_ev(&mut app, &bytes, Event::DoubleTap { x: 240, y: 5 });
+        assert_eq!((app.screen.clone(), app.zoom), (Screen::Reading, None));
+        // The menu offers zooming only without a touch screen.
+        assert!(!app.menu().iter().any(|(id, _)| *id == MenuId::Zoom));
+        app.caps.buttons_only = true;
+        let i = app.menu().iter().position(|(id, _)| *id == MenuId::Zoom).unwrap();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        app.activate_menu(i as u8, &idx);
+        assert_eq!((app.screen.clone(), zoomed(&app, &bytes)), (Screen::Reading, Some((1, 2))));
+        // A jump keeps the magnifier, on the new page's first line.
+        app.zoom = Some(Zoom { line: 9, forward: true });
+        app.jump(3);
+        assert_eq!(zoomed(&app, &bytes), Some((3, 2)));
     }
 
     #[test]

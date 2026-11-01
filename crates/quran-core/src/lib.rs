@@ -17,6 +17,7 @@ pub mod canvas;
 pub mod clock;
 pub mod fonts;
 pub mod fontstore;
+pub mod gesture;
 pub mod hadith;
 pub mod hijri;
 pub mod layout;
@@ -32,6 +33,7 @@ pub mod vector;
 pub use cache::GlyphCache;
 pub use canvas::Canvas;
 pub use fonts::FontSource;
+pub use gesture::TapGate;
 pub use layout::{layout_page, LayoutConfig, PageLayout, PlacedGlyph, Rect};
 pub use raster::GlyphRasterizer;
 

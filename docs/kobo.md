@@ -87,6 +87,10 @@ What the Midād part of the tarball contains:
   page; on the go-to-page keypad tap outside the keypad. Long lists (surahs,
   juz, bookmarks) page with a vertical or horizontal swipe, or the
   `< PREV` / `NEXT >` footer.
+- Double tap a line to magnify it in place. Taps then move it a line at a
+  time (upper half of the screen back, lower half on, across pages), and a
+  double tap ends it. A single tap on the page waits 300 ms for a second
+  one; `double_tap_ms` in `midad.cfg` changes that (0 = no double taps).
 - Settings on this device: View (full / half page), Rendering (grayscale /
   1-bit), Direction (swap the tap zones), Full refresh (every N turns),
   Frame and Ink. Front light and warmth are not offered: the Mini has no
