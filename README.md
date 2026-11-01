@@ -154,6 +154,9 @@ bitmap cache.
 
 Mouse: left third of the page turns forward, right third back, the middle
 opens the menu; drag horizontally to swipe; tap list rows and keypad keys.
+Double-click a line to magnify it; then clicks on the upper / lower half,
+the arrow keys and swipes move it a line, and Esc or another double-click
+ends it. `--events dtap:X:Y,tap:X:Y` does the same headless.
 The title bar shows the page, render time, glyph cache size and loaded fonts.
 
 ## Tests

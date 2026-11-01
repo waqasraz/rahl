@@ -63,7 +63,8 @@ struct Cli {
     #[arg(long)]
     demo_screens: Option<PathBuf>,
     /// Apply these events before `--screenshot` (comma-separated:
-    /// next, prev, menu, up, down, select, back, bookmark, 0-9), for testing.
+    /// next, prev, menu, up, down, select, back, bookmark, 0-9, tap:X:Y,
+    /// dtap:X:Y for a double tap), for testing.
     #[arg(long)]
     events: Option<String>,
     /// Gray-mode preview: `ideal` (16 gray), `x4` (4 tones as the panel
@@ -362,7 +363,12 @@ impl Sim {
             _ => ev,
         };
         self.app.now = self.net.clock_set.then(now_unix);
-        let action = self.app.handle(ev, &idx);
+        let page = idx
+            .page_loc(self.app.page())
+            .ok()
+            .filter(|l| l.len > 0)
+            .and_then(|l| PageData::parse(&self.pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
+        let action = self.app.handle_page(ev, &idx, page.as_ref());
         self.skip_missing(before, third);
         self.act(action)
     }
@@ -529,6 +535,12 @@ fn main() -> Result<()> {
                 "select" => Event::Select,
                 "back" => Event::Back,
                 "bookmark" => Event::Bookmark,
+                // tap:X:Y and dtap:X:Y (a double tap) in screen pixels.
+                t if t.starts_with("tap:") || t.starts_with("dtap:") => {
+                    let v: Vec<u16> = t.split(':').skip(1).filter_map(|n| n.parse().ok()).collect();
+                    let [x, y] = v[..] else { anyhow::bail!("{t}: want tap:X:Y") };
+                    if t.starts_with('d') { Event::DoubleTap { x, y } } else { Event::Tap { x, y } }
+                }
                 d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() => Event::Digit(d.as_bytes()[0] - b'0'),
                 other => anyhow::bail!("unknown event {other}"),
             };
@@ -573,6 +585,11 @@ fn main() -> Result<()> {
     let mut win = Window::new("Midād", side, side, WindowOptions::default())?;
     win.set_target_fps(60);
     let mut frame = vec![0u32; side * side];
+    // Clicks on the page wait a moment for a second one (double click =
+    // double tap: magnify a line).
+    let mut taps = quran_core::TapGate::default();
+    let started = Instant::now();
+    let clock_ms = || started.elapsed().as_millis() as u32;
     // Draw a w×h luminance screen at the window's top-left, gray around it.
     let blit = |frame: &mut [u32], lum: &[u8], sw: usize, sh: usize| {
         frame.fill(0x0040_4040);
@@ -733,11 +750,19 @@ fn main() -> Result<()> {
                 } else {
                     Event::Tap { x: x as u16, y: y as u16 }
                 };
-                let before = sim.app.page();
-                dirty |= sim.handle(ev);
-                page_turned |= sim.app.page() != before;
+                for ev in taps.feed(ev, clock_ms(), sim.app.holds_taps()).into_iter().flatten() {
+                    let before = sim.app.page();
+                    dirty |= sim.handle(ev);
+                    page_turned |= sim.app.page() != before;
+                }
             }
             _ => {}
+        }
+        // A tap that waited for a second one and got none.
+        if let Some(ev) = taps.poll(clock_ms()) {
+            let before = sim.app.page();
+            dirty |= sim.handle(ev);
+            page_turned |= sim.app.page() != before;
         }
 
         // Work the app asked for: show its "working" screen, do it, answer.

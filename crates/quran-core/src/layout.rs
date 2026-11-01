@@ -52,6 +52,18 @@ const RING_DIGIT_W: f32 = 0.62;
 /// dark green chrome (#047857) against black text; the dark tone on the X4.
 pub const CHROME_INK: u8 = 170;
 
+/// Magnified line ([`PageLayout::magnify`]): largest zoom, a row's height
+/// before zooming in em of the page font (capped by the line pitch), and
+/// the card's padding above and below its rows, in pixels.
+const ZOOM_MAX: f32 = 2.2;
+const ZOOM_ROW_EM: f32 = 1.8;
+const ZOOM_PAD: f32 = 6.0;
+/// Room kept free inside the card's sides, in pixels.
+const ZOOM_SIDE: f32 = 10.0;
+
+/// A word of a magnified line: ink from x0 to x1, and its first glyph's index.
+type Word = (f32, f32, usize);
+
 /// Lines one sideways screen shows: a 15-line page is three such screens.
 pub const SIDEWAYS_LINES: u8 = 5;
 
@@ -228,6 +240,8 @@ pub struct PlacedGlyph {
     pub line: u8,
     /// Ink, 0–255: 255 draws the glyph's coverage as is, less draws it lighter.
     pub ink: u8,
+    /// First glyph of a word: where a magnified line may break into rows.
+    pub word_start: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,6 +345,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                             ayah: NO_AYAH,
                             line: li,
                             ink: cfg.chrome_ink,
+                            word_start: true,
                         });
                         ((fx, fy, fw, fh), fw * HEADER_NAME_WIDTH, HEADER_NAME_FILL)
                     }
@@ -373,6 +388,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                         ayah: g.ayah,
                         line: li,
                         ink: 255,
+                        word_start: g.is_word_start(),
                     });
                 }
             }
@@ -429,7 +445,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                             continue;
                         }
                     }
-                    out.glyphs.push(PlacedGlyph { font_id: g.font_id, glyph_id: g.glyph_id, x, y, scale, ayah: g.ayah, line: li, ink: 255 });
+                    out.glyphs.push(PlacedGlyph { font_id: g.font_id, glyph_id: g.glyph_id, x, y, scale, ayah: g.ayah, line: li, ink: 255, word_start: g.is_word_start() });
                 }
             }
         }
@@ -513,6 +529,7 @@ fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec,
         ayah: g.ayah,
         line,
         ink,
+        word_start: g.is_word_start(),
     });
     // Size the number by the digits' common height (that of ١), so ٥ and ٠
     // are not blown up, and centre it on that height and its ink width.
@@ -534,7 +551,7 @@ fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec,
     let base = cy + (d_bot + d_top) / 2.0 * ds;
     let mut pen = 0.0f32;
     for &(gid, adv) in &digits {
-        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink });
+        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink, word_start: false });
         pen += adv;
     }
     true
@@ -566,6 +583,154 @@ impl PageLayout {
                 cache.draw_ink(canvas, face, g.font_id, g.glyph_id, g.scale, g.x, g.y, g.ink);
             }
         }
+    }
+
+    /// Zoom ayah line `line` in place, as the watch reader's magnifier does:
+    /// the line is drawn larger in a card that takes its slot, broken into
+    /// two rows at a word boundary when it does not fit the width in one.
+    /// The lines below move down to make room, and when the card would run
+    /// past the bottom of the text the whole page moves up just enough to
+    /// show it; lines pushed out of the text area are dropped.
+    ///
+    /// The zoom is the same for every line of the page (set by the page's
+    /// widest two-row split), so the text keeps its size while the reader
+    /// steps from line to line. Returns the card's box, or `None` (layout
+    /// unchanged) when `line` has nothing to magnify.
+    pub fn magnify(&mut self, page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConfig, line: u8) -> Option<Rect> {
+        let pitch = cfg.line_pitch();
+        let text_top = cfg.text_top();
+        let text_bot = text_top + cfg.line_count as f32 * pitch;
+        let left = cfg.margin_left as f32;
+        let usable = cfg.usable_width();
+
+        // Every ayah line's words as ink extents (x0, x1), right to left,
+        // with the index of each word's first glyph.
+        let mut words_of: Vec<(u8, Vec<Word>)> = Vec::new();
+        for (i, g) in self.glyphs.iter().enumerate() {
+            if page.line(g.line).map(|l| l.kind != LineKind::Ayah).unwrap_or(true) {
+                continue;
+            }
+            let bb = fonts.face(g.font_id).and_then(|f| f.glyph_bounding_box(GlyphId(g.glyph_id)));
+            let (x0, x1) = match bb {
+                Some(b) => (g.x + b.x_min as f32 * g.scale, g.x + b.x_max as f32 * g.scale),
+                None => (f32::MAX, f32::MIN),
+            };
+            if words_of.last().map(|(l, _)| *l != g.line).unwrap_or(true) {
+                words_of.push((g.line, Vec::new()));
+            }
+            let words = &mut words_of.last_mut().unwrap().1;
+            match words.last_mut() {
+                Some(w) if !g.word_start => {
+                    w.0 = w.0.min(x0);
+                    w.1 = w.1.max(x1);
+                }
+                _ => words.push((x0, x1, i)),
+            }
+        }
+        for (_, words) in &mut words_of {
+            words.retain(|w| w.0 <= w.1);
+        }
+        // Width of a run of words, and the split whose wider row is narrowest.
+        let width = |w: &[Word]| -> f32 {
+            let x0 = w.iter().map(|w| w.0).fold(f32::MAX, f32::min);
+            let x1 = w.iter().map(|w| w.1).fold(f32::MIN, f32::max);
+            (x1 - x0).max(0.0)
+        };
+        let best_split = |w: &[Word]| -> (usize, f32) {
+            let mut best = (w.len(), width(w));
+            for k in 1..w.len() {
+                let wider = width(&w[..k]).max(width(&w[k..]));
+                if wider < best.1 {
+                    best = (k, wider);
+                }
+            }
+            best
+        };
+        let widest = words_of.iter().map(|(_, w)| best_split(w).1).fold(0.0f32, f32::max);
+        let words = &words_of.iter().find(|(l, _)| *l == line)?.1;
+        if words.is_empty() || widest <= 0.0 {
+            return None;
+        }
+
+        // Rows are as tall as the text needs (a half view's slots are
+        // roomier than the full page's), scaled with it.
+        let row_h0 = pitch.min(self.em_px * ZOOM_ROW_EM);
+        let pad = ZOOM_PAD;
+        let room_w = usable - 2.0 * ZOOM_SIDE;
+        let mut zoom = (room_w / widest).clamp(1.0, ZOOM_MAX);
+        let one_row = width(words) * zoom <= room_w;
+        // Two rows only when a split leaves words on both sides (a one-word
+        // line too wide even at 1x stays one row).
+        let split = if one_row { None } else { Some(best_split(words).0).filter(|&k| k > 0 && k < words.len()) };
+        let rows: Vec<&[Word]> = match split {
+            Some(k) => alloc::vec![&words[..k], &words[k..]],
+            None => alloc::vec![&words[..]],
+        };
+        // The card must fit the text area.
+        let room = text_bot - text_top - 2.0 * pad;
+        zoom = zoom.min(room / (rows.len() as f32 * row_h0)).max(1.0);
+        let row_h = row_h0 * zoom;
+        let card_h = rows.len() as f32 * row_h + 2.0 * pad;
+
+        // Where the line's slot is, and how the page moves around the card.
+        let first = cfg.first_line;
+        let slot_top = text_top + line.saturating_sub(first) as f32 * pitch;
+        let extra = card_h - pitch;
+        let lift = (slot_top + card_h - text_bot).max(0.0);
+        let card_top = slot_top - lift;
+        let shift = |li: u8| -> f32 { if li > line { extra - lift } else { -lift } };
+        let visible = |li: u8| -> bool {
+            let top = text_top + li.saturating_sub(first) as f32 * pitch + shift(li);
+            top >= text_top - 0.5 && top + pitch <= text_bot + 0.5
+        };
+
+        // The page font's baseline in a slot, as layout_page puts it.
+        let vm = VMetrics::of(fonts.face(page.font_id())?);
+        let asc = vm.ascender as f32 / vm.height().max(1) as f32;
+        let base0 = slot_top + pitch * asc;
+
+        // Magnified glyphs, row by row; every row centred.
+        // A line's glyphs are contiguous; a row runs from its first word to
+        // the next row's (glyphs without ink stay with the word before).
+        let line_start = self.glyphs.iter().position(|g| g.line == line)?;
+        let line_end = self.glyphs.iter().rposition(|g| g.line == line)? + 1;
+        let mut zoomed: Vec<PlacedGlyph> = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            let start = if r == 0 { line_start } else { row[0].2 };
+            let end = rows.get(r + 1).map(|n| n[0].2).unwrap_or(line_end);
+            let right = row.iter().map(|w| w.1).fold(f32::MIN, f32::max);
+            let w = width(row) * zoom;
+            let to_right = left + (usable + w) / 2.0;
+            let row_base = card_top + pad + r as f32 * row_h + row_h * asc;
+            for g in &self.glyphs[start..end] {
+                let mut z = *g;
+                z.x = to_right - (right - g.x) * zoom;
+                z.y = row_base + (g.y - base0) * zoom;
+                z.scale = g.scale * zoom;
+                zoomed.push(z);
+            }
+        }
+
+        // The rest of the page, moved and cut to the text area.
+        let mut moved: Vec<PlacedGlyph> = self.glyphs.iter().filter(|g| g.line != line && visible(g.line)).copied().collect();
+        for g in &mut moved {
+            g.y += shift(g.line);
+        }
+        moved.extend(zoomed);
+        self.glyphs = moved;
+        let frames = core::mem::take(&mut self.frames);
+        self.frames = frames
+            .into_iter()
+            .filter_map(|mut f| {
+                let li = first + ((f.y as f32 - text_top) / pitch).max(0.0) as u8;
+                (li != line && visible(li)).then(|| {
+                    f.y += shift(li) as i32;
+                    f
+                })
+            })
+            .collect();
+        let inset = (cfg.margin_left as i32 - cfg.inset_left as i32).clamp(0, 6);
+        Some(Rect { x: left as i32 - inset, y: card_top as i32, w: usable as i32 + 2 * inset, h: card_h as i32 })
     }
 
     /// Ayah under a device point (for tap → ayah mapping), if any.
