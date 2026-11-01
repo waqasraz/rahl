@@ -549,7 +549,14 @@ pub fn stage_update(client: &midad_net::Client, m: &midad_ota::Manifest, log: &L
     drop(f);
     // rcS checks the archive with `gunzip -t` too; refuse anything that is
     // not even gzip before it gets that far.
-    let head = fs::read(&part).ok().map(|b| b.len() > 2 && b[0] == 0x1f && b[1] == 0x8b).unwrap_or(false);
+    // Three bytes at most are read (gzip magic, and more than a header).
+    let head = fs::File::open(&part)
+        .and_then(|mut f| {
+            let mut b = [0u8; 3];
+            io::Read::read_exact(&mut f, &mut b).map(|_| b)
+        })
+        .map(|b| b[0] == 0x1f && b[1] == 0x8b)
+        .unwrap_or(false);
     if !head {
         let _ = fs::remove_file(&part);
         return Err("The update is not a gzip archive.".into());
