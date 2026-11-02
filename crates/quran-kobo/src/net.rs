@@ -114,7 +114,7 @@ impl Drop for Ctrl {
 fn has_connection(status: &str, ssid: &str) -> bool {
     let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
     field("wpa_state=") == Some("COMPLETED")
-        && field("ssid=").is_some_and(|value| unescape_ssid(value) == ssid)
+        && field("ssid=").is_some_and(|value| ssid_matches(value, ssid))
         && field("ip_address=").is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0")
 }
 
@@ -125,8 +125,19 @@ fn has_connection(status: &str, ssid: &str) -> bool {
 fn joined_after_dhcp(status: &str, ssid: &str) -> bool {
     let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
     field("wpa_state=") == Some("COMPLETED")
-        && field("ssid=").is_some_and(|value| unescape_ssid(value) == ssid)
+        && field("ssid=").is_some_and(|value| ssid_matches(value, ssid))
         && field("ip_address=").is_none_or(|ip| !ip.is_empty() && ip != "0.0.0.0")
+}
+
+/// `STATUS` reports the SSID through `wpa_ssid_txt`, which in 0.7.1 writes
+/// each byte outside printable ASCII as `_` (newer ones use `\xNN`). So a
+/// `_` there matches `_` or any such byte, one for one.
+fn ssid_matches(reported: &str, ssid: &str) -> bool {
+    let (r, s) = (reported.as_bytes(), ssid.as_bytes());
+    if !r.contains(&b'\\') {
+        return r.len() == s.len() && r.iter().zip(s).all(|(&a, &b)| a == b || (a == b'_' && !(0x20..0x7f).contains(&b)));
+    }
+    unescape_ssid(reported) == ssid
 }
 
 /// Seconds a join may take: a network that never showed up gives up
@@ -569,6 +580,11 @@ mod tests {
         assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\nip_address=0.0.0.0\n", "Home"));
         assert!(!super::joined_after_dhcp("wpa_state=SCANNING\nssid=Home\nip_address=10.0.0.5\n", "Home"));
         assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Other\n", "Home"));
+        // 0.7.1 writes "Café" as "Caf__"; newer ones escape it.
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf__\n", "Café"));
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf\\xc3\\xa9\n", "Café"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Cafe_\n", "Café"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf_\n", "Café"));
     }
 
     #[test]
