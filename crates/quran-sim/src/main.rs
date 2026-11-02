@@ -496,9 +496,10 @@ fn main() -> Result<()> {
         fs::create_dir_all(&dir)?;
         let page = sim.app.page();
         sim.app.state.bookmarks = vec![1, page, 604];
+        sim.app.state.places = vec![440, 293, 45, 576, 3];
         let screens: Vec<(&str, Screen)> = vec![
             ("reading", Screen::Reading),
-            ("menu", Screen::Menu { cursor: 1 }),
+            ("menu", Screen::Menu { cursor: 0 }),
             ("goto", Screen::GoToPage { digits: "12".into() }),
             ("surahs", Screen::SurahList { cursor: 3 }),
             ("juzs", Screen::JuzList { cursor: 0 }),
