@@ -70,6 +70,9 @@ int midad_tick(midad_reader* r);
 // 0 = gray planes written, 1 = B/W only (lsb/msb untouched, may be null), -1 = error.
 int midad_render(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
 int midad_prefetch(midad_reader* r);
+// 1 = the prefetch stops after the step it is on (input waits for the lock),
+// 0 = it may run again. Needs no reader lock.
+void midad_prefetch_pause(int on);
 int midad_sleep_card(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
 void midad_invalidate(midad_reader* r);
 void midad_save(midad_reader* r);

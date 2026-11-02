@@ -132,12 +132,58 @@ static bool usbWasPresent = false;
 // thread-safe on their own).
 static SemaphoreHandle_t readerLock = nullptr;
 static TaskHandle_t prefetchTask = nullptr;
+// Input is being handled and its screen drawn: the prefetch stays paused
+// from the events to the render (redraw lets it go, then wakes it for the
+// new screen).
+static bool inputHold = false;
+static void holdPrefetch() {
+  if (!inputHold) midad_prefetch_pause(1);
+  inputHold = true;
+}
+static void releasePrefetch() {
+  if (!inputHold) return;
+  inputHold = false;
+  midad_prefetch_pause(0);
+  if (prefetchTask) xTaskNotifyGive(prefetchTask);
+}
+// The loop's side: when the prefetch holds the lock, it is asked to stop
+// after the step it is on (fonts or one render), so a key press waits for
+// that step rather than for the rest of the prefetch. The pause counts
+// waiters and lasts until this one has the lock; on release the prefetch
+// is woken to finish (unless input holds it until the redraw). The
+// prefetch task takes the lock directly (it must not pause itself).
 struct Locked {
-  Locked() { xSemaphoreTake(readerLock, portMAX_DELAY); }
-  ~Locked() { xSemaphoreGive(readerLock); }
+  bool waited = false;
+  Locked() {
+    if (xSemaphoreTake(readerLock, 0) != pdTRUE) {
+      waited = true;
+      midad_prefetch_pause(1);
+      xSemaphoreTake(readerLock, portMAX_DELAY);
+      midad_prefetch_pause(0);
+    }
+  }
+  ~Locked() {
+    xSemaphoreGive(readerLock);
+    if (waited && !inputHold && prefetchTask) xTaskNotifyGive(prefetchTask);
+  }
 };
-void reader_lock() { xSemaphoreTake(readerLock, portMAX_DELAY); }
-void reader_unlock() { xSemaphoreGive(readerLock); }
+// ReaderLock (OTA etc.) waits like Locked. One holder at a time, so the
+// waited flag can live here, set once the lock is held.
+static bool readerWaited = false;
+void reader_lock() {
+  bool waited = xSemaphoreTake(readerLock, 0) != pdTRUE;
+  if (waited) {
+    midad_prefetch_pause(1);
+    xSemaphoreTake(readerLock, portMAX_DELAY);
+    midad_prefetch_pause(0);
+  }
+  readerWaited = waited;
+}
+void reader_unlock() {
+  bool waited = readerWaited;
+  xSemaphoreGive(readerLock);
+  if (waited && !inputHold && prefetchTask) xTaskNotifyGive(prefetchTask);
+}
 
 // ------------------------------------------------------------- power key
 
@@ -359,7 +405,7 @@ static bool panelHasGray() {
   return caps.supported();
 }
 
-static void redraw(bool full) {
+static void redraw(bool full, bool keepPrefetch) {
   const uint32_t t = millis();
   int kind;
   bool reading;
@@ -378,7 +424,12 @@ static void redraw(bool full) {
   const uint32_t tRender = millis() - t;
   // The neighbouring pages render on the other core while the panel
   // refreshes here, so the next turn in either direction is a copy.
-  if (reading && prefetchTask) xTaskNotifyGive(prefetchTask);
+  // A tap still held for a double tap keeps the prefetch paused.
+  if (inputHold) {
+    if (!keepPrefetch) releasePrefetch();  // wakes it too
+  } else if (reading && prefetchTask) {
+    xTaskNotifyGive(prefetchTask);
+  }
   show(full, kind == 0 && antialias);
   lastRenderMs = tRender;
   lastPanelMs = millis() - t - tRender;
@@ -393,10 +444,9 @@ static void prefetchTaskFn(void*) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     for (;;) {
       int more;
-      {
-        Locked lock;
-        more = midad_prefetch(reader);
-      }
+      xSemaphoreTake(readerLock, portMAX_DELAY);
+      more = midad_prefetch(reader);
+      xSemaphoreGive(readerLock);
       if (!more) break;
       delay(1);
     }
@@ -669,7 +719,7 @@ static void pushTime(bool withBattery) {
 }
 
 static bool usbPresent();
-static void redraw(bool full);
+static void redraw(bool full, bool keepPrefetch = false);
 
 // The library's time zone, for the developer log's wall-clock stamps.
 // Under the reader lock.
@@ -1142,7 +1192,9 @@ static void goToSleep(const char* why, bool keyAsked) {
     return;
   }
   const bool clock = kind >= 0 && (kind & 4) != 0;
+  midad_prefetch_pause(1);  // the prefetch stops after its current step
   xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the end: deep sleep follows
+  midad_prefetch_pause(0);
   // A build on trial has now drawn its screens: keep it.
   ota::markHealthy();
   const int64_t now = clockNow();
@@ -1708,6 +1760,7 @@ void loop() {
   // double tap (magnify a line); the reader hands it over when the wait is
   // over.
   static bool tapHeld = false;
+  if (pending.n || tapHeld) holdPrefetch();
   if (pending.n) {
     const uint32_t t = millis();
     Locked lock;
@@ -1731,9 +1784,12 @@ void loop() {
     }
     xSemaphoreGive(inputGate);
   }
+  // A tap still held for a double tap keeps the hold: it may redraw soon.
+  if (!(result & MIDAD_RESULT_REDRAW) && !tapHeld) releasePrefetch();
   if (result & MIDAD_RESULT_REDRAW) {
     const uint32_t t = millis();
-    redraw((result & MIDAD_RESULT_FULL) != 0);
+    redraw((result & MIDAD_RESULT_FULL) != 0, tapHeld);
+    if (!tapHeld) releasePrefetch();  // a failed render returns before letting it go
     if (devlog::on()) {
       // From the update that saw the edge to the panel done with the
       // frame (the press itself was up to a poll earlier).

@@ -43,11 +43,13 @@ pub mod rotate;
 mod host;
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::ffi::CString;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View, Zoom};
 use quran_core::fontstore::{FontLoader, FontStore};
@@ -381,10 +383,13 @@ pub struct Reader {
     height: usize,
     /// Rendered reading frames for the current page and its neighbours, so
     /// a turn in either direction (and a turn back) costs no render.
-    frames: Vec<(FrameKey, Frame)>,
+    /// Shared, so a cached frame goes to the panel without a copy.
+    frames: Vec<(FrameKey, Rc<Frame>)>,
     /// Neighbours whose render failed (a record outside a truncated
     /// pages.bin, a card read error): not retried until a turn moves on.
     failed: Vec<FrameKey>,
+    /// The page whose neighbour fonts the prefetch last loaded.
+    fonts_for: Option<u16>,
     cards: Option<SleepCards>,
     dirty: bool,
     /// Update channel identity: this device's id and the pack it reads.
@@ -500,6 +505,7 @@ impl Reader {
             width,
             height,
             frames: Vec::new(),
+            fonts_for: None,
             failed: Vec::new(),
             cards,
             dirty: false,
@@ -598,7 +604,9 @@ impl Reader {
 
     fn render_app(&mut self, app: &App) -> Result<Frame, String> {
         let idx = PackIndex::parse(&self.idx_bytes).map_err(|e| format!("{e:?}"))?;
-        let record = self.read_record(app.page())?;
+        // Only the reading screen draws the page; menus and lists read
+        // nothing from pages.bin.
+        let record = if app.screen == Screen::Reading { self.read_record(app.page())? } else { None };
         let page = record.as_deref().and_then(|b| PageData::parse(b).ok());
         let (w, h) = app.screen_size();
         shape_canvas(&mut self.canvas, w as usize, h as usize);
@@ -618,20 +626,25 @@ impl Reader {
 
     /// The frame for the current screen, using the prefetched one when it
     /// matches.
-    fn frame(&mut self) -> Result<Frame, String> {
+    fn frame(&mut self) -> Result<Rc<Frame>, String> {
         let reading = self.app.screen == Screen::Reading;
         let key = Self::key(&self.app);
         if reading {
             self.trim_frames();
             if let Some((_, f)) = self.frames.iter().find(|(k, _)| *k == key) {
-                return Ok(f.clone());
+                return Ok(Rc::clone(f));
+            }
+            self.ensure_page_font(self.app.page());
+        } else {
+            // Menus and lists draw with the shared fonts only.
+            for id in quran_pack::SHARED_FONTS {
+                self.fonts.ensure(id, true, &mut self.loader);
             }
         }
-        self.ensure_page_font(self.app.page());
         let app = self.app.clone();
-        let frame = self.render_app(&app)?;
+        let frame = Rc::new(self.render_app(&app)?);
         if reading {
-            self.frames.push((key, frame.clone()));
+            self.frames.push((key, Rc::clone(&frame)));
         }
         Ok(frame)
     }
@@ -679,7 +692,7 @@ impl Reader {
     /// Render what a forward turn from the current position would show.
     /// Returns true when work was done.
     fn prefetch(&mut self) -> bool {
-        if self.app.screen != Screen::Reading {
+        if self.app.screen != Screen::Reading || PREFETCH_WAITERS.load(Ordering::Acquire) > 0 {
             return false;
         }
         self.trim_frames();
@@ -697,11 +710,19 @@ impl Reader {
             }
             // The current page's neighbours are exactly the fonts the two
             // prefetches need; asking for the neighbour's neighbours would
-            // evict them again (three resident page fonts).
-            self.ensure_fonts(self.app.page());
+            // evict them again (three resident page fonts). Loading them
+            // (card reads, ~0.2 s a font) is a step of its own, so the
+            // caller's lock is free between it and the render.
+            let p = self.app.page();
+            if self.fonts_for != Some(p) {
+                self.ensure_fonts(p);
+                self.fonts_for = Some(p);
+                return true;
+            }
+            self.ensure_fonts(p); // resident by now: lookups only
             match self.render_app(&tmp) {
                 Ok(frame) => {
-                    self.frames.push((key, frame));
+                    self.frames.push((key, Rc::new(frame)));
                     return true;
                 }
                 Err(e) => {
@@ -1030,6 +1051,24 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
     }
 }
 
+/// How many foreground callers wait for the reader lock the prefetch
+/// holds (counted, without the lock): while any do, the prefetch stops
+/// after its current step. Only the waiters themselves take it back down,
+/// so nothing else can clear a pause that is still wanted.
+static PREFETCH_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+/// 1 = a caller starts waiting for the lock (the prefetch stops after the
+/// step it is on); 0 = that caller has the lock now. Calls pair up. Safe
+/// to call without the reader lock.
+#[no_mangle]
+pub extern "C" fn midad_prefetch_pause(on: i32) {
+    if on != 0 {
+        PREFETCH_WAITERS.fetch_add(1, Ordering::AcqRel);
+    } else {
+        let _ = PREFETCH_WAITERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+}
+
 /// Idle work: render the next page into the prefetch slot. Returns 1 when
 /// something was done (call again later), 0 when there is nothing to do.
 ///
@@ -1058,6 +1097,7 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
         return -1;
     }
     reader.frames.clear();
+    reader.fonts_for = None; // card fonts may push the page fonts out
     match reader.card_frame() {
         Ok(frame) => emit(&frame, Rotation::from_code(rotation), base, lsb, msb),
         Err(e) => {
@@ -1371,16 +1411,27 @@ mod tests {
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert_eq!(midad_event(r, EV_BACK, 0, 0), RESULT_REDRAW | RESULT_FULL);
             // Half-page view: the neighbours differ in view, not only page;
-            // the prefetch must still settle (two renders, then nothing).
+            // the prefetch must still settle (the neighbour fonts as a step
+            // of their own, two renders, then nothing).
             (*r).app.state.settings.view = View::TopHalf;
             (*r).frames.clear();
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             let mut rounds = 0;
             while midad_prefetch(r) == 1 {
                 rounds += 1;
-                assert!(rounds <= 2, "prefetch does not settle in the half-page view");
+                assert!(rounds <= 3, "prefetch does not settle in the half-page view");
             }
-            assert_eq!(rounds, 2);
+            assert_eq!((rounds, (*r).frames.len()), (3, 3));
+            // Paused (input waiting for the lock): nothing until every
+            // waiter has the lock.
+            (*r).frames.clear();
+            midad_prefetch_pause(1);
+            midad_prefetch_pause(1);
+            assert_eq!(midad_prefetch(r), 0);
+            midad_prefetch_pause(0);
+            assert_eq!(midad_prefetch(r), 0, "one waiter left");
+            midad_prefetch_pause(0);
+            assert_eq!(midad_prefetch(r), 1);
             // A frame rendered with another ink weight is not reused.
             let before = (*r).frames.len();
             (*r).app.state.settings.ink = Ink::Bold;
