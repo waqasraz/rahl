@@ -1859,8 +1859,12 @@ impl<'a> Ui<'a> {
         for slot in 0..count {
             let i = first + slot;
             let cx = left + slot as i32 * cell;
+            // Short cards (sideways, ~34px) have no room for an inset focus
+            // outline, so it runs along the card edge, clear of the text.
+            let tall = h >= 50;
             if selected && i == at {
-                self.canvas.stroke_rounded_rect(cx + 2, y + 3, cell - 4, h - 6, 4, 2, 255);
+                let (oy, oh) = if tall { (y + 3, h - 6) } else { (y, h) };
+                self.canvas.stroke_rounded_rect(cx + 2, oy, cell - 4, oh, 4, 2, 255);
             }
             let name = idx.surah(surah_of_page(idx, places[i])).map(|s| s.name).unwrap_or_default();
             let limit = ((cell - 16) / 12).max(3) as usize;
@@ -1869,13 +1873,13 @@ impl<'a> Ui<'a> {
                 short.push_str("...");
                 short
             } else { name };
-            // Two 14px lines: tall cards pin them to the edges, short ones
-            // (sideways, ~34px) share the leftover space so they never overlap.
-            let (top, bottom) = if h >= 50 {
+            // Two 14px lines. Short cards fit them inside the 2px outline,
+            // splitting the spare rows so the lines stay apart.
+            let (top, bottom) = if tall {
                 (y + 9, y + h - 19)
             } else {
-                let gap = ((h - 28) / 3).max(0);
-                (y + gap, y + 2 * gap + 14)
+                let spare = (h - 4 - 28).max(0) / 3;
+                (y + 2 + spare, y + h - 16 - spare)
             };
             crate::uifont::draw_text_centered(self.canvas, &name, cx + cell / 2, top, 2, 255);
             let value = alloc::format!("P{} {}/{n}", places[i], i + 1);
