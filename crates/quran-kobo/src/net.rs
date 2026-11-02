@@ -118,6 +118,17 @@ fn has_connection(status: &str, ssid: &str) -> bool {
         && field("ip_address=").is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0")
 }
 
+/// After DHCP: the link is up on `ssid`, and an address the supplicant
+/// reports is a real one. Unlike [`has_connection`], a missing
+/// `ip_address=` line passes (DHCP just succeeded; some supplicants don't
+/// report it).
+fn joined_after_dhcp(status: &str, ssid: &str) -> bool {
+    let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+    field("wpa_state=") == Some("COMPLETED")
+        && field("ssid=").is_some_and(|value| unescape_ssid(value) == ssid)
+        && field("ip_address=").is_none_or(|ip| !ip.is_empty() && ip != "0.0.0.0")
+}
+
 /// Seconds a join may take: a network that never showed up gives up
 /// sooner than one that was found (authentication may retry).
 fn join_deadline_s(found: bool) -> u64 {
@@ -410,8 +421,14 @@ impl Wifi {
             log.line("wifi: no nameserver from DHCP, using 1.1.1.1");
             let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
         }
-        let ip = ctrl.status().unwrap_or_default().lines().find_map(|l| l.strip_prefix("ip_address=").map(String::from));
-        log.line(&format!("wifi: joined {}, address {}", w.ssid, ip.as_deref().unwrap_or("?")));
+        // Still on the network after DHCP, with a real address when the
+        // supplicant reports one (older ones may leave it out).
+        let status = ctrl.status().map_err(|_| format!("{} has no usable connection.", w.ssid))?;
+        if !joined_after_dhcp(&status, &w.ssid) {
+            return Err(format!("{} has no usable connection.", w.ssid));
+        }
+        let ip = status.lines().find_map(|l| l.strip_prefix("ip_address="));
+        log.line(&format!("wifi: joined {}, address {}", w.ssid, ip.unwrap_or("?")));
         self.joined = Some(w.ssid.clone());
         Ok(())
     }
@@ -545,6 +562,15 @@ pub fn stage_update(client: &midad_net::Client, m: &midad_ota::Manifest, log: &L
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn join_checks_the_link_after_dhcp() {
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\nip_address=10.0.0.5\n", "Home"));
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\n", "Home"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\nip_address=0.0.0.0\n", "Home"));
+        assert!(!super::joined_after_dhcp("wpa_state=SCANNING\nssid=Home\nip_address=10.0.0.5\n", "Home"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Other\n", "Home"));
+    }
+
     #[test]
     fn cached_connection_requires_a_live_link_and_address() {
         assert!(super::has_connection("wpa_state=COMPLETED\nssid=Home\nip_address=192.168.1.2\n", "Home"));
