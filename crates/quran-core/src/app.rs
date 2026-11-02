@@ -1786,7 +1786,8 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// Menu actions share the settings cards, with a single centred label.
+    /// Menu actions share the settings cards: a left-aligned label, centred
+    /// vertically, with an optional UPDATE badge and a chevron.
     fn menu_row(&mut self, r: u16, label: &str, update: bool) {
         let (x, y, w, h) = self.row_rect(r);
         let badge_w = if update { 82 } else { 0 };
@@ -1868,10 +1869,17 @@ impl<'a> Ui<'a> {
                 short.push_str("...");
                 short
             } else { name };
-            let top = if h >= 50 { y + 9 } else { y + 4 };
+            // Two 14px lines: tall cards pin them to the edges, short ones
+            // (sideways, ~34px) share the leftover space so they never overlap.
+            let (top, bottom) = if h >= 50 {
+                (y + 9, y + h - 19)
+            } else {
+                let gap = ((h - 28) / 3).max(0);
+                (y + gap, y + 2 * gap + 14)
+            };
             crate::uifont::draw_text_centered(self.canvas, &name, cx + cell / 2, top, 2, 255);
             let value = alloc::format!("P{} {}/{n}", places[i], i + 1);
-            crate::uifont::draw_text_centered(self.canvas, &value, cx + cell / 2, y + h - 19, 2, 255);
+            crate::uifont::draw_text_centered(self.canvas, &value, cx + cell / 2, bottom, 2, 255);
         }
         let ay = y + h / 2 - 10;
         if at > 0 {
