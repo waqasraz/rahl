@@ -405,7 +405,7 @@ static bool panelHasGray() {
   return caps.supported();
 }
 
-static void redraw(bool full) {
+static void redraw(bool full, bool keepPrefetch) {
   const uint32_t t = millis();
   int kind;
   bool reading;
@@ -424,8 +424,9 @@ static void redraw(bool full) {
   const uint32_t tRender = millis() - t;
   // The neighbouring pages render on the other core while the panel
   // refreshes here, so the next turn in either direction is a copy.
+  // A tap still held for a double tap keeps the prefetch paused.
   if (inputHold) {
-    releasePrefetch();  // wakes it too
+    if (!keepPrefetch) releasePrefetch();  // wakes it too
   } else if (reading && prefetchTask) {
     xTaskNotifyGive(prefetchTask);
   }
@@ -718,7 +719,7 @@ static void pushTime(bool withBattery) {
 }
 
 static bool usbPresent();
-static void redraw(bool full);
+static void redraw(bool full, bool keepPrefetch = false);
 
 // The library's time zone, for the developer log's wall-clock stamps.
 // Under the reader lock.
@@ -1787,8 +1788,8 @@ void loop() {
   if (!(result & MIDAD_RESULT_REDRAW) && !tapHeld) releasePrefetch();
   if (result & MIDAD_RESULT_REDRAW) {
     const uint32_t t = millis();
-    redraw((result & MIDAD_RESULT_FULL) != 0);
-    releasePrefetch();  // a failed render returns before letting it go
+    redraw((result & MIDAD_RESULT_FULL) != 0, tapHeld);
+    if (!tapHeld) releasePrefetch();  // a failed render returns before letting it go
     if (devlog::on()) {
       // From the update that saw the edge to the panel done with the
       // frame (the press itself was up to a poll earlier).
