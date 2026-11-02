@@ -1635,25 +1635,22 @@ void loop() {
     seenActivity = inputActivity;
     lastActivity = now;
   }
+  // Under the input gate (no poll can queue a frame meanwhile) from the
+  // queue check to the hold check: a release queued in between must end
+  // its press before the clock can call it a hold.
+  xSemaphoreTake(inputGate, portMAX_DELAY);
   const bool drained = uxQueueMessagesWaiting(inputQueue) == 0;
   if (drained && inputDropped != seenDropped) {
     // A lost frame may have been a release: take the keys as they are
-    // now, and forget presses whose key is up. Under the input gate, so
-    // no poll queues a frame (a release this pass has not taken) between
-    // the queue check and the live mask.
-    xSemaphoreTake(inputGate, portMAX_DELAY);
-    if (uxQueueMessagesWaiting(inputQueue) == 0) {
-      logf("input: %lu frames lost (queue full)", static_cast<unsigned long>(inputDropped - seenDropped));
-      seenDropped = inputDropped;
-      seenDown = inputLiveDown;
-      if (!keyDown(InputManager::BTN_BACK)) lastBackPress = 0;
-      if (!keyDown(InputManager::BTN_POWER)) lastPowerPress = 0;
-    }
-    xSemaphoreGive(inputGate);
+    // now, and forget presses whose key is up.
+    logf("input: %lu frames lost (queue full)", static_cast<unsigned long>(inputDropped - seenDropped));
+    seenDropped = inputDropped;
+    seenDown = inputLiveDown;
+    if (!keyDown(InputManager::BTN_BACK)) lastBackPress = 0;
+    if (!keyDown(InputManager::BTN_POWER)) lastPowerPress = 0;
   }
-  // Holds only once every queued edge is in: a release still queued must
-  // end its press before the clock can call it a hold.
   if (!sleepNow && drained) sleepNow = checkHolds(pending, at);
+  xSemaphoreGive(inputGate);
 
   // The power key sleeps from any screen, the USB prompt included (the
   // prompt block below returns early, and the release edge is not kept).
