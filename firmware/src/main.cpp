@@ -167,8 +167,23 @@ struct Locked {
     if (waited && !inputHold && prefetchTask) xTaskNotifyGive(prefetchTask);
   }
 };
-void reader_lock() { xSemaphoreTake(readerLock, portMAX_DELAY); }
-void reader_unlock() { xSemaphoreGive(readerLock); }
+// ReaderLock (OTA etc.) waits like Locked. One holder at a time, so the
+// waited flag can live here, set once the lock is held.
+static bool readerWaited = false;
+void reader_lock() {
+  bool waited = xSemaphoreTake(readerLock, 0) != pdTRUE;
+  if (waited) {
+    midad_prefetch_pause(1);
+    xSemaphoreTake(readerLock, portMAX_DELAY);
+    midad_prefetch_pause(0);
+  }
+  readerWaited = waited;
+}
+void reader_unlock() {
+  bool waited = readerWaited;
+  xSemaphoreGive(readerLock);
+  if (waited && !inputHold && prefetchTask) xTaskNotifyGive(prefetchTask);
+}
 
 // ------------------------------------------------------------- power key
 
@@ -1176,7 +1191,9 @@ static void goToSleep(const char* why, bool keyAsked) {
     return;
   }
   const bool clock = kind >= 0 && (kind & 4) != 0;
+  midad_prefetch_pause(1);  // the prefetch stops after its current step
   xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the end: deep sleep follows
+  midad_prefetch_pause(0);
   // A build on trial has now drawn its screens: keep it.
   ota::markHealthy();
   const int64_t now = clockNow();
