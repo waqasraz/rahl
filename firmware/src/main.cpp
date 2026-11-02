@@ -1638,12 +1638,18 @@ void loop() {
   const bool drained = uxQueueMessagesWaiting(inputQueue) == 0;
   if (drained && inputDropped != seenDropped) {
     // A lost frame may have been a release: take the keys as they are
-    // now, and forget presses whose key is up.
-    logf("input: %lu frames lost (queue full)", static_cast<unsigned long>(inputDropped - seenDropped));
-    seenDropped = inputDropped;
-    seenDown = inputLiveDown;
-    if (!keyDown(InputManager::BTN_BACK)) lastBackPress = 0;
-    if (!keyDown(InputManager::BTN_POWER)) lastPowerPress = 0;
+    // now, and forget presses whose key is up. Under the input gate, so
+    // no poll queues a frame (a release this pass has not taken) between
+    // the queue check and the live mask.
+    xSemaphoreTake(inputGate, portMAX_DELAY);
+    if (uxQueueMessagesWaiting(inputQueue) == 0) {
+      logf("input: %lu frames lost (queue full)", static_cast<unsigned long>(inputDropped - seenDropped));
+      seenDropped = inputDropped;
+      seenDown = inputLiveDown;
+      if (!keyDown(InputManager::BTN_BACK)) lastBackPress = 0;
+      if (!keyDown(InputManager::BTN_POWER)) lastPowerPress = 0;
+    }
+    xSemaphoreGive(inputGate);
   }
   // Holds only once every queued edge is in: a release still queued must
   // end its press before the clock can call it a hold.
