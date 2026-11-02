@@ -1723,9 +1723,16 @@ void loop() {
     if (devlog::on()) syncLogZone();  // a zone picked on the clock screen
     tapHeld = (result & MIDAD_RESULT_HELD) != 0;
   } else if (tapHeld) {
+    // A tap queued since the drain may be the held tap's second: leave the
+    // tick to the next pass, which takes it first. The reader lock before
+    // the input gate, so the input task never waits on the reader.
     Locked lock;
-    result = midad_tick(reader);
-    tapHeld = (result & MIDAD_RESULT_HELD) != 0;
+    xSemaphoreTake(inputGate, portMAX_DELAY);
+    if (uxQueueMessagesWaiting(inputQueue) == 0) {
+      result = midad_tick(reader);
+      tapHeld = (result & MIDAD_RESULT_HELD) != 0;
+    }
+    xSemaphoreGive(inputGate);
   }
   if (result & MIDAD_RESULT_REDRAW) {
     const uint32_t t = millis();
