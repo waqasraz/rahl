@@ -942,6 +942,16 @@ pub const RESULT_HELD: i32 = 4;
 /// `r` must come from `midad_open`.
 #[no_mangle]
 pub unsafe extern "C" fn midad_event(r: *mut Reader, ev: i32, a: i32, b: i32) -> i32 {
+    midad_event_at(r, ev, a, b, millis())
+}
+
+/// `midad_event` for input that happened at `at_ms` (the millisecond clock),
+/// queued while the frontend was busy: double taps are told by these times.
+///
+/// # Safety
+/// `r` must come from `midad_open`.
+#[no_mangle]
+pub unsafe extern "C" fn midad_event_at(r: *mut Reader, ev: i32, a: i32, b: i32, at_ms: u32) -> i32 {
     let Some(reader) = r.as_mut() else { return 0 };
     let Some(ev) = event_from(ev, a, b) else { return 0 };
     let ev = reader.sideways_event(ev);
@@ -949,7 +959,7 @@ pub unsafe extern "C" fn midad_event(r: *mut Reader, ev: i32, a: i32, b: i32) ->
     // tap (the gate hands back what is due now, held taps first).
     let hold = reader.app.holds_taps();
     let mut out = 0;
-    for ev in reader.taps.feed(ev, millis(), hold).into_iter().flatten() {
+    for ev in reader.taps.feed_at(ev, at_ms, millis(), hold).into_iter().flatten() {
         out |= result_bits(reader.handle(ev));
     }
     out | if reader.taps.pending() { RESULT_HELD } else { 0 }

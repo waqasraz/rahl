@@ -155,13 +155,15 @@ bool join(const char* ssid, const char* pass, char* why, size_t whyCap) {
       WiFi.disconnect(false, true);
       return false;
     }
-    if (r == WIFI_REASON_NO_AP_FOUND && millis() - t > 10000) break;
+    // Not found on any channel: the driver retries the scan by itself, so
+    // give that a few seconds, but not the whole connection deadline.
+    if (r == WIFI_REASON_NO_AP_FOUND && millis() - t > 5000) break;
     delay(100);
   }
   const int r = gDisconnectReason;
   midad_logf("wifi: join %s failed, status %d, reason %d", ssid, static_cast<int>(WiFi.status()), r);
   if (r == WIFI_REASON_NO_AP_FOUND) {
-    setWhy(why, whyCap, "%s is not in reach.", ssid);
+    setWhy(why, whyCap, "%s is not in reach. Move closer or choose another Wi-Fi network.", ssid);
   } else {
     setWhy(why, whyCap, "Could not join %s (reason %d).", ssid, r);
   }

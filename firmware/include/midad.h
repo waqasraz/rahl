@@ -62,6 +62,9 @@ void midad_close(midad_reader* r);
 const char* midad_error(void);
 
 int midad_event(midad_reader* r, int ev, int a, int b);
+// midad_event for input that happened at at_ms (millis()), queued while the
+// loop was drawing: double taps are told by these times.
+int midad_event_at(midad_reader* r, int ev, int a, int b, uint32_t at_ms);
 // Hands over a tap held for a double tap once its wait (double_tap_ms) is over.
 int midad_tick(midad_reader* r);
 // 0 = gray planes written, 1 = B/W only (lsb/msb untouched, may be null), -1 = error.

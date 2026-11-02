@@ -110,6 +110,41 @@ impl Drop for Ctrl {
     }
 }
 
+/// Only reuse a connection with an authenticated link and an address.
+fn has_connection(status: &str, ssid: &str) -> bool {
+    let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+    field("wpa_state=") == Some("COMPLETED")
+        && field("ssid=").is_some_and(|value| ssid_matches(value, ssid))
+        && field("ip_address=").is_some_and(|ip| !ip.is_empty() && ip != "0.0.0.0")
+}
+
+/// After DHCP: the link is up on `ssid`, and an address the supplicant
+/// reports is a real one. Unlike [`has_connection`], a missing
+/// `ip_address=` line passes (DHCP just succeeded; some supplicants don't
+/// report it).
+fn joined_after_dhcp(status: &str, ssid: &str) -> bool {
+    let field = |key: &str| status.lines().find_map(|line| line.strip_prefix(key));
+    field("wpa_state=") == Some("COMPLETED")
+        && field("ssid=").is_some_and(|value| ssid_matches(value, ssid))
+        && field("ip_address=").is_none_or(|ip| !ip.is_empty() && ip != "0.0.0.0")
+}
+
+/// `STATUS` reports the SSID through `wpa_ssid_txt`, which in 0.7.1 writes
+/// each byte outside printable ASCII as `_` (newer ones use `\xNN`). So a
+/// `_` there matches `_` or any such byte, one for one.
+fn ssid_matches(reported: &str, ssid: &str) -> bool {
+    let (r, s) = (reported.as_bytes(), ssid.as_bytes());
+    // 0.7.1 copies a printable `\` as is, so try the raw form first.
+    let raw = r.len() == s.len() && r.iter().zip(s).all(|(&a, &b)| a == b || (a == b'_' && !(0x20..0x7f).contains(&b)));
+    raw || (r.contains(&b'\\') && unescape_ssid(reported) == ssid)
+}
+
+/// Seconds a join may take: a network that never showed up gives up
+/// sooner than one that was found (authentication may retry).
+fn join_deadline_s(found: bool) -> u64 {
+    if found { 25 } else { 12 }
+}
+
 /// `wpa_supplicant` writes SSIDs with printf-style escapes.
 fn unescape_ssid(s: &str) -> String {
     let b = s.as_bytes();
@@ -332,7 +367,14 @@ impl Wifi {
     /// `cancel` as for [`Wifi::up`].
     pub fn join(&mut self, log: &Log, w: &WifiConfig, cancel: &mut dyn FnMut() -> bool) -> Result<(), String> {
         if self.joined.as_deref() == Some(w.ssid.as_str()) {
-            return Ok(());
+            // A previous request may have succeeded before the router went
+            // away. Verify the link before starting HTTP or time requests.
+            if let Ok(status) = Ctrl::open(&self.iface).and_then(|c| c.status()) {
+                if has_connection(&status, &w.ssid) {
+                    return Ok(());
+                }
+            }
+            self.joined = None;
         }
         self.up(log, cancel)?;
         write_conf(Some(w)).map_err(|e| format!("wpa config: {e}"))?;
@@ -340,6 +382,9 @@ impl Wifi {
         ctrl.cmd("RECONFIGURE").map_err(|e| format!("Wi-Fi control: {e}"))?;
         let start = Instant::now();
         let mut last = String::new();
+        // Seen the network (associating or past it): this attempt keeps the
+        // long deadline even if the supplicant falls back to a search.
+        let mut found = false;
         loop {
             std::thread::sleep(Duration::from_millis(500));
             if cancel() {
@@ -354,7 +399,11 @@ impl Wifi {
             if state == "COMPLETED" {
                 break;
             }
-            if start.elapsed() > Duration::from_secs(25) {
+            // Leave time for authentication, but stop the search for a
+            // network that never showed sooner than that longer deadline.
+            let searching = matches!(state.as_str(), "SCANNING" | "DISCONNECTED" | "INACTIVE" | "");
+            found |= !searching;
+            if start.elapsed() > Duration::from_secs(join_deadline_s(found)) {
                 return Err(match state.as_str() {
                     "4WAY_HANDSHAKE" | "GROUP_HANDSHAKE" => format!("{} did not accept the password.", w.ssid),
                     "SCANNING" | "DISCONNECTED" | "INACTIVE" => format!("{} is not in reach (or did not accept the password).", w.ssid),
@@ -382,8 +431,14 @@ impl Wifi {
             log.line("wifi: no nameserver from DHCP, using 1.1.1.1");
             let _ = fs::write("/etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
         }
-        let ip = ctrl.status().unwrap_or_default().lines().find_map(|l| l.strip_prefix("ip_address=").map(String::from));
-        log.line(&format!("wifi: joined {}, address {}", w.ssid, ip.as_deref().unwrap_or("?")));
+        // Still on the network after DHCP, with a real address when the
+        // supplicant reports one (older ones may leave it out).
+        let status = ctrl.status().map_err(|_| format!("{} has no usable connection.", w.ssid))?;
+        if !joined_after_dhcp(&status, &w.ssid) {
+            return Err(format!("{} has no usable connection.", w.ssid));
+        }
+        let ip = status.lines().find_map(|l| l.strip_prefix("ip_address="));
+        log.line(&format!("wifi: joined {}, address {}", w.ssid, ip.unwrap_or("?")));
         self.joined = Some(w.ssid.clone());
         Ok(())
     }
@@ -517,6 +572,34 @@ pub fn stage_update(client: &midad_net::Client, m: &midad_ota::Manifest, log: &L
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn join_checks_the_link_after_dhcp() {
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\nip_address=10.0.0.5\n", "Home"));
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\n", "Home"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\nip_address=0.0.0.0\n", "Home"));
+        assert!(!super::joined_after_dhcp("wpa_state=SCANNING\nssid=Home\nip_address=10.0.0.5\n", "Home"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Other\n", "Home"));
+        // 0.7.1 writes "Café" as "Caf__"; newer ones escape it.
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf__\n", "Café"));
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf\\xc3\\xa9\n", "Café"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Cafe_\n", "Café"));
+        assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf_\n", "Café"));
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\\net\n", "Home\\net"));
+    }
+
+    #[test]
+    fn cached_connection_requires_a_live_link_and_address() {
+        assert!(super::has_connection("wpa_state=COMPLETED\nssid=Home\nip_address=192.168.1.2\n", "Home"));
+        for status in [
+            "wpa_state=DISCONNECTED\nssid=Home\nip_address=192.168.1.2\n",
+            "wpa_state=COMPLETED\nssid=Other\nip_address=192.168.1.2\n",
+            "wpa_state=COMPLETED\nssid=Home\nip_address=0.0.0.0\n",
+            "wpa_state=COMPLETED\nssid=Home\n",
+        ] {
+            assert!(!super::has_connection(status, "Home"));
+        }
+    }
+
     use super::*;
 
     #[test]

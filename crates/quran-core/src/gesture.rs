@@ -15,15 +15,16 @@ use crate::app::Event;
 pub const DOUBLE_TAP_MS: u32 = 300;
 /// Farthest the second tap may land from the first, in pixels per axis.
 pub const DOUBLE_TAP_SLOP: u16 = 60;
-/// A held tap older than this is dropped rather than delivered (the
-/// device slept with one held, say).
+/// A held tap not handed over this long after it was fed is dropped
+/// rather than delivered (the device slept with one held, say).
 const STALE_MS: u32 = 2000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TapGate {
     /// Milliseconds a tap waits; 0 turns double taps off (no delay).
     pub window_ms: u32,
-    held: Option<(u16, u16, u32)>,
+    /// The held tap: where, when it happened, when it was fed.
+    held: Option<(u16, u16, u32, u32)>,
 }
 
 impl Default for TapGate {
@@ -45,7 +46,7 @@ impl TapGate {
     /// Milliseconds from `now` until [`poll`](Self::poll) releases the held
     /// tap, if one is held.
     pub fn due_in(&self, now: u32) -> Option<u32> {
-        self.held.map(|(_, _, t)| self.window_ms.saturating_sub(now.wrapping_sub(t)))
+        self.held.map(|(_, _, t, _)| self.window_ms.saturating_sub(now.wrapping_sub(t)))
     }
 
     /// Feed one input event at `now` (milliseconds, any wrapping clock).
@@ -55,6 +56,14 @@ impl TapGate {
     ///
     /// [`App::holds_taps`]: crate::app::App::holds_taps
     pub fn feed(&mut self, ev: Event, now: u32, hold: bool) -> [Option<Event>; 2] {
+        self.feed_at(ev, now, now, hold)
+    }
+
+    /// [`feed`](Self::feed) for an event that happened at `at`, earlier than
+    /// `now` (input queued while the frontend was busy drawing): the double
+    /// tap test uses the times the taps happened, so two taps a second apart
+    /// stay two taps however late they arrive.
+    pub fn feed_at(&mut self, ev: Event, at: u32, now: u32, hold: bool) -> [Option<Event>; 2] {
         let Event::Tap { x, y } = ev else {
             return [self.take(), Some(ev)];
         };
@@ -62,12 +71,12 @@ impl TapGate {
             return [self.take(), Some(ev)];
         }
         match self.held.take() {
-            Some((hx, hy, t)) if now.wrapping_sub(t) <= self.window_ms && hx.abs_diff(x) <= DOUBLE_TAP_SLOP && hy.abs_diff(y) <= DOUBLE_TAP_SLOP => {
+            Some((hx, hy, t, _)) if at.wrapping_sub(t) <= self.window_ms && hx.abs_diff(x) <= DOUBLE_TAP_SLOP && hy.abs_diff(y) <= DOUBLE_TAP_SLOP => {
                 [Some(Event::DoubleTap { x: hx, y: hy }), None]
             }
             old => {
-                self.held = Some((x, y, now));
-                [old.map(|(x, y, _)| Event::Tap { x, y }), None]
+                self.held = Some((x, y, at, now));
+                [old.map(|(x, y, _, _)| Event::Tap { x, y }), None]
             }
         }
     }
@@ -75,13 +84,12 @@ impl TapGate {
     /// The held tap, once its wait is over (call this whenever the frontend
     /// wakes; [`due_in`](Self::due_in) says when that should be).
     pub fn poll(&mut self, now: u32) -> Option<Event> {
-        let (x, y, t) = self.held?;
-        let age = now.wrapping_sub(t);
-        if age < self.window_ms {
+        let (x, y, t, fed) = self.held?;
+        if now.wrapping_sub(t) < self.window_ms {
             return None;
         }
         self.held = None;
-        (age <= self.window_ms + STALE_MS).then_some(Event::Tap { x, y })
+        (now.wrapping_sub(fed) <= self.window_ms + STALE_MS).then_some(Event::Tap { x, y })
     }
 
     /// Forget a held tap (the device is going to sleep).
@@ -90,7 +98,7 @@ impl TapGate {
     }
 
     fn take(&mut self) -> Option<Event> {
-        self.held.take().map(|(x, y, _)| Event::Tap { x, y })
+        self.held.take().map(|(x, y, _, _)| Event::Tap { x, y })
     }
 }
 
@@ -118,6 +126,19 @@ mod tests {
         assert_eq!(g.poll(50), None);
         assert_eq!(g.poll(DOUBLE_TAP_MS - 101), Some(T));
         assert_eq!(g.poll(5000), None);
+    }
+
+    #[test]
+    fn late_taps_keep_their_own_times() {
+        let mut g = TapGate::default();
+        // Two taps 600 ms apart, both handed over 3 s later: two taps, and
+        // the second is not dropped as stale.
+        assert_eq!(g.feed_at(T, 0, 3000, true), [None, None]);
+        assert_eq!(g.feed_at(T, 600, 3000, true), [Some(T), None]);
+        assert_eq!(g.poll(3001), Some(T));
+        // 200 ms apart, late: still a double tap.
+        g.feed_at(T, 5000, 8000, true);
+        assert_eq!(g.feed_at(T, 5200, 8000, true), [Some(Event::DoubleTap { x: 100, y: 400 }), None]);
     }
 
     #[test]
