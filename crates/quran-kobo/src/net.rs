@@ -134,10 +134,9 @@ fn joined_after_dhcp(status: &str, ssid: &str) -> bool {
 /// `_` there matches `_` or any such byte, one for one.
 fn ssid_matches(reported: &str, ssid: &str) -> bool {
     let (r, s) = (reported.as_bytes(), ssid.as_bytes());
-    if !r.contains(&b'\\') {
-        return r.len() == s.len() && r.iter().zip(s).all(|(&a, &b)| a == b || (a == b'_' && !(0x20..0x7f).contains(&b)));
-    }
-    unescape_ssid(reported) == ssid
+    // 0.7.1 copies a printable `\` as is, so try the raw form first.
+    let raw = r.len() == s.len() && r.iter().zip(s).all(|(&a, &b)| a == b || (a == b'_' && !(0x20..0x7f).contains(&b)));
+    raw || (r.contains(&b'\\') && unescape_ssid(reported) == ssid)
 }
 
 /// Seconds a join may take: a network that never showed up gives up
@@ -585,6 +584,7 @@ mod tests {
         assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf\\xc3\\xa9\n", "Café"));
         assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Cafe_\n", "Café"));
         assert!(!super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Caf_\n", "Café"));
+        assert!(super::joined_after_dhcp("wpa_state=COMPLETED\nssid=Home\\net\n", "Home\\net"));
     }
 
     #[test]
