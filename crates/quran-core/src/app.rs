@@ -1289,6 +1289,8 @@ impl App {
         Action::Redraw { full: false }
     }
 
+    /// Act on Settings row `item`: step its value to the next one (saved),
+    /// or open the gray test.
     fn cycle_setting(&mut self, item: u8) -> Action {
         let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
         if id == SettingId::GrayTest {

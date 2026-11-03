@@ -194,12 +194,16 @@ impl GlyphCache {
         self.bold = grow;
     }
 
+    /// The cache key for a glyph drawn at (`x`, `y`) with `ink`, and the
+    /// whole pixel its bitmap goes to. Only full-ink glyphs are emboldened.
     fn key(&self, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) -> (GlyphKey, i32, i32) {
         let (mut k, xi, yi) = GlyphKey::new(font_id, glyph_id, scale, x, y, self.x_phases, self.y_phases);
         k.bold = if ink == 255 { self.bold } else { 0 };
         (k, xi, yi)
     }
 
+    /// Rasterize the bitmap `key` names: at its subpixel phase, thickened
+    /// when the key asks for Bold.
     fn rasterize(&mut self, face: &Face<'_>, key: &GlyphKey) -> Option<GlyphBitmap> {
         let (ox, oy) = (key.phase as f32 / self.x_phases as f32, key.yphase as f32 / self.y_phases as f32);
         let mut b = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(key.glyph_id), key.scale(), ox, oy)?;

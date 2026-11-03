@@ -13,8 +13,10 @@ use quran_core::output::{diffuse_tones, GrayLevels, Ink, Tone, ToneCurve, TONE_L
 use quran_core::{layout_page, Canvas, GlyphCache, LayoutConfig};
 use quran_pack::{PackIndex, PageData};
 
+/// Font files from the pack directory, by id.
 struct Disk(PathBuf, Vec<(u16, String)>);
 impl FontLoader for Disk {
+    /// Read font `id`'s file.
     fn load(&mut self, id: u16) -> Option<Vec<u8>> {
         std::fs::read(self.0.join(&self.1.iter().find(|(i, _)| *i == id)?.1)).ok()
     }
@@ -39,6 +41,8 @@ fn old_embolden(c: &mut Canvas) {
     }
 }
 
+/// Indices of paper pixels with dark-gray-or-black ink within two pixels on
+/// both opposite sides: the narrow gaps Bold should keep.
 fn gaps(t: &[Tone], w: usize, h: usize) -> Vec<usize> {
     let ink = |x: i32, y: i32| x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && t[y as usize * w + x as usize] >= 2;
     let mut out = Vec::new();
@@ -56,6 +60,7 @@ fn gaps(t: &[Tone], w: usize, h: usize) -> Vec<usize> {
     out
 }
 
+/// Render the pages at each ink setting and print weight and gaps filled.
 fn main() {
     let pack = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "out/pack_all".into()));
     let png_dir = std::env::args().nth(2).map(PathBuf::from);

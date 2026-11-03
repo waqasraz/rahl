@@ -13,8 +13,10 @@ use quran_core::output::{diffuse_tones, GrayLevels, ToneCurve, TONE_LUM};
 use quran_core::{layout_page, Canvas, GlyphCache, GlyphRasterizer, LayoutConfig};
 use quran_pack::{PackIndex, PageData};
 
+/// Font files from the pack directory, by id.
 struct Disk(PathBuf, Vec<(u16, String)>);
 impl FontLoader for Disk {
+    /// Read font `id`'s file.
     fn load(&mut self, id: u16) -> Option<Vec<u8>> {
         std::fs::read(self.0.join(&self.1.iter().find(|(i, _)| *i == id)?.1)).ok()
     }
@@ -22,6 +24,8 @@ impl FontLoader for Disk {
 
 const PAGES: [u16; 8] = [2, 50, 187, 300, 417, 453, 520, 600];
 
+/// Separable Gaussian blur of a `w` × `h` image (edges clamped): the eye
+/// at reading distance.
 fn blur(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let r = (sigma * 3.0).ceil() as i32;
     let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
@@ -50,6 +54,7 @@ fn shown(c: &Canvas) -> Vec<f32> {
     diffuse_tones(c, &ToneCurve::default(), &GrayLevels::default()).iter().map(|&t| (255 - TONE_LUM[t as usize]) as f32 / 255.0).collect()
 }
 
+/// RMS difference ×1000 over the pixels `mask` selects.
 fn rms(a: &[f32], b: &[f32], mask: &[bool]) -> f64 {
     let (mut s, mut n) = (0.0f64, 0usize);
     for i in 0..a.len() {
@@ -61,6 +66,7 @@ fn rms(a: &[f32], b: &[f32], mask: &[bool]) -> f64 {
     (s / n.max(1) as f64).sqrt() * 1000.0
 }
 
+/// Render the pages and print the comparison table.
 fn main() {
     let pack = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "out/pack_all".into()));
     let png_dir = std::env::args().nth(2).map(PathBuf::from);

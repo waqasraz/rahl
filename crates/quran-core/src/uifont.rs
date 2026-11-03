@@ -24,6 +24,7 @@ static MEDIUM: &[u8] = include_bytes!("../assets/ui-inter-medium.ttf");
 /// Capital height as a share of the old `7 * zoom` box.
 const CAP_SHARE: f32 = 0.86;
 
+/// The built-in UI face (one weight for every size).
 fn face(_zoom: u32) -> Face<'static> {
     Face::parse(MEDIUM, 0).expect("built-in UI font")
 }
@@ -36,6 +37,7 @@ fn metrics(face: &Face<'_>, zoom: u32) -> (f32, i32) {
     (scale, box_h as i32)
 }
 
+/// Horizontal advance of `ch` in pixels (missing characters use .notdef).
 fn advance(face: &Face<'_>, ch: char, scale: f32) -> f32 {
     let g = face.glyph_index(ch).unwrap_or(GlyphId(0));
     face.glyph_hor_advance(g).unwrap_or(0) as f32 * scale
@@ -93,6 +95,8 @@ pub fn draw_text(canvas: &mut Canvas, text: &str, x: i32, y: i32, zoom: u32, cov
     }
 }
 
+/// Rasterize glyph `g` with its origin at (`x`, `y`) (baseline, pixels)
+/// and composite it toward `cov` (see [`put`]).
 #[allow(clippy::too_many_arguments)]
 fn draw_glyph(canvas: &mut Canvas, r: &mut Rasterizer, face: &Face<'_>, g: GlyphId, scale: f32, x: f32, y: f32, cov: u8) {
     let Some(bbox) = face.glyph_bounding_box(g) else {

@@ -12,8 +12,10 @@ use quran_core::output::{diffuse_tones, GrayLevels, ToneCurve};
 use quran_core::{layout_page, Canvas, GlyphCache, LayoutConfig};
 use quran_pack::{PackIndex, PageData};
 
+/// Font files from the pack directory, by id.
 struct Disk(PathBuf, Vec<(u16, String)>);
 impl FontLoader for Disk {
+    /// Read font `id`'s file.
     fn load(&mut self, id: u16) -> Option<Vec<u8>> {
         std::fs::read(self.0.join(&self.1.iter().find(|(i, _)| *i == id)?.1)).ok()
     }
@@ -21,6 +23,8 @@ impl FontLoader for Disk {
 
 const PAGES: [u16; 8] = [2, 50, 187, 300, 417, 453, 520, 600];
 
+/// Separable Gaussian blur of a `w` × `h` image (edges clamped): the eye
+/// at reading distance.
 fn blur(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let r = (sigma * 3.0).ceil() as i32;
     let k: Vec<f32> = (-r..=r).map(|i| (-(i * i) as f32 / (2.0 * sigma * sigma)).exp()).collect();
@@ -43,6 +47,7 @@ fn blur(v: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     pass(&pass(v, true), false)
 }
 
+/// Render the pages and print the comparison table.
 fn main() {
     let png_dir = std::env::args().nth(1).map(PathBuf::from);
     let pack = PathBuf::from("out/pack_all");
