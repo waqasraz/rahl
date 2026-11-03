@@ -1108,9 +1108,9 @@ impl App {
         y += ph + 4 + 14 + 14;
         // Two ladders: the gray on the left of each rung, dither of `pct`
         // ink on the right. The number where the halves look the same is
-        // the gray's ink.
+        // the gray's ink. Ranges cover the X4 Pro's measured 81 / 93 %.
         let col_w = (w - 12) / 2;
-        for (col, (cov, name, first)) in [(RAW_LIGHT, "light", 15u32), (RAW_DARK, "dark", 45)].into_iter().enumerate() {
+        for (col, (cov, name, first)) in [(RAW_LIGHT, "light", 40u32), (RAW_DARK, "dark", 55)].into_iter().enumerate() {
             let x0 = left + col as i32 * (col_w + 12);
             uifont::draw_text(canvas, name, x0, y, 2, 255);
             let label_w = 34;

@@ -167,7 +167,8 @@ The screen is drawn in exact tones, with no curve and no diffusion
 
 - four large patches, white / light / dark / black, to photograph;
 - two ladders, each rung the gray on the left and black-and-white Bayer
-  dither of a known ink % on the right (light 15–60, dark 45–90).
+  dither of a known ink % on the right (light 40–85, dark 55–100; first
+  15–60 and 45–90, which the X4 Pro's grays turned out to lie beyond).
 
 Either reading works:
 
