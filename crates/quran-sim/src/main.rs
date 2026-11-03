@@ -240,18 +240,17 @@ impl Sim {
         let ink = self.app.state.settings.ink;
         let curve = self.curve.with_ink(ink);
         self.last_base = None;
-        let lum = if self.app.state.settings.onebit {
+        let lum = if self.app.raw_tones() {
+            // The gray test is drawn in exact tones, as the X4 shows it.
+            tones_to_lum(&raw_planes(&self.canvas).tones(), &self.levels)
+        } else if self.app.state.settings.onebit {
             to_1bit(&self.canvas, &curve, self.threshold)
         } else if self.preview == Preview::Ideal {
             to_gray(&self.canvas, &curve, 16)
         } else {
             // Go through the real panel buffers so the preview shows exactly
             // what the device would receive.
-            let planes = if self.app.raw_tones() {
-                raw_planes(&self.canvas)
-            } else {
-                planes_by(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands, &self.levels, self.method)
-            };
+            let planes = planes_by(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands, &self.levels, self.method);
             let base = planes.base_lum();
             if self.preview == Preview::X4Base {
                 base
@@ -482,6 +481,7 @@ fn main() -> Result<()> {
     sim.app.wifi = wifi;
     sim.app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
     sim.app.caps.wifi = true;
+    sim.app.caps.gray_test = cli.gray_test;
     sim.app.caps.clock = true;
     sim.app.battery = Some(82);
     if cli.kobo {

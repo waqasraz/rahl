@@ -158,7 +158,7 @@ start as an evenly spaced guess; measuring them sharpens the diffusion.
 
 ## Measuring the two grays (2026-11-03)
 
-`gray_light` / `gray_dark` in `midad.cfg` (ink %, defaults 33 / 67) set the
+`gray_light` / `gray_dark` in `midad.cfg` (ink %, defaults 81 / 93 since the measurement below; 33 / 67 before) set the
 levels the diffusion rounds against (`quran_core::output::GrayLevels`; the
 simulator takes `--gray-light` / `--gray-dark`). To measure them, put
 `gray_test=1` in `midad.cfg`: Settings then ends with a **Gray test** row.
@@ -220,14 +220,16 @@ lighter than the text (`CHROME_INK`) and anything drawn outside the cache
 keep their weight.
 
 Measured on eight pages (`cargo run --release -p quran-sim --example
-bold_weight`), X4 tones at the evenly spaced levels (before the panel was
-measured), against Normal:
+bold_weight`), X4 tones, against Normal. The example rounds against
+`GrayLevels::default()`; the first columns are from before the panel was
+measured (evenly spaced 33 / 67 %), the last are what it prints now (81 /
+93 %):
 
-| | ink shown | narrow gaps filled |
-|---|---|---|
-| dark | 130 % | 0.4 % |
-| old bold | 247 % | 79 % |
-| new bold | 205 % | 10 % |
+| | ink, 33/67 | gaps filled, 33/67 | ink, 81/93 | gaps filled, 81/93 |
+|---|---|---|---|---|
+| dark | 130 % | 0.4 % | 130 % | 0.0 % |
+| old bold | 247 % | 79 % | 247 % | 76 % |
+| new bold | 205 % | 10 % | 205 % | 0.7 % |
 
 ## Subpixel glyph placement (2026-11-03)
 

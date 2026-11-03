@@ -482,7 +482,8 @@ impl Reader {
             clock: caps & CAP_CLOCK != 0,
             stock_slot: caps & CAP_STOCK_SLOT != 0,
             buttons_only: caps & CAP_TOUCH == 0,
-            gray_test: cfg.get_u32("gray_test", 0) == 1,
+            // Only where the panel can show the grays it measures.
+            gray_test: cfg.get_u32("gray_test", 0) == 1 && caps & CAP_GRAY != 0,
         };
         app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
         app.wifi = read_whole(&format!("{BASE_DIR}/wifi.txt"), 4096)
