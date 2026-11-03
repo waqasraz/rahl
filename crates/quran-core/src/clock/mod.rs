@@ -103,11 +103,31 @@ pub struct Insets {
 }
 
 /// Ink levels of the face, chosen to land on the X4's tones.
-const BLACK: u8 = 255;
+pub(crate) const BLACK: u8 = 255;
 /// Dark gray: the English labels and fine lines.
-const DARK: u8 = 170;
+pub(crate) const DARK: u8 = 170;
 /// Light gray: the bands behind the ornaments.
-const LIGHT: u8 = 70;
+pub(crate) const LIGHT: u8 = 70;
+
+/// The visible part of a screen and the size factor ornaments are drawn
+/// at: what the border, the star lattice and the dividers need (shared by
+/// the clock and the reading-progress screen).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Area {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Size factor against the X4's visible area.
+    pub s: f32,
+}
+
+impl Area {
+    /// A length on the X4 → pixels here.
+    pub fn px(&self, v: f32) -> f32 {
+        v * self.s
+    }
+}
 
 /// Where everything goes for one screen size. Positions are in pixels;
 /// sizes scale with the visible area so the X4 (480×800 behind a bezel)
@@ -161,6 +181,10 @@ impl Layout {
     fn arch(&self) -> (f32, f32, f32) {
         (self.px(178.0).min(self.vw / 2.0 - self.px(46.0)), self.y(ARCH_SPRING), self.y(ARCH_BASE))
     }
+
+    fn area(&self) -> Area {
+        Area { x: self.vx, y: self.vy, w: self.vw, h: self.vh, s: self.s }
+    }
 }
 
 // Vertical positions on the X4's visible area (see Layout::y).
@@ -182,23 +206,27 @@ const FOOTER_BASE: f32 = 744.0;
 const ARCH_RIM: f32 = 12.0;
 
 /// Text drawing over the assets.
-struct Pen<'a> {
-    a: &'a Assets<'a>,
+pub(crate) struct Pen<'a> {
+    pub a: &'a Assets<'a>,
     r: Rasterizer,
 }
 
 impl<'a> Pen<'a> {
-    fn run(&self, key: &str) -> Option<Run<'a>> {
+    pub fn new(a: &'a Assets<'a>) -> Self {
+        Pen { a, r: Rasterizer::new(1, 1) }
+    }
+
+    pub fn run(&self, key: &str) -> Option<Run<'a>> {
         self.a.string(key)
     }
 
     /// Runs named by `keys`, skipping any the assets lack.
-    fn runs(&self, keys: &[&str]) -> Vec<Run<'a>> {
+    pub fn runs(&self, keys: &[&str]) -> Vec<Run<'a>> {
         keys.iter().filter_map(|k| self.run(k)).collect()
     }
 
     /// Digits of `n` (at least `min` of them) from the `prefix.N` strings.
-    fn number(&self, prefix: &str, n: u32, min: usize) -> Vec<Run<'a>> {
+    pub fn number(&self, prefix: &str, n: u32, min: usize) -> Vec<Run<'a>> {
         let mut digits: Vec<u8> = Vec::new();
         let mut v = n;
         loop {
@@ -222,7 +250,8 @@ impl<'a> Pen<'a> {
             .collect()
     }
 
-    fn width(&self, runs: &[Run<'_>], gap: f32) -> f32 {
+    /// Width of `runs` in ems, with `gap` ems between them.
+    pub fn width(&self, runs: &[Run<'_>], gap: f32) -> f32 {
         let upem = self.a.units_per_em();
         let total: i32 = runs.iter().map(|r| r.advance).sum();
         total as f32 / upem + gap * runs.len().saturating_sub(1) as f32
@@ -231,7 +260,7 @@ impl<'a> Pen<'a> {
     /// Draw `runs` in visual order, centred on `cx`, `em` px per em, with
     /// `gap` ems between runs. Returns the left and right edges.
     #[allow(clippy::too_many_arguments)]
-    fn centred(&mut self, canvas: &mut Canvas, runs: &[Run<'_>], em: f32, gap: f32, cx: f32, baseline: f32, ink: u8) -> (f32, f32) {
+    pub fn centred(&mut self, canvas: &mut Canvas, runs: &[Run<'_>], em: f32, gap: f32, cx: f32, baseline: f32, ink: u8) -> (f32, f32) {
         let w = self.width(runs, gap) * em;
         let mut x = cx - w / 2.0;
         let left = x;
@@ -245,7 +274,7 @@ impl<'a> Pen<'a> {
 
     /// Draw `runs` starting at `x` (left edge).
     #[allow(clippy::too_many_arguments)]
-    fn left(&mut self, canvas: &mut Canvas, runs: &[Run<'_>], em: f32, gap: f32, x: f32, baseline: f32, ink: u8) -> f32 {
+    pub fn left(&mut self, canvas: &mut Canvas, runs: &[Run<'_>], em: f32, gap: f32, x: f32, baseline: f32, ink: u8) -> f32 {
         let upem = self.a.units_per_em();
         let mut x = x;
         for run in runs {
@@ -273,7 +302,7 @@ fn shown_hour(f: &Face) -> u8 {
 pub fn draw_time(canvas: &mut Canvas, a: &Assets<'_>, f: &Face, l: &Layout) {
     let t = l.time;
     canvas.fill_rect(t.x, t.y, t.w, t.h, 0);
-    let mut pen = Pen { a, r: Rasterizer::new(1, 1) };
+    let mut pen = Pen::new(a);
     let digits = if f.arabic_digits { "bigar" } else { "big" };
     let mut runs = pen.number(digits, shown_hour(f) as u32, if f.h24 { 2 } else { 1 });
     runs.extend(pen.run("big.colon"));
@@ -300,9 +329,9 @@ pub fn draw_time(canvas: &mut Canvas, a: &Assets<'_>, f: &Face, l: &Layout) {
 
 /// Draw the whole face onto a cleared canvas of the layout's size.
 pub fn draw(canvas: &mut Canvas, a: &Assets<'_>, f: &Face, l: &Layout) {
-    border(canvas, l);
+    border(canvas, &l.area());
     arch(canvas, l);
-    let mut pen = Pen { a, r: Rasterizer::new(1, 1) };
+    let mut pen = Pen::new(a);
     let wd = f.weekday.min(6);
     let key = |p: &str, n: u32| {
         let mut k = alloc::string::String::from(p);
@@ -325,7 +354,7 @@ pub fn draw(canvas: &mut Canvas, a: &Assets<'_>, f: &Face, l: &Layout) {
 
     // Below the arch: a divider, the Hijri date in Arabic and English, the
     // Gregorian date.
-    divider(canvas, l, l.y(DIVIDER), l.px(120.0));
+    divider(canvas, &l.area(), l.cx, l.y(DIVIDER), l.px(120.0));
     let mut hijri_ar: Vec<Run<'_>> = Vec::new();
     hijri_ar.extend(pen.runs(&["ah.ar"]));
     hijri_ar.extend(pen.number("numar", f.hijri_year as u32, 1));
@@ -380,7 +409,7 @@ fn groups(runs: &[Run<'_>], year: u32, day: u32) -> Vec<usize> {
 /// Draw runs centred, with `gaps[i]` ems between group i and group i+1 and
 /// no space inside a group.
 #[allow(clippy::too_many_arguments)]
-fn draw_spaced(pen: &mut Pen<'_>, canvas: &mut Canvas, runs: &[Run<'_>], groups: &[usize], gaps: &[f32], em: f32, cx: f32, baseline: f32, ink: u8) {
+pub(crate) fn draw_spaced(pen: &mut Pen<'_>, canvas: &mut Canvas, runs: &[Run<'_>], groups: &[usize], gaps: &[f32], em: f32, cx: f32, baseline: f32, ink: u8) {
     if groups.iter().sum::<usize>() != runs.len() {
         // Some string is missing from the assets: draw what there is.
         pen.centred(canvas, runs, em, 0.25, cx, baseline, ink);
@@ -499,7 +528,10 @@ fn arch(canvas: &mut Canvas, l: &Layout) {
     let rim = l.px(ARCH_RIM);
     let rule = l.px(2.4);
     let thin = l.px(1.2);
-    spandrels(canvas, l, base);
+    // The wall round the arch, from the border down to the plinth (the
+    // arch, drawn next, covers the middle).
+    let (bx0, by0, bx1, _) = border_inner(&l.area());
+    lattice(canvas, &l.area(), (bx0, by0, bx1, base), l.cx);
     // Insetting the springing line too keeps the band an even width round
     // the curve (the arcs shrink about their own centres).
     arch_path(l.cx, a, spring, base).fill(canvas, BLACK, Mode::Over);
@@ -521,23 +553,22 @@ fn arch(canvas: &mut Canvas, l: &Layout) {
     Path::rect(l.cx - w2, base + rule + l.px(2.0), 2.0 * w2, thin).fill(canvas, BLACK, Mode::Over);
 }
 
-/// A light lattice of eight-pointed stars and small squares on the wall
-/// round the arch, from the border down to the plinth (the arch, drawn
-/// next, covers the middle).
-fn spandrels(canvas: &mut Canvas, l: &Layout, bottom: f32) {
-    let (bx0, by0, bx1, _) = border_inner(l);
+/// A light lattice of eight-pointed stars and small squares filling the box
+/// (`x0`, `y0`, `x1`, `y1`), its columns centred on `cx` so the two sides
+/// of an axis match.
+pub(crate) fn lattice(canvas: &mut Canvas, a: &Area, (bx0, by0, bx1, bottom): (f32, f32, f32, f32), cx: f32) {
     let (x0, y0) = (bx0 as i32, by0 as i32);
     let (w, h) = ((bx1 - bx0) as i32, (bottom - by0) as i32);
     if w <= 0 || h <= 0 {
         return;
     }
     let mut tile = Canvas::new(w as usize, h as usize);
-    let d = l.px(26.0);
+    let d = a.px(26.0);
     let r = d * 0.36;
     let cols = (w as f32 / d) as i32 + 2;
     let rows = (h as f32 / d) as i32 + 2;
     // Centre the lattice on the axis so both spandrels match.
-    let ox = (l.cx - bx0) - libm::floorf((l.cx - bx0) / d) * d;
+    let ox = (cx - bx0) - libm::floorf((cx - bx0) / d) * d;
     for j in -1..rows {
         for i in -1..cols {
             let (x, y) = (ox + i as f32 * d, j as f32 * d);
@@ -562,38 +593,39 @@ fn spandrels(canvas: &mut Canvas, l: &Layout, bottom: f32) {
     }
 }
 
-/// Two short rules with an eight-pointed star between them.
-fn divider(canvas: &mut Canvas, l: &Layout, y: f32, half: f32) {
-    let r = l.px(7.0);
-    let gap = r + l.px(6.0);
-    let t = l.px(1.2);
-    Path::rect(l.cx - half, y - t / 2.0, half - gap, t).fill(canvas, DARK, Mode::Over);
-    Path::rect(l.cx + gap, y - t / 2.0, half - gap, t).fill(canvas, DARK, Mode::Over);
-    vector::star8(l.cx, y, r, 0.0).fill(canvas, BLACK, Mode::Over);
-    vector::star8(l.cx, y, r * 0.45, core::f32::consts::PI / 8.0).fill(canvas, 0, Mode::Over);
+/// Two short rules with an eight-pointed star between them, centred on
+/// (`cx`, `y`).
+pub(crate) fn divider(canvas: &mut Canvas, a: &Area, cx: f32, y: f32, half: f32) {
+    let r = a.px(7.0);
+    let gap = r + a.px(6.0);
+    let t = a.px(1.2);
+    Path::rect(cx - half, y - t / 2.0, half - gap, t).fill(canvas, DARK, Mode::Over);
+    Path::rect(cx + gap, y - t / 2.0, half - gap, t).fill(canvas, DARK, Mode::Over);
+    vector::star8(cx, y, r, 0.0).fill(canvas, BLACK, Mode::Over);
+    vector::star8(cx, y, r * 0.45, core::f32::consts::PI / 8.0).fill(canvas, 0, Mode::Over);
     for side in [-1.0f32, 1.0] {
-        Path::circle(l.cx + side * (half + l.px(5.0)), y, l.px(2.0)).fill(canvas, DARK, Mode::Over);
+        Path::circle(cx + side * (half + a.px(5.0)), y, a.px(2.0)).fill(canvas, DARK, Mode::Over);
     }
 }
 
 /// Outer margin, band width and rule widths of the border.
-fn border_parts(l: &Layout) -> (f32, f32, f32, f32) {
-    (l.px(10.0), l.px(18.0), l.px(2.4), l.px(1.2))
+fn border_parts(a: &Area) -> (f32, f32, f32, f32) {
+    (a.px(10.0), a.px(18.0), a.px(2.4), a.px(1.2))
 }
 
 /// The paper inside the border: (x0, y0, x1, y1).
-fn border_inner(l: &Layout) -> (f32, f32, f32, f32) {
-    let (m, band, rule, thin) = border_parts(l);
+pub(crate) fn border_inner(a: &Area) -> (f32, f32, f32, f32) {
+    let (m, band, rule, thin) = border_parts(a);
     let o = m + rule + band + thin;
-    (l.vx + o, l.vy + o, l.vx + l.vw - o, l.vy + l.vh - o)
+    (a.x + o, a.y + o, a.x + a.w - o, a.y + a.h - o)
 }
 
 /// The border: a black rule, a light band carrying a chain of white
 /// eight-pointed stars, a thin rule; a star rosette in each corner.
-fn border(canvas: &mut Canvas, l: &Layout) {
+pub(crate) fn border(canvas: &mut Canvas, l: &Area) {
     let (m, band, rule, thin) = border_parts(l);
-    let (x0, y0) = (l.vx + m, l.vy + m);
-    let (w, h) = (l.vw - 2.0 * m, l.vh - 2.0 * m);
+    let (x0, y0) = (l.x + m, l.y + m);
+    let (w, h) = (l.w - 2.0 * m, l.h - 2.0 * m);
     Path::rect(x0, y0, w, h).fill(canvas, BLACK, Mode::Over);
     Path::rect(x0 + rule, y0 + rule, w - 2.0 * rule, h - 2.0 * rule).fill(canvas, LIGHT, Mode::Over);
     let inner = rule + band;

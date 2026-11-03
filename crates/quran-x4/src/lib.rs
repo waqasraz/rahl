@@ -797,16 +797,20 @@ impl Reader {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
         };
+        let in_view = self.app.full_view();
         let action = self.app.handle_page(ev, &idx, pd.as_ref());
         self.skip_missing(before, third);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
+        // A full-screen view (the progress after a khatam's last page) comes
+        // up clean, as the page does after a menu.
+        let to_view = !in_view && self.app.full_view();
         match action {
             Action::None => None,
-            Action::Redraw { full } => Some(full || to_reading),
+            Action::Redraw { full } => Some(full || to_reading || to_view),
             Action::Save => {
                 self.dirty = true;
                 self.save_state();
-                Some(to_reading || (self.app.page() != before && self.app.turns_since_full == 0))
+                Some(to_reading || to_view || (self.app.page() != before && self.app.turns_since_full == 0))
             }
         }
     }

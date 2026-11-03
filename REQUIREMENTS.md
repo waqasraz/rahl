@@ -64,7 +64,9 @@ No accounts, analytics or extras; the network is used only to set the clock and 
   full-refresh interval, page-turn direction.
 - Deep sleep after inactivity; wake on button; current page stays on screen while asleep.
 
-- Sleep screen: a hadith or a clock (local time, Hijri and Gregorian dates).
+- Sleep screen: a hadith, a clock (local time, Hijri and Gregorian dates) or
+  reading progress (the khatam, its finishing date at the reader's pace,
+  the last seven days and the streak; review reading kept apart).
 - Wi-Fi only on demand, for two things: setting the clock and signed
   over-the-air firmware updates published by CI (docs/ota.md).
 

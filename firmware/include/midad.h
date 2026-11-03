@@ -130,6 +130,7 @@ int midad_hash_ok(midad_reader* r);
 uint32_t midad_version(char* out, size_t cap);  // returns the build number
 int64_t midad_time_floor(void);
 // Sleep screen: kind (0 gray, 1 B/W) | 4 when it is the clock; -1 = none.
+// The reading progress is drawn once (no 4: nothing to wake for).
 int midad_sleep_screen(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
 // The clock without the reader (deep-sleep wakes): settings blob for RTC
 // memory, the whole face, or the two B/W frames of a minute change.
