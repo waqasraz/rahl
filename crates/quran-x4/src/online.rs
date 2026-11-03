@@ -441,7 +441,8 @@ pub extern "C" fn midad_time_floor() -> i64 {
 /// Render the sleep screen like `midad_render`. Returns the frame kind
 /// (0 gray, 1 B/W) plus 4 when it is the clock (the firmware then wakes
 /// each minute to move it on), or -1 when there is nothing to show (no
-/// clock and no hadith cards: leave the page up).
+/// clock and no hadith cards: leave the page up). The reading progress is
+/// drawn once: nothing on it changes until the reader reads again.
 ///
 /// # Safety
 /// As `midad_render`.
@@ -450,6 +451,18 @@ pub unsafe extern "C" fn midad_sleep_screen(r: *mut Reader, base: *mut u8, lsb: 
     let Some(reader) = r.as_mut() else { return -1 };
     if base.is_null() {
         return -1;
+    }
+    if reader.app.sleep_progress() {
+        if let Ok(idx) = quran_pack::PackIndex::parse(&reader.idx_bytes) {
+            let t = millis();
+            reader.frames.clear();
+            let mut c = Canvas::new(reader.width, reader.height);
+            if reader.app.draw_sleep_progress(&idx, &mut c) {
+                let frame = if reader.gray { Frame::Gray(quran_core::progress::face::planes(&c)) } else { bw_frame(&c) };
+                log(&alloc::format!("sleep progress drawn in {} ms", millis().wrapping_sub(t)));
+                return emit(&frame, Rotation::from_code(rotation), base, lsb, msb);
+            }
+        }
     }
     if reader.app.sleep_clock() {
         if let (Some(a), Some(now)) = (clock::assets::embedded(), reader.app.now) {

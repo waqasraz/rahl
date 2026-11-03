@@ -70,6 +70,18 @@ const DHIKR: [(&str, &str); 7] = [
     ("لَا حَوْلَ وَلَا قُوَّةَ إِلَّا بِاللَّهِ", "There is no might nor power except with Allah"),
 ];
 
+/// Weekdays for the reading-progress screen's dates ("Friday 18 December").
+const DAYS_TITLE: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// The reading-progress screen's hadith: Sahih al-Bukhari 6464 (ʿAʾishah),
+/// the clause «وَأَنَّ أَحَبَّ الأَعْمَالِ أَدْوَمُهَا إِلَى اللَّهِ، وَإِنْ قَلَّ»
+/// on its own (so أَحَبُّ, not أَحَبَّ after أَنَّ), with the English of the
+/// translation the hadith cards use (data/hadith/eng-bukhari.json), on two
+/// lines.
+const HADITH_AR: &str = "أَحَبُّ الأَعْمَالِ أَدْوَمُهَا إِلَى اللَّهِ وَإِنْ قَلَّ";
+const HADITH_EN: [&str; 2] = ["“The most beloved deed to Allah is the most regular", "and constant, even if it were little.”"];
+const HADITH_SRC: &str = "Ṣaḥīḥ al-Bukhārī 6464";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
     Ltr,
@@ -124,6 +136,19 @@ fn specs() -> Vec<Spec> {
     v.push(spec("pct", REGULAR, "%", Dir::Ltr, 0));
     v.push(spec("page", REGULAR, "Page", Dir::Ltr, 0));
     v.push(spec("juz", REGULAR, "Juz", Dir::Ltr, 0));
+    // The reading-progress screen (quran_core::progress::face), after the
+    // clock's strings so their glyphs keep their places in the file.
+    for (i, day) in DAYS_TITLE.iter().enumerate() {
+        v.push(spec(format!("wd.en.{i}"), REGULAR, *day, Dir::Ltr, 0));
+    }
+    v.push(spec("big.pct", BOLD, "%", Dir::Ltr, 0));
+    v.push(spec("kh.ar", RUQAA, "الختمة", Dir::Rtl, 0));
+    v.push(spec("kh.done.ar", RUQAA, "تقبّل الله", Dir::Rtl, 0));
+    v.push(spec("kh.read.ar", RUQAA, "اقرأ", Dir::Rtl, 0));
+    v.push(spec("hd.ar", REGULAR, HADITH_AR, Dir::Rtl, 0));
+    v.push(spec("hd.en.1", REGULAR, HADITH_EN[0], Dir::Ltr, 0));
+    v.push(spec("hd.en.2", REGULAR, HADITH_EN[1], Dir::Ltr, 0));
+    v.push(spec("hd.src", REGULAR, HADITH_SRC, Dir::Ltr, 0));
     v
 }
 

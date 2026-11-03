@@ -32,9 +32,35 @@ fn face(_zoom: u32) -> Face<'static> {
 /// Pixels per font unit, and the baseline offset from the box top.
 fn metrics(face: &Face<'_>, zoom: u32) -> (f32, i32) {
     let box_h = 7.0 * zoom.max(1) as f32;
+    (scale_px(face, box_h), box_h as i32)
+}
+
+/// Pixels per font unit for a `size`-pixel box.
+fn scale_px(face: &Face<'_>, size: f32) -> f32 {
     let cap = face.capital_height().unwrap_or(1490) as f32;
-    let scale = box_h * CAP_SHARE / cap;
-    (scale, box_h as i32)
+    size * CAP_SHARE / cap
+}
+
+/// Width in pixels of `text` in a box `size` pixels tall (any size, where
+/// [`text_width`] takes whole zoom steps of 7 px).
+pub fn text_width_px(text: &str, size: f32) -> f32 {
+    let f = face(0);
+    let scale = scale_px(&f, size);
+    text.chars().map(|c| advance(&f, c, scale)).sum()
+}
+
+/// [`draw_text`] in a box `size` pixels tall, at a fractional position.
+pub fn draw_text_px(canvas: &mut Canvas, text: &str, x: f32, y: f32, size: f32, cov: u8) {
+    let f = face(0);
+    let scale = scale_px(&f, size);
+    let baseline = y + size;
+    let mut r = Rasterizer::new(1, 1);
+    let mut pen = x;
+    for ch in text.chars() {
+        let g = f.glyph_index(ch).unwrap_or(GlyphId(0));
+        draw_glyph(canvas, &mut r, &f, g, scale, pen, baseline, cov);
+        pen += f.glyph_hor_advance(g).unwrap_or(0) as f32 * scale;
+    }
 }
 
 /// Horizontal advance of `ch` in pixels (missing characters use .notdef).
