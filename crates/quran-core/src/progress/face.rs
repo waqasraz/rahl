@@ -42,6 +42,9 @@ pub struct Facts {
     pub hijri_adjust: i8,
     /// Congratulate on the khatam just completed, whatever began since.
     pub celebrate: bool,
+    /// Shown in the app as it happens, so "today" is today. The sleep
+    /// screen names the day instead: it stays up into the next.
+    pub live: bool,
 }
 
 /// What the medallion holds.
@@ -150,9 +153,9 @@ fn spots(l: &Layout) -> Spots {
             band: (ix0, iy0, ix1, plinth),
             med: ((ix0 + ix1) / 2.0, (iy0 + plinth) / 2.0, r),
             col: (ix0 + l.px(22.0), ix1 - l.px(22.0)),
-            place: l.y(320.0),
-            juz: l.y(344.0),
-            div1: l.y(396.0),
+            place: l.y(316.0),
+            juz: l.y(346.0),
+            div1: l.y(402.0),
             date: l.y(466.0),
             div2: l.y(512.0),
             chart: l.y(608.0),
@@ -304,8 +307,9 @@ fn sector(cx: f32, cy: f32, ri: f32, ro: f32, t0: f32, t1: f32, g0: f32, g1: f32
     p
 }
 
-/// The khatam's place and the current juz as a bar; after a khatam, how
-/// long it took; with none, how to begin one.
+/// The khatam's place and the current juz as a bar, beside the day's goal
+/// when there is one; after a khatam, how long it took; with none, how to
+/// begin one.
 fn place(canvas: &mut Canvas, l: &Layout, sp: &Spots, f: &Facts, hero: Hero) {
     let (x0, x1) = sp.col;
     let cx = (x0 + x1) / 2.0;
@@ -326,8 +330,27 @@ fn place(canvas: &mut Canvas, l: &Layout, sp: &Spots, f: &Facts, hero: Hero) {
             let j = juz_of(k.next, &f.juz);
             let (_, last) = juz_pages(j, &f.juz);
             let left = (last + 1).saturating_sub(k.next).max(1);
-            centred(canvas, &format!("{} to finish Juz {j}", pages(left as u32)), cx, sp.juz, label, BLACK);
-            bar(canvas, l, x0 + l.px(26.0), x1 - l.px(26.0), sp.juz + label + l.px(9.0), juz_read(k, j, &f.juz));
+            match (s.goal as u32, s.khatam_today(), s.today) {
+                (goal, Some(done), Some(today)) if goal > 0 => {
+                    // Two bars side by side: the day's goal, the juz.
+                    let gap = l.px(26.0);
+                    let w = (x1 - x0 - gap) / 2.0;
+                    let day = if f.live {
+                        String::from("TODAY'S GOAL")
+                    } else {
+                        let wd = crate::time::weekday_from_days(today as i64) as usize;
+                        format!("{}'S GOAL", crate::time::WEEKDAYS_EN[wd].to_uppercase())
+                    };
+                    let value = if done >= goal { format!("Done, {}", pages(done)) } else { format!("{done} of {goal} pages") };
+                    column(canvas, l, x0, w, sp.juz, &day, &value, done as f32 / goal as f32);
+                    let juz = format!("JUZ {j}");
+                    column(canvas, l, x0 + w + gap, w, sp.juz, &juz, &format!("{} to go", pages(left as u32)), juz_read(k, j, &f.juz));
+                }
+                _ => {
+                    centred(canvas, &format!("{} to finish Juz {j}", pages(left as u32)), cx, sp.juz, label, BLACK);
+                    bar(canvas, l, x0 + l.px(26.0), x1 - l.px(26.0), sp.juz + label + l.px(9.0), juz_read(k, j, &f.juz));
+                }
+            }
         }
         Hero::Done => {
             let n = s.completed.max(1) as u32;
@@ -344,6 +367,17 @@ fn place(canvas: &mut Canvas, l: &Layout, sp: &Spots, f: &Facts, hero: Hero) {
             centred(canvas, "your khatam and its pace will show here", cx, sp.place + small * 1.5, small, DARK);
         }
     }
+}
+
+/// A bar with its heading over it, in a column `w` wide from `x`: a small
+/// title, the value, the bar.
+#[allow(clippy::too_many_arguments)]
+fn column(canvas: &mut Canvas, l: &Layout, x: f32, w: f32, top: f32, title: &str, value: &str, done: f32) {
+    let cx = x + w / 2.0;
+    let (t, v) = (l.px(10.5), l.px(14.5));
+    centred(canvas, &fit(title, t, w), cx, top - l.px(2.0), t, DARK);
+    centred(canvas, &fit(value, v, w), cx, top + l.px(12.0), v, BLACK);
+    bar(canvas, l, x + l.px(4.0), x + w - l.px(4.0), top + l.px(12.0) + v + l.px(7.0), done);
 }
 
 /// A progress bar: a hollow track with round ends, black as far as `done`.
@@ -381,20 +415,23 @@ fn projection(canvas: &mut Canvas, pen: &mut Pen<'_>, l: &Layout, sp: &Spots, f:
         }
         return;
     };
+    // The daily goal, when there is one, is the pace the date is set by.
+    let goal = (s.goal > 0).then_some(s.goal as f32);
     let (lead, finish) = match hero {
-        Hero::Khatam(k) => match s.pace {
-            Some(p) => (format!("At {} you will finish on", per_day(p)), s.finish(p, k.left())),
-            None => {
+        Hero::Khatam(k) => match (goal, s.pace) {
+            (Some(g), _) => (format!("Keeping {} you will finish on", per_day(g)), s.finish(g, k.left())),
+            (None, Some(p)) => (format!("At {} you will finish on", per_day(p)), s.finish(p, k.left())),
+            (None, None) => {
                 let p = suggest(k.left()) as f32;
                 (format!("Read {} and you will finish on", per_day(p)), s.finish(p, k.left()))
             }
         },
         Hero::Done => {
-            let p = s.pace_all.unwrap_or(5.0);
+            let p = goal.or(s.pace_all).unwrap_or(5.0);
             (format!("At {} your next khatam ends on", per_day(p)), s.finish_new(p))
         }
         Hero::Begin => {
-            let p = s.pace_all.unwrap_or(5.0);
+            let p = goal.or(s.pace_all).unwrap_or(5.0);
             (format!("Begin today and at {} finish on", per_day(p)), s.finish_new(p))
         }
     };
@@ -470,12 +507,16 @@ fn habit(canvas: &mut Canvas, pen: &mut Pen<'_>, l: &Layout, sp: &Spots, f: &Fac
             centred(canvas, "A PAGE A DAY", lx, num_base + l.px(6.0), label, DARK);
         }
     }
-    chart(canvas, l, x0 + left_w + l.px(8.0), x1, base, &s.week);
+    chart(canvas, l, x0 + left_w + l.px(8.0), x1, base, &s.week, if s.khatam.is_some() { s.goal } else { 0 });
 
     let (k, o) = s.week_pages();
+    // With a goal, the days it was met; the khatam's pages and review apart.
+    let met = s.week.iter().filter(|d| s.goal > 0 && d.khatam >= s.goal).count();
     let line = match (k + o, s.khatam.is_some() && k > 0, o) {
         (0, _, _) if s.total > 0 => format!("{} read in all", pages(s.total)),
         (0, _, _) => String::from("Every page you read shows here"),
+        (_, true, o) if s.goal > 0 && o > 0 => format!("Goal met {met} of 7 days; {k} khatam, {o} review"),
+        (_, true, _) if s.goal > 0 => format!("Goal met {met} of 7 days; {} of your khatam", pages(k)),
         (n, true, 0) => format!("{} of your khatam in 7 days", pages(n)),
         (n, true, o) => format!("{} in 7 days: {k} khatam, {o} review", pages(n)),
         (n, false, _) => format!("{} read in 7 days", pages(n)),
@@ -493,8 +534,11 @@ fn stat(canvas: &mut Canvas, pen: &mut Pen<'_>, l: &Layout, n: u32, label: &str,
 /// Pages read on each of the last seven days, today on the right: the
 /// khatam's pages black at the foot of each bar, others hollow above them
 /// (all black in a week without khatam pages: nothing to tell apart); the
-/// count over the bar and the weekday under it (today's in black).
-fn chart(canvas: &mut Canvas, l: &Layout, x0: f32, x1: f32, base: f32, week: &[crate::progress::DayCount]) {
+/// count over the bar and the weekday under it (today's in black). A
+/// dashed line marks the daily `goal` (khatam pages; 0: none), which a
+/// day's black reaches when it was met.
+#[allow(clippy::too_many_arguments)]
+fn chart(canvas: &mut Canvas, l: &Layout, x0: f32, x1: f32, base: f32, week: &[crate::progress::DayCount], goal: u16) {
     if week.is_empty() {
         return;
     }
@@ -503,10 +547,20 @@ fn chart(canvas: &mut Canvas, l: &Layout, x0: f32, x1: f32, base: f32, week: &[c
     let cw = (x1 - x0) / n;
     let bw = (cw * 0.48).min(l.px(26.0));
     let hmax = l.px(52.0);
-    let top = week.iter().map(|d| d.pages()).max().unwrap_or(0).max(5) as f32;
+    let top = week.iter().map(|d| d.pages()).max().unwrap_or(0).max(goal as u32).max(5) as f32;
     let (label, letter) = (l.px(10.5), l.px(11.0));
     let rule = l.px(1.2);
     Path::rect(x0, base, x1 - x0, rule).fill(canvas, DARK, Mode::Over);
+    if goal > 0 {
+        // Under the bars: it shows between them.
+        let y = base - goal as f32 / top * hmax;
+        let (dash, space) = (l.px(5.0), l.px(3.5));
+        let mut x = x0;
+        while x < x1 {
+            Path::rect(x, y - rule / 2.0, dash.min(x1 - x), rule).fill(canvas, DARK, Mode::Over);
+            x += dash + space;
+        }
+    }
     for (i, d) in week.iter().enumerate() {
         let cx = x0 + cw * (i as f32 + 0.5);
         let bx = cx - bw / 2.0;
@@ -534,7 +588,11 @@ fn chart(canvas: &mut Canvas, l: &Layout, x0: f32, x1: f32, base: f32, week: &[c
             }
         }
         if d.pages() > 0 {
-            centred(canvas, &format!("{}", d.pages()), cx, base - hk - ho - label - l.px(5.0), label, DARK);
+            // On paper: the goal's dashes stop short of the count.
+            let n = format!("{}", d.pages());
+            let (w, y) = (uifont::text_width_px(&n, label), base - hk - ho - label - l.px(5.0));
+            Path::rect(cx - w / 2.0 - l.px(2.0), y - l.px(1.0), w + l.px(4.0), label + l.px(3.0)).fill(canvas, 0, Mode::Over);
+            centred(canvas, &n, cx, y, label, DARK);
         }
         let wd = crate::time::weekday_from_days(d.day as i64) as usize;
         let today = i + 1 == week.len();
@@ -712,7 +770,7 @@ pub(crate) fn percent(done: u16) -> u32 {
 }
 
 /// "1 page", "8 pages", "1,240 pages".
-fn pages(n: u32) -> String {
+pub(crate) fn pages(n: u32) -> String {
     if n == 1 { String::from("1 page") } else { format!("{} pages", thousands(n)) }
 }
 
@@ -767,18 +825,21 @@ mod tests {
     const D: Day = 20_395;
 
     fn facts(p: &Progress, today: Option<Day>) -> Facts {
-        Facts { summary: p.summary(today), juz: JUZ_FIRSTS, surah: Some(String::from("Al-Kahf")), hijri_adjust: 0, celebrate: false }
+        Facts { summary: p.summary(today), juz: JUZ_FIRSTS, surah: Some(String::from("Al-Kahf")), hijri_adjust: 0, celebrate: false, live: false }
     }
 
     fn states() -> Vec<(&'static str, Facts)> {
         let mut reading = Progress::default();
+        reading.start_khatam(1, Some(D));
         for d in 0..9 {
             for _ in 0..12 {
-                let next = reading.khatam.map_or(1, |k| k.next);
+                let next = reading.khatam.unwrap().next;
                 reading.read(next, Some(D + d));
             }
             reading.read(590, Some(D + d));
         }
+        let mut goal = reading.clone();
+        goal.goal = 10;
         let mut done = Progress::default();
         done.start_khatam(604, Some(D));
         done.read(604, Some(D + 2));
@@ -787,6 +848,8 @@ mod tests {
         lapsed.days.clear();
         alloc::vec![
             ("reading", facts(&reading, Some(D + 8))),
+            ("goal", facts(&goal, Some(D + 8))),
+            ("goal live", Facts { live: true, ..facts(&goal, Some(D + 9)) }),
             ("no clock", facts(&reading, None)),
             ("done", facts(&done, Some(D + 3))),
             ("fresh", facts(&fresh, Some(D))),

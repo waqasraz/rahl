@@ -1,7 +1,8 @@
 //! Reading progress in the app: counting pages as they are read, the
-//! Reading progress screen (show the progress, carry the khatam on from
-//! this page or begin a new one, choose it for the sleep screen) and the
-//! progress full screen, in the app or as the sleep screen.
+//! Reading progress screen (show the progress, set a daily goal, carry the
+//! khatam on from this page or begin a new one, choose it for the sleep
+//! screen), the daily goals with the day each would finish the khatam, and
+//! the progress full screen, in the app or as the sleep screen.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -18,6 +19,10 @@ use crate::clock::{self, Insets};
 use crate::fonts::FontSource;
 use crate::progress::face::{self, Facts};
 use crate::progress::{Day, Read, JUZ_FIRSTS};
+use crate::time;
+use crate::uifont;
+use crate::vector::{self, Mode};
+use quran_pack::PAGE_COUNT;
 
 /// Seconds a page must be on screen for a turn on from it to count it as
 /// read; a turn sooner is a flip past it (looking for a place, a page
@@ -28,10 +33,14 @@ pub const MIN_READ_S: i64 = 20;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ProgressRow {
     Show,
+    Goal,
     Here,
     New,
     Sleep,
 }
+
+/// The daily goals offered, pages of the khatam a day (0: none).
+pub(super) const GOALS: [u16; 12] = [0, 1, 2, 3, 4, 5, 7, 10, 15, 20, 30, 40];
 
 impl App {
     /// Today where the reader is (days since 1970-01-01, local time), when
@@ -93,8 +102,9 @@ impl App {
         }
     }
 
-    /// What the progress screen shows today.
-    fn progress_facts(&self, idx: &PackIndex<'_>, celebrate: bool) -> Facts {
+    /// What the progress screen shows today; `live` in the app (see
+    /// [`Facts::live`]).
+    fn progress_facts(&self, idx: &PackIndex<'_>, celebrate: bool, live: bool) -> Facts {
         let mut juz = JUZ_FIRSTS;
         for (j, first) in juz.iter_mut().enumerate() {
             if let Ok(r) = idx.juz(j as u16 + 1) {
@@ -105,7 +115,7 @@ impl App {
         }
         let p = &self.state.progress;
         let surah = p.khatam.and_then(|k| idx.surah(surah_of_page(idx, k.next)).ok()).map(|s| s.name);
-        Facts { summary: p.summary(self.today()), juz, surah, hijri_adjust: self.state.settings.hijri_adjust, celebrate }
+        Facts { summary: p.summary(self.today()), juz, surah, hijri_adjust: self.state.settings.hijri_adjust, celebrate, live }
     }
 
     /// Draw the progress as the sleep screen onto `canvas`, cleared first:
@@ -117,7 +127,7 @@ impl App {
         let c = self.cfg;
         let insets = Insets { top: c.inset_top, right: c.inset_right, bottom: c.inset_bottom, left: c.inset_left };
         let l = face::Layout::new(canvas.width as u32, canvas.height as u32, insets);
-        face::draw(canvas, &a, &l, &self.progress_facts(idx, false));
+        face::draw(canvas, &a, &l, &self.progress_facts(idx, false, false));
         true
     }
 
@@ -128,7 +138,7 @@ impl App {
         let c = self.base();
         let insets = Insets { top: c.inset_top, right: c.inset_right, bottom: c.inset_bottom, left: c.inset_left };
         let l = face::Layout::new(canvas.width as u32, canvas.height as u32, insets);
-        face::draw(canvas, &a, &l, &self.progress_facts(idx, celebrate));
+        face::draw(canvas, &a, &l, &self.progress_facts(idx, celebrate, true));
     }
 
     // ---------------------------------------------- Reading progress screen
@@ -136,7 +146,7 @@ impl App {
     fn progress_rows(&self) -> Vec<(ProgressRow, &'static str)> {
         let khatam = self.state.progress.khatam;
         let page = self.state.page;
-        let mut v = alloc::vec![(ProgressRow::Show, "Show my progress")];
+        let mut v = alloc::vec![(ProgressRow::Show, "Show my progress"), (ProgressRow::Goal, "Daily goal")];
         // Carrying on from here moves something: the khatam is elsewhere,
         // or there is none and this is not Al-Fatiha (that is a new one).
         if khatam.map_or(page > 1, |k| k.next != page) {
@@ -163,6 +173,11 @@ impl App {
                 }
                 v
             }
+            ProgressRow::Goal => match (p.goal, p.summary(self.today()).khatam_today()) {
+                (0, _) => String::from("not set"),
+                (g, Some(done)) if p.khatam.is_some() => format!("{} a day; {done} done today", pages(g)),
+                (g, _) => format!("{} a day", pages(g)),
+            },
             ProgressRow::Here => match p.khatam {
                 Some(k) => format!("move it from page {} to {page}", k.next),
                 None => format!("pick it up at page {page}"),
@@ -211,6 +226,13 @@ impl App {
                 self.screen = Screen::ProgressView { celebrate: false };
                 Action::Redraw { full: true }
             }
+            ProgressRow::Goal => {
+                let goal = self.state.progress.goal;
+                // On the goal in force, else the nearest one offered below it.
+                let at = GOALS.iter().rposition(|&g| g <= goal).unwrap_or(0);
+                self.screen = Screen::Goal { cursor: at as u8 };
+                Action::Redraw { full: false }
+            }
             ProgressRow::Here => {
                 let (title, first) = match khatam {
                     Some(k) => ("Continue your khatam here?", format!("Your khatam moves from page {} to page {page}.", k.next)),
@@ -250,7 +272,77 @@ impl App {
         self.state.progress.start_khatam(1, today);
         // Saved even when the reader is on page 1 already.
         self.jump(1);
+        self.state.progress.arrive(1, true);
         Action::Save
+    }
+
+    // ------------------------------------------------------- daily goal
+
+    fn progress_row(&self, id: ProgressRow) -> u8 {
+        self.progress_rows().iter().position(|(r, _)| *r == id).unwrap_or(0) as u8
+    }
+
+    pub(super) fn handle_goal(&mut self, ev: Event, cursor: u8) -> Action {
+        let n = GOALS.len() as u16;
+        let a = self.handle_list(ev, cursor as u16, n, |app, i| app.pick_goal(i as usize), |c| Screen::Goal { cursor: c as u8 });
+        if self.screen == Screen::Reading && a == (Action::Redraw { full: true }) {
+            // Back from the list goes to Reading progress, not the page.
+            self.screen = Screen::Progress { cursor: self.progress_row(ProgressRow::Goal) };
+            return Action::Redraw { full: false };
+        }
+        a
+    }
+
+    fn pick_goal(&mut self, i: usize) -> Action {
+        self.state.progress.goal = GOALS[i.min(GOALS.len() - 1)];
+        self.screen = Screen::Progress { cursor: self.progress_row(ProgressRow::Goal) };
+        Action::Save
+    }
+
+    /// How long the khatam would take at `goal` pages a day, and the day it
+    /// would be complete: "khatam in 61 days, Sat 2 Jan". The one in
+    /// progress from where it is; with none, one begun today.
+    fn goal_finish(&self, goal: u16) -> String {
+        if goal == 0 {
+            return String::from("the date follows your pace");
+        }
+        let p = &self.state.progress;
+        let s = p.summary(self.today());
+        let left = p.khatam.map_or(PAGE_COUNT, |k| k.left());
+        let finish = if p.khatam.is_some() { s.finish(goal as f32, left) } else { s.finish_new(goal as f32) };
+        let mut v = String::from("khatam ");
+        v.push_str(&how_long(left.div_ceil(goal) as u32));
+        if let (Some(f), Some(today)) = (finish, s.today) {
+            v.push_str(", ");
+            v.push_str(&short_date(f, today));
+        }
+        v
+    }
+
+    pub(super) fn render_goal_list(&self, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+        let mut ui = Ui::new(self, fonts, canvas, cache);
+        ui.title("Daily goal");
+        let rows = self.rows();
+        let n = GOALS.len() as u16;
+        let cursor = cursor as u16;
+        let first = cursor - cursor % rows;
+        for r in 0..rows {
+            let i = first + r;
+            if i >= n {
+                break;
+            }
+            let g = GOALS[i as usize];
+            ui.row(r, i == cursor);
+            ui.goal_row(r, &goal_label(g), &self.goal_finish(g), g == self.state.progress.goal);
+        }
+        ui.footer(first, n);
+        if n < rows {
+            let note = match self.state.progress.khatam {
+                Some(k) => format!("Your khatam has {} left. Only its pages count toward the goal; review is extra.", pages(k.left())),
+                None => String::from("With no khatam yet, these are for one begun today at Al-Fatiha."),
+            };
+            ui.notes(n, &[note.as_str()]);
+        }
     }
 
     pub(super) fn render_progress_list(&self, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
@@ -272,6 +364,68 @@ impl App {
                     "A page counts when you turn on from it after reading it.",
                 ],
             );
+        }
+    }
+}
+
+/// A goal as the list names it (the list is of pages a day).
+fn goal_label(g: u16) -> String {
+    match g {
+        0 => String::from("No goal"),
+        20 => String::from("20 pages: a juz"),
+        40 => String::from("40 pages: 2 juz"),
+        n => pages(n),
+    }
+}
+
+fn pages(n: u16) -> String {
+    face::pages(n as u32)
+}
+
+/// How long `days` days of reading are: "today" (one day's), "in 34
+/// days", "in 5 months".
+fn how_long(days: u32) -> String {
+    match days {
+        0 | 1 => String::from("today"),
+        2..=99 => format!("in {days} days"),
+        _ => format!("in {} months", libm::roundf(days as f32 / 30.44) as u32),
+    }
+}
+
+/// "Sat 2 Jan", and the year when it is not this one.
+fn short_date(day: Day, today: Day) -> String {
+    let d = time::civil_from_days(day as i64);
+    let wd = time::weekday_from_days(day as i64) as usize;
+    let month = time::MONTHS_EN[(d.month as usize).clamp(1, 12) - 1];
+    let mut s = format!("{} {} {}", &time::WEEKDAYS_EN[wd][..3], d.day, &month[..3]);
+    if d.year != time::civil_from_days(today as i64).year {
+        s.push_str(&format!(" {}", d.year));
+    }
+    s
+}
+
+impl Ui<'_> {
+    /// A daily goal: what it is, and the khatam at it, on two lines when the
+    /// row is tall enough, else side by side; a star marks the one in force.
+    fn goal_row(&mut self, r: u16, label: &str, value: &str, current: bool) {
+        let (x, y, w, h) = self.row_rect(r);
+        let tx = x + 34;
+        let two = h >= 44;
+        // Two lines: the label in a box 18 px tall, its descenders clear of
+        // the 13 px value under it.
+        let (big, small) = (18.0, 13.0);
+        let label_mid = if two { y + 4 + 10 } else { y + h / 2 };
+        if current {
+            vector::star8((x + 18) as f32, label_mid as f32, 7.5, 0.0).fill(self.canvas, 255, Mode::Over);
+        }
+        if two {
+            uifont::draw_text_px(self.canvas, label, tx as f32, (y + 3) as f32, big, 255);
+            uifont::draw_text_px(self.canvas, value, tx as f32, (y + h) as f32 - small - 5.0, small, 200);
+        } else {
+            let ty = y + h / 2 - 7;
+            uifont::draw_text(self.canvas, label, tx, ty, 2, 255);
+            let vw = uifont::text_width(value, 2) as i32;
+            uifont::draw_text(self.canvas, value, x + w - 14 - vw, ty, 2, 200);
         }
     }
 }
@@ -305,25 +459,108 @@ mod tests {
         a.go_to(2);
         a.go_to(1);
         assert_eq!(read_on(&mut a, 90), Action::Save);
+        assert_eq!((a.state.progress.total, a.state.progress.khatam), (1, None), "Al-Fatiha alone starts nothing");
+        read_on(&mut a, 60);
         let p = &a.state.progress;
-        assert_eq!((p.total, p.khatam.unwrap().next), (1, 2), "Al-Fatiha read: a khatam begins");
-        // A quick flip past page 2 is not reading it...
+        assert_eq!((p.total, p.khatam.unwrap().next), (2, 3), "read on into al-Baqarah: a khatam begins");
+        // A quick flip past page 3 is not reading it...
         read_on(&mut a, 3);
-        assert_eq!((a.page(), a.state.progress.total), (3, 1));
-        // ...but reading page 3 carries the khatam on past it.
+        assert_eq!((a.page(), a.state.progress.total), (4, 2));
+        // ...but reading page 4 carries the khatam on past it.
         read_on(&mut a, 70);
-        assert_eq!((a.state.progress.total, a.state.progress.khatam.unwrap().next), (2, 4));
+        assert_eq!((a.state.progress.total, a.state.progress.khatam.unwrap().next), (3, 5));
         assert_eq!(a.state.progress.on(a.today().unwrap()).khatam, 2);
         // Half pages: the page counts on leaving its bottom half.
         a.state.settings.view = View::TopHalf;
         read_on(&mut a, 40);
-        assert_eq!((a.page(), a.state.progress.total), (4, 2));
-        read_on(&mut a, 40);
         assert_eq!((a.page(), a.state.progress.total), (5, 3));
+        read_on(&mut a, 40);
+        assert_eq!((a.page(), a.state.progress.total), (6, 4));
         // Turning back counts nothing.
         a.now = Some(a.now.unwrap() + 100);
         a.turn(false);
-        assert_eq!(a.state.progress.total, 3);
+        assert_eq!(a.state.progress.total, 4);
+    }
+
+    #[test]
+    fn al_kahf_from_the_surah_list_on_a_friday_leaves_the_khatam() {
+        let mut a = app();
+        // A khatam two pages short of al-Kahf (293).
+        a.state.progress.start_khatam(291, a.today());
+        a.jump(291);
+        // Friday: Menu, Surah, al-Kahf.
+        let model = surah_pack();
+        let idx = quran_pack::PackIndex::parse(&model.idx).unwrap();
+        a.screen = Screen::SurahList { cursor: 17 };
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.page(), 293);
+        for _ in 0..12 {
+            read_on(&mut a, 90);
+        }
+        let today = a.today().unwrap();
+        assert_eq!(a.state.progress.khatam.unwrap().next, 291, "al-Kahf was not the khatam's");
+        assert_eq!(a.state.progress.on(today).other, 12);
+        // The places card takes the reader back; reading on there moves it.
+        a.jump(291);
+        read_on(&mut a, 90);
+        assert_eq!(a.state.progress.khatam.unwrap().next, 292);
+        // Once the khatam is at al-Kahf, the same jump is the khatam's.
+        a.state.progress.move_khatam(293, None);
+        a.jump(400);
+        a.screen = Screen::SurahList { cursor: 17 };
+        a.handle(Event::Select, &idx);
+        read_on(&mut a, 90);
+        assert_eq!(a.state.progress.khatam.unwrap().next, 294);
+        // And it survives a restart (the X4 restarts at every wake).
+        let woke = App::new(Persisted::from_text(&a.state.to_text()));
+        assert!(woke.state.progress.on_khatam);
+    }
+
+    /// A pack with the surah table (al-Kahf, the 18th, on page 293).
+    fn surah_pack() -> quran_pack::PackBytes {
+        let surahs = (1..=114u16)
+            .map(|id| quran_pack::SurahRec { id, first_page: if id == 18 { 293 } else { id.min(600) }, last_page: 0, first_ayah: 0, ayah_count: 1, name_glyph: 0, bismillah_pre: false, name: String::from("Surah") })
+            .collect();
+        quran_pack::PackModel { surahs, ..Default::default() }.serialize()
+    }
+
+    #[test]
+    fn a_daily_goal_shows_how_long_the_khatam_takes() {
+        let mut a = app();
+        a.state.progress.start_khatam(1, a.today());
+        for _ in 0..4 {
+            read_on(&mut a, 90);
+        }
+        // 600 pages left; the goals say how long that is.
+        assert_eq!(a.state.progress.khatam.unwrap().left(), 600);
+        let today = a.today().unwrap();
+        let s = a.state.progress.summary(Some(today));
+        assert_eq!(a.goal_finish(10), format!("khatam in 60 days, {}", short_date(s.finish(10.0, 600).unwrap(), today)));
+        assert_eq!(a.goal_finish(20), format!("khatam in 30 days, {}", short_date(s.finish(20.0, 600).unwrap(), today)));
+        assert!(a.goal_finish(1).starts_with("khatam in 20 months, "), "{}", a.goal_finish(1));
+        assert_eq!(a.goal_finish(0), "the date follows your pace");
+        // Reading progress, Daily goal: the list opens on "no goal".
+        a.screen = Screen::Progress { cursor: 0 };
+        let row = a.progress_row(ProgressRow::Goal);
+        a.screen = Screen::Progress { cursor: row };
+        a.handle_extra(Event::Select);
+        assert_eq!(a.screen, Screen::Goal { cursor: 0 });
+        // Pick 10 pages a day (a tap on its row), saved, back on the row.
+        let ten = GOALS.iter().position(|&g| g == 10).unwrap() as u16;
+        let y = (a.ui_cfg().margin_top as f32 + a.row_h() * (1.2 + ten as f32 + 0.5)) as u16;
+        assert_eq!(a.handle_extra(Event::Tap { x: 200, y }), Some(Action::Save));
+        assert_eq!(a.state.progress.goal, 10);
+        assert_eq!(a.screen, Screen::Progress { cursor: row });
+        assert_eq!(a.progress_value(ProgressRow::Goal), "10 pages a day; 4 done today");
+        assert_eq!(Persisted::from_text(&a.state.to_text()).progress.goal, 10);
+        // Opening it again lands on the goal in force; Back changes nothing.
+        a.handle_extra(Event::Select);
+        assert_eq!(a.screen, Screen::Goal { cursor: ten as u8 });
+        a.handle_extra(Event::Back);
+        assert_eq!((a.screen.clone(), a.state.progress.goal), (Screen::Progress { cursor: row }, 10));
+        // Every goal fits on one portrait page.
+        a.screen = Screen::Goal { cursor: 0 };
+        assert!(GOALS.len() as u16 <= a.rows());
     }
 
     #[test]
@@ -395,11 +632,11 @@ mod tests {
         assert_eq!(a.screen, Screen::Progress { cursor: 0 });
         // On page 1 with no khatam: nothing to carry on from here.
         let ids = |a: &App| a.progress_rows().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(ids(&a), [ProgressRow::Show, ProgressRow::New, ProgressRow::Sleep]);
+        assert_eq!(ids(&a), [ProgressRow::Show, ProgressRow::Goal, ProgressRow::New, ProgressRow::Sleep]);
         // Mid-Quran: carry a khatam on from here, confirmed.
         a.jump(453);
-        a.screen = Screen::Progress { cursor: 1 };
-        assert_eq!(ids(&a)[1], ProgressRow::Here);
+        assert_eq!(ids(&a)[2], ProgressRow::Here);
+        a.screen = Screen::Progress { cursor: 2 };
         a.handle_extra(Event::Select);
         assert!(matches!(a.screen, Screen::Confirm { action: Confirm::KhatamHere, .. }));
         assert_eq!(a.handle_extra(Event::Select), Some(Action::Save));

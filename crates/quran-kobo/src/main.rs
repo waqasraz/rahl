@@ -875,6 +875,7 @@ fn sleep_cycle(
     let mut clock = ClockSleep::start(&reader.app, fb, log);
     // The reading progress: drawn once, nothing to wake for.
     let progress = if clock.is_none() { reader.progress_frame(fb.width, fb.height) } else { None };
+    let showing_progress = progress.is_some();
     if let Some(lum) = progress {
         fb.blit(&lum);
         let _ = fb.refresh(true, fb::WAVEFORM_GC16);
@@ -921,6 +922,15 @@ fn sleep_cycle(
                 Some(c) => c.tick(&reader.app, fb, log),
                 // Or set for the first time: now the face can show.
                 None => clock = ClockSleep::start(&reader.app, fb, log),
+            }
+            // The progress drawn before it may have had no dates yet (the
+            // clock was not set) or be a day behind: once more, with them.
+            if clock.is_none() && showing_progress {
+                if let Some(lum) = reader.progress_frame(fb.width, fb.height) {
+                    fb.blit(&lum);
+                    let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+                    fb.wait_previous();
+                }
             }
         }
     }

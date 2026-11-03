@@ -309,6 +309,7 @@ impl App {
                 }
             },
             Screen::Progress { cursor } => self.handle_progress(ev, cursor),
+            Screen::Goal { cursor } => self.handle_goal(ev, cursor),
             Screen::ProgressView { celebrate } => match ev {
                 Event::Bookmark => Action::None,
                 _ => {

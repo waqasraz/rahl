@@ -54,6 +54,7 @@ typedef struct midad_reader midad_reader;
 #define MIDAD_GET_ONEBIT 2
 #define MIDAD_GET_FULL_EVERY 3
 #define MIDAD_GET_SLEEP_CLOCK 4  // 1: the clock is the chosen sleep screen (set or not)
+#define MIDAD_GET_SLEEP_PROGRESS 5  // 1: the reading progress is the chosen sleep screen
 
 // Reader lifecycle. midad_open reads /quran/pack.idx, /quran/pages.bin,
 // /midad/state.txt and /midad/midad.cfg; null on failure (see midad_error).

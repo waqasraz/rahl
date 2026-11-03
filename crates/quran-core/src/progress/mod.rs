@@ -4,12 +4,17 @@
 //!
 //! The app counts a page as read when the reader turns on from it after
 //! reading it (see `App::note_read`). The khatam follows the reader through
-//! the Quran in order: reading its next page moves it on, and so does
-//! reading a page or two past it (a page turned twice by mistake, or one
-//! read on paper). Reading anywhere else (review, a surah on Fridays) counts
-//! toward the day's pages and the streak and leaves the khatam where it is.
-//! A khatam begins when page 1 is read with none in progress (or by hand,
-//! from the Reading progress screen) and is complete once page 604 is read.
+//! the Quran in order: reading its next page moves it on, and so does a
+//! page or two past it reached by turning pages from it (a page turned
+//! twice by mistake). Reading anywhere else (review, al-Kahf on a Friday)
+//! counts toward the day's pages and the streak and leaves the khatam where
+//! it is, unless the khatam has come to that very page: a jump there is
+//! where it carries on. A khatam begins when Al-Fatiha and the first page
+//! of al-Baqarah are read in order with none in progress (or by hand, from
+//! the Reading progress screen) and is complete once page 604 is read.
+//!
+//! A daily goal (pages of the khatam a day) sets the pace the finishing
+//! date is reckoned at; the screen shows the day's pages against it.
 
 pub mod face;
 
@@ -101,33 +106,60 @@ pub struct Progress {
     pub streak: u16,
     pub streak_end: Day,
     pub best_streak: u16,
+    /// Pages of the khatam the reader means to read a day (0: no goal).
+    pub goal: u16,
+    /// The reader is reading on through the khatam: the page on screen was
+    /// reached by turning pages from the khatam's next page, with no jump
+    /// since. Only then do pages skipped on the way still continue it.
+    pub on_khatam: bool,
 }
 
 impl Progress {
+    /// The reader came to `page`, by a jump (a list, Go to page, a place,
+    /// a bookmark: `jumped`) or by turning pages. Coming to the khatam's
+    /// next page puts the reader on it; a jump anywhere else takes them
+    /// off. With no khatam in progress (or one left at its last page) the
+    /// next one starts at Al-Fatiha.
+    pub fn arrive(&mut self, page: u16, jumped: bool) {
+        if jumped {
+            self.on_khatam = false;
+        }
+        let start = match self.khatam {
+            Some(k) => page == k.next || (k.next == PAGE_COUNT && page == 1),
+            None => page == 1,
+        };
+        if start {
+            self.on_khatam = true;
+        }
+    }
+
     /// The reader turned on from `page` having read it; `day` is today
     /// when the clock is set (without it only the khatam and the total
     /// move).
     pub fn read(&mut self, page: u16, day: Option<Day>) -> Read {
         let page = page.clamp(1, PAGE_COUNT);
         self.total = self.total.saturating_add(1);
-        // A khatam left with only its last page to read is complete once
-        // the reader starts again from Al-Fatiha (the last page was read,
-        // just not turned on from).
-        let finished_before = page == 1 && matches!(self.khatam, Some(k) if k.next == PAGE_COUNT);
-        if finished_before {
-            self.complete(day);
-        }
-        let read = match self.khatam.as_mut() {
-            Some(k) if page >= k.next && page <= k.next.saturating_add(SKIP) => {
-                k.next = page + 1;
+        let on = self.on_khatam;
+        let mut finished_before = false;
+        let read = match self.khatam {
+            Some(k) if page == k.next || (on && page > k.next && page <= k.next.saturating_add(SKIP)) => {
+                self.khatam = Some(Khatam { next: page + 1, ..k });
                 Read::Khatam
             }
-            Some(_) => Read::Other,
-            None if page == 1 => {
-                self.khatam = Some(Khatam { next: 2, started: day, from_start: true });
+            // Al-Fatiha, then the first page of al-Baqarah read on from it:
+            // a khatam begins (Al-Fatiha alone, recited for itself, does
+            // not). One left with only its last page to read is complete:
+            // that page was read, just not turned on from.
+            k if page == 2 && on && k.is_none_or(|k| k.next == PAGE_COUNT) => {
+                if k.is_some() {
+                    self.complete(day);
+                    finished_before = true;
+                }
+                self.khatam = Some(Khatam { next: 3, started: day, from_start: true });
+                self.on_khatam = true;
                 Read::Khatam
             }
-            None => Read::Other,
+            _ => Read::Other,
         };
         if let Some(d) = day {
             self.count_day(d, read == Read::Khatam);
@@ -140,6 +172,7 @@ impl Progress {
     }
 
     fn complete(&mut self, day: Option<Day>) {
+        self.on_khatam = false;
         let Some(k) = self.khatam.take() else { return };
         self.completed = self.completed.saturating_add(1);
         let took = match (day, k.started) {
@@ -157,13 +190,14 @@ impl Progress {
         self.khatam = Some(Khatam { next, started: day, from_start: next == 1 });
     }
 
-    /// Move the khatam in progress to `page` (it carries on from there);
-    /// with none in progress, take one up there.
+    /// Move the khatam in progress to `page`, where the reader is (it
+    /// carries on from there); with none in progress, take one up there.
     pub fn move_khatam(&mut self, page: u16, day: Option<Day>) {
         match self.khatam.as_mut() {
             Some(k) => k.next = page.clamp(1, PAGE_COUNT),
             None => self.start_khatam(page, day),
         }
+        self.on_khatam = true;
     }
 
     fn count_day(&mut self, day: Day, khatam: bool) {
@@ -235,6 +269,7 @@ impl Progress {
             pace: None,
             pace_all: None,
             total: self.total,
+            goal: self.goal,
         };
         if let Some(t) = today {
             s.week = (t - 6..=t).map(|d| self.on(d)).collect();
@@ -269,6 +304,8 @@ impl Progress {
         }
         let _ = writeln!(out);
         let _ = writeln!(out, "streak={},{},{}", self.streak, self.streak_end, self.best_streak);
+        let _ = writeln!(out, "goal={}", self.goal);
+        let _ = writeln!(out, "on_khatam={}", self.on_khatam as u8);
     }
 
     /// Take one line of the state file; false when the key is not one of
@@ -319,6 +356,8 @@ impl Progress {
                     self.best_streak = (best.min(u16::MAX as u32) as u16).max(self.streak);
                 }
             }
+            "goal" => self.goal = v.parse::<u16>().map(|g| g.min(PAGE_COUNT)).unwrap_or(0),
+            "on_khatam" => self.on_khatam = v == "1",
             _ => return false,
         }
         true
@@ -343,6 +382,8 @@ pub struct Summary {
     /// All pages a day lately.
     pub pace_all: Option<f32>,
     pub total: u32,
+    /// Pages of the khatam a day the reader aims for (0: none).
+    pub goal: u16,
 }
 
 impl Summary {
@@ -390,6 +431,12 @@ impl Summary {
     pub fn week_days(&self) -> u32 {
         self.week.iter().filter(|d| d.pages() > 0).count() as u32
     }
+
+    /// Pages of the khatam read today, what the daily goal counts (review
+    /// is extra). None without the date.
+    pub fn khatam_today(&self) -> Option<u32> {
+        self.today.map(|_| self.week.last().map_or(0, |d| d.khatam as u32))
+    }
 }
 
 /// The juz of `page` from the juz table's first pages (1-based; the juz
@@ -419,61 +466,114 @@ mod tests {
 
     const D: Day = 20_395; // 2025-11-03
 
+    /// Read `pages` in order: the first reached by a jump (a list, a
+    /// place), the rest by turning pages.
     fn reading(p: &mut Progress, pages: core::ops::RangeInclusive<u16>, day: Day) {
-        for page in pages {
+        for (i, page) in pages.enumerate() {
+            p.arrive(page, i == 0);
             p.read(page, Some(day));
         }
     }
 
-    #[test]
-    fn a_khatam_starts_at_al_fatiha_and_moves_with_reading_in_order() {
-        let mut p = Progress::default();
-        assert_eq!(p.read(50, Some(D)), Read::Other, "no khatam yet: other reading");
-        assert_eq!(p.khatam, None);
-        assert_eq!(p.read(1, Some(D)), Read::Khatam);
-        assert_eq!(p.khatam, Some(Khatam { next: 2, started: Some(D), from_start: true }));
-        reading(&mut p, 2..=10, D);
-        assert_eq!(p.khatam.unwrap().next, 11);
-        // Review elsewhere leaves it where it is, but counts.
-        assert_eq!(p.read(590, Some(D)), Read::Other);
-        assert_eq!(p.khatam.unwrap().next, 11);
-        assert_eq!(p.on(D), DayCount { day: D, khatam: 10, other: 2 });
-        assert_eq!(p.total, 12);
-        // Going back a page to look again is not the khatam either.
-        assert_eq!(p.read(10, Some(D)), Read::Other);
+    /// Turn on to `page` and read it.
+    fn turn_and_read(p: &mut Progress, page: u16, day: Day) -> Read {
+        p.arrive(page, false);
+        p.read(page, Some(day))
     }
 
     #[test]
-    fn a_page_or_two_skipped_still_continues_the_khatam() {
+    fn a_khatam_starts_with_al_fatiha_read_on_into_al_baqarah() {
+        let mut p = Progress::default();
+        reading(&mut p, 50..=50, D);
+        assert_eq!(p.khatam, None, "no khatam yet: other reading");
+        // Al-Fatiha alone, recited for itself, starts nothing.
+        reading(&mut p, 1..=1, D);
+        assert_eq!(p.khatam, None);
+        // Read on into al-Baqarah: a khatam begins.
+        assert_eq!(turn_and_read(&mut p, 2, D), Read::Khatam);
+        assert_eq!(p.khatam, Some(Khatam { next: 3, started: Some(D), from_start: true }));
+        for page in 3..=10 {
+            turn_and_read(&mut p, page, D);
+        }
+        assert_eq!(p.khatam.unwrap().next, 11);
+        // Review elsewhere leaves it where it is, but counts.
+        reading(&mut p, 590..=590, D);
+        assert_eq!(p.khatam.unwrap().next, 11);
+        assert_eq!(p.on(D), DayCount { day: D, khatam: 9, other: 3 });
+        assert_eq!(p.total, 12);
+        // Going back a page to look again is not the khatam either.
+        reading(&mut p, 10..=10, D);
+        assert_eq!(p.on(D).other, 4);
+        // Al-Baqarah from the surah list (no Al-Fatiha before it) starts nothing.
+        let mut q = Progress::default();
+        reading(&mut q, 2..=5, D);
+        assert_eq!(q.khatam, None);
+    }
+
+    #[test]
+    fn a_page_or_two_turned_past_still_continues_the_khatam() {
         let mut p = Progress::default();
         p.start_khatam(100, Some(D));
+        p.arrive(100, true);
         assert!(!p.khatam.unwrap().from_start);
         // Page 100 turned past too quickly to count; 101 read.
-        assert_eq!(p.read(101, Some(D)), Read::Khatam);
+        assert_eq!(turn_and_read(&mut p, 101, D), Read::Khatam);
         assert_eq!(p.khatam.unwrap().next, 102);
-        assert_eq!(p.read(104, Some(D)), Read::Khatam);
+        p.arrive(102, false);
+        p.arrive(103, false);
+        assert_eq!(turn_and_read(&mut p, 104, D), Read::Khatam);
         assert_eq!(p.khatam.unwrap().next, 105);
         // Further on is reading somewhere else.
-        assert_eq!(p.read(108, Some(D)), Read::Other);
+        assert_eq!(turn_and_read(&mut p, 108, D), Read::Other);
         assert_eq!(p.khatam.unwrap().next, 105);
+    }
+
+    #[test]
+    fn al_kahf_on_a_friday_is_not_the_khatam_unless_the_khatam_is_there() {
+        let mut p = Progress::default();
+        p.start_khatam(291, Some(D));
+        reading(&mut p, 291..=291, D);
+        // Friday: al-Kahf (pages 293-304) from the surah list. Its first
+        // page is two past the khatam, but it was reached by a jump.
+        reading(&mut p, 293..=304, D + 1);
+        assert_eq!(p.khatam.unwrap().next, 292, "the khatam stays where it was");
+        assert_eq!(p.on(D + 1), DayCount { day: D + 1, khatam: 0, other: 12 });
+        // Back to the khatam the next day, reading on carries it through.
+        reading(&mut p, 292..=296, D + 2);
+        assert_eq!(p.khatam.unwrap().next, 297);
+        assert_eq!(p.on(D + 2).khatam, 5);
+        // When the khatam has come to al-Kahf, reading it is the khatam's.
+        let mut q = Progress::default();
+        q.start_khatam(293, Some(D));
+        reading(&mut q, 293..=304, D + 7);
+        assert_eq!(q.khatam.unwrap().next, 305);
+        assert_eq!(q.on(D + 7).khatam, 12);
+        // Part way into al-Kahf: the pages before the khatam are review,
+        // those from it on are the khatam's.
+        let mut r = Progress::default();
+        r.start_khatam(297, Some(D));
+        reading(&mut r, 293..=304, D + 7);
+        assert_eq!(r.khatam.unwrap().next, 305);
+        assert_eq!(r.on(D + 7), DayCount { day: D + 7, khatam: 8, other: 4 });
     }
 
     #[test]
     fn the_last_page_completes_the_khatam() {
         let mut p = Progress::default();
-        p.read(1, Some(D));
+        p.start_khatam(1, Some(D));
         p.move_khatam(603, Some(D + 30));
-        assert_eq!(p.read(603, Some(D + 30)), Read::Khatam);
-        assert_eq!(p.read(604, Some(D + 31)), Read::Completed);
+        assert_eq!(turn_and_read(&mut p, 603, D + 30), Read::Khatam);
+        assert_eq!(turn_and_read(&mut p, 604, D + 31), Read::Completed);
         assert_eq!((p.khatam, p.completed, p.last_done), (None, 1, Some((D + 31, Some(32)))));
-        // The next one begins at Al-Fatiha.
-        assert_eq!(p.read(1, Some(D + 32)), Read::Khatam);
-        assert_eq!(p.khatam.unwrap().next, 2);
+        assert!(!p.on_khatam);
+        // The next one begins at Al-Fatiha, read on into al-Baqarah.
+        reading(&mut p, 1..=2, D + 32);
+        assert_eq!(p.khatam.unwrap().next, 3);
         // A khatam taken up part way has no length.
         let mut q = Progress::default();
         q.start_khatam(500, Some(D));
         reading(&mut q, 500..=603, D + 1);
-        assert_eq!(q.read(604, Some(D + 2)), Read::Completed);
+        assert_eq!(turn_and_read(&mut q, 604, D + 2), Read::Completed);
         assert_eq!(q.last_done, Some((D + 2, None)));
     }
 
@@ -484,15 +584,17 @@ mod tests {
         let mut p = Progress::default();
         p.start_khatam(1, Some(D));
         p.move_khatam(604, None);
-        assert_eq!(p.read(1, Some(D + 40)), Read::Completed);
+        reading(&mut p, 1..=1, D + 40);
+        assert_eq!(p.completed, 0, "not on Al-Fatiha alone");
+        assert_eq!(turn_and_read(&mut p, 2, D + 40), Read::Completed);
         assert_eq!(p.completed, 1);
-        assert_eq!(p.khatam, Some(Khatam { next: 2, started: Some(D + 40), from_start: true }));
-        assert_eq!(p.on(D + 40).khatam, 1, "page 1 is the new khatam's");
+        assert_eq!(p.khatam, Some(Khatam { next: 3, started: Some(D + 40), from_start: true }));
+        assert_eq!(p.on(D + 40).khatam, 1, "page 2 is the new khatam's");
         // Not when more than the last page was left.
         let mut q = Progress::default();
         q.start_khatam(1, Some(D));
         q.move_khatam(590, None);
-        assert_eq!(q.read(1, Some(D + 40)), Read::Other);
+        reading(&mut q, 1..=2, D + 40);
         assert_eq!((q.completed, q.khatam.unwrap().next), (0, 590));
     }
 
@@ -517,11 +619,11 @@ mod tests {
     fn pace_and_finish() {
         let mut p = Progress::default();
         p.start_khatam(1, Some(D));
-        // 10 khatam pages a day for 4 days, plus some review.
+        // 10 khatam pages a day for 4 days, plus a page of review.
         for d in 0..4 {
             let next = p.khatam.unwrap().next;
             reading(&mut p, next..=next + 9, D + d);
-            p.read(600, Some(D + d));
+            reading(&mut p, 600..=600, D + d);
         }
         let k = p.khatam.unwrap();
         assert_eq!(k.done(), 40);
@@ -531,11 +633,13 @@ mod tests {
         assert_eq!(s.pace_all, Some(11.0));
         // 564 pages left at 10 a day: 57 days, today the first of them.
         assert_eq!(s.finish(10.0, k.left()), Some(D + 4 + 56));
+        assert_eq!(s.khatam_today(), Some(0));
         // Today's pages read: today is done, the rest from tomorrow.
         reading(&mut p, 41..=50, D + 4);
         let s = p.summary(Some(D + 4));
         assert_eq!(s.pace, Some(10.0));
         assert_eq!(s.finish(10.0, p.khatam.unwrap().left()), Some(D + 4 + 56));
+        assert_eq!(s.khatam_today(), Some(10));
         assert_eq!(s.week.len(), 7);
         assert_eq!(s.week_pages(), (50, 4));
         assert_eq!((s.week_days(), s.streak), (5, 5));
@@ -544,13 +648,14 @@ mod tests {
         assert_eq!((s.pace, s.streak), (None, 0));
         // Without the clock only the khatam and totals are known.
         let s = p.summary(None);
-        assert!(s.week.is_empty() && s.pace.is_none());
+        assert!(s.week.is_empty() && s.pace.is_none() && s.khatam_today().is_none());
         assert_eq!(s.total, 54);
     }
 
     #[test]
     fn the_pace_only_counts_days_since_reading_began() {
         let mut p = Progress::default();
+        p.start_khatam(1, Some(D));
         reading(&mut p, 1..=20, D);
         let s = p.summary(Some(D));
         assert_eq!(s.pace, Some(20.0), "one day of reading is one day, not a fortnight");
@@ -575,18 +680,21 @@ mod tests {
         p.read(604, Some(D));
         assert!(p.summary(Some(D + 7)).just_completed());
         assert!(!p.summary(Some(D + 8)).just_completed());
-        p.read(1, Some(D + 1));
+        reading(&mut p, 1..=2, D + 1);
         assert!(!p.summary(Some(D + 1)).just_completed());
     }
 
     #[test]
     fn state_lines_round_trip() {
         let mut p = Progress::default();
-        p.read(1, Some(D));
-        p.read(2, Some(D));
-        p.read(400, Some(D + 1));
+        p.start_khatam(1, Some(D));
+        reading(&mut p, 1..=2, D);
+        reading(&mut p, 400..=400, D + 1);
         p.completed = 2;
         p.last_done = Some((D - 40, Some(64)));
+        p.goal = 10;
+        p.arrive(3, true);
+        assert!(p.on_khatam);
         let mut text = String::new();
         p.write(&mut text);
         let mut q = Progress::default();
@@ -600,9 +708,11 @@ mod tests {
         r.read_key("khatam", "900,x,start");
         r.read_key("read_days", "1:2,x:1:1,5:1:0");
         r.read_key("streak", "3,10");
+        r.read_key("goal", "9000");
         assert_eq!(r.khatam, None);
         assert_eq!(r.days, alloc::vec![DayCount { day: 5, khatam: 1, other: 0 }]);
         assert_eq!(r.streak, 0);
+        assert_eq!(r.goal, PAGE_COUNT);
         assert!(!r.read_key("page", "3"));
     }
 

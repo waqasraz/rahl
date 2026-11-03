@@ -22,6 +22,7 @@ const TODAY: Day = 20_760;
 /// now and then).
 fn reader(days: i32, per_day: u16, review: bool, ago: i32) -> Progress {
     let mut p = Progress::default();
+    p.start_khatam(1, Some(TODAY - ago - days));
     for d in 0..days {
         let day = TODAY - ago - days + d;
         if d % 9 == 4 {
@@ -29,7 +30,7 @@ fn reader(days: i32, per_day: u16, review: bool, ago: i32) -> Progress {
         }
         let n = per_day + (d % 3) as u16;
         for _ in 0..n {
-            let next = p.khatam.map_or(1, |k| k.next);
+            let next = p.khatam.unwrap().next;
             p.read(next, Some(day));
         }
         if review && d % 2 == 0 {
@@ -67,6 +68,8 @@ fn main() {
     let surah = |p: &Progress| p.khatam.map(|k| if k.next < 300 { "Al-Kahf" } else { "Ya-Sin" }.to_string());
     let states: Vec<(&str, Progress, Option<Day>, bool)> = vec![
         ("reading", today_too.clone(), Some(TODAY), false),
+        ("goal", Progress { goal: 10, ..today_too.clone() }, Some(TODAY), false),
+        ("goalmet", Progress { goal: 5, ..today_too.clone() }, Some(TODAY), false),
         ("morning", reader(30, 9, true, 0), Some(TODAY), false),
         ("lapsed", lapsed, Some(TODAY), false),
         ("done", done, Some(TODAY), false),
@@ -75,7 +78,7 @@ fn main() {
         ("noclock", today_too, None, false),
     ];
     for (name, p, today, celebrate) in states {
-        let facts = Facts { summary: p.summary(today), juz: JUZ_FIRSTS, surah: surah(&p), hijri_adjust: 0, celebrate };
+        let facts = Facts { summary: p.summary(today), juz: JUZ_FIRSTS, surah: surah(&p), hijri_adjust: 0, celebrate, live: false };
         // The X4: 4 tones behind its bezel, portrait and sideways.
         for (tag, w, h, insets) in [
             ("x4", 480u32, 800u32, Insets { top: 10, right: 8, bottom: 4, left: 8 }),

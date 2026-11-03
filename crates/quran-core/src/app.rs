@@ -384,6 +384,9 @@ pub enum Screen {
     /// Reading progress: show it, move or restart the khatam, choose it for
     /// the sleep screen.
     Progress { cursor: u8 },
+    /// The daily goals to choose from, each with the day the khatam would
+    /// be complete at it.
+    Goal { cursor: u8 },
     /// The progress, full screen, until any input: back to Reading
     /// progress, or (`celebrate`: a khatam was just completed) the page.
     ProgressView { celebrate: bool },
@@ -539,6 +542,10 @@ pub struct App {
 impl App {
     pub fn new(state: Persisted) -> Self {
         let zoom = state.zoom;
+        let mut state = state;
+        // Opening on the khatam's next page (or on Al-Fatiha with none in
+        // progress) is being on it, as after a turn to it.
+        state.progress.arrive(state.page, false);
         App {
             state,
             screen: Screen::Reading,
@@ -649,6 +656,8 @@ impl App {
         if to == from {
             return;
         }
+        // A jump is not reading on: the khatam moves only if it lands on it.
+        self.state.progress.arrive(to, true);
         let places = &mut self.state.places;
         places.retain(|&p| p != from);
         places.insert(0, from);
@@ -737,6 +746,9 @@ impl App {
             // One sliding places card leaves room for settings-sized rows
             // (one more for the zoom action on button-only readers).
             10.max(self.menu_items().len() as u16 + u16::from(!self.places().is_empty()))
+        } else if matches!(self.screen, Screen::Goal { .. }) {
+            // Every goal on one page, tall enough for two lines, and a note.
+            progress::GOALS.len() as u16 + 1
         } else if matches!(self.screen, Screen::Settings { .. } | Screen::ClockSettings { .. } | Screen::Network { .. } | Screen::Progress { .. }) {
             10
         } else {
@@ -803,6 +815,7 @@ impl App {
             return Action::Redraw { full: false };
         }
         self.state.page = page;
+        self.state.progress.arrive(page, false);
         self.arrived = self.now;
         self.counted = false;
         // Reading on into a place (or next to it): they are one place now.
@@ -1649,6 +1662,7 @@ impl App {
                 }
             }
             Screen::Progress { cursor } => self.render_progress_list(*cursor, fonts, canvas, cache),
+            Screen::Goal { cursor } => self.render_goal_list(*cursor, fonts, canvas, cache),
             Screen::ProgressView { celebrate } => self.render_progress_view(idx, canvas, *celebrate),
             // Drawn by render_extra above.
             Screen::ClockSettings { .. }

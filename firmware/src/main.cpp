@@ -1128,11 +1128,12 @@ static void goToSleep(const char* why, bool keyAsked) {
   inputPause();
   pushTime(true);
   if (devlog::on()) devlog::vitals("sleep", prefetchTask, batteryPercent(), battery.readMillivolts(), usbPresent());
-  int due, wantClock;
+  int due, wantClock, wantProgress;
   {
     Locked lock;
     due = midad_upkeep_due(reader) && !upkeepTried;
     wantClock = midad_get(reader, MIDAD_GET_SLEEP_CLOCK) == 1;
+    wantProgress = midad_get(reader, MIDAD_GET_SLEEP_PROGRESS) == 1;
     logf("sleep (%s), page %u", why, midad_page(reader));
     {
       devlog::Stage stage("state save");
@@ -1179,7 +1180,9 @@ static void goToSleep(const char* why, bool keyAsked) {
       Locked lock;
       midad_save(reader);  // the try: a failing upkeep waits before the next
     }
-    if (drawn == 0 && clockNow() != 0 && wantClock && !wakeRequested()) {
+    // The clock set for the first time: the clock face can show, and the
+    // reading progress gains its days and finishing date.
+    if (drawn == 0 && clockNow() != 0 && (wantClock || wantProgress) && !wakeRequested()) {
       drawn = clockNow();
       const int k = showSleepScreen(drawn);
       if (k >= 0) kind = k;
