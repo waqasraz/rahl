@@ -1090,20 +1090,26 @@ impl App {
         uifont::draw_text_centered(canvas, "Gray test", (left + right) / 2, y, UI_ZOOM, 255);
         y += 7 * UI_ZOOM as i32 + 12;
         // Four patches: white (framed), light, dark, black.
+        // Height left for the patches and both ladders: under the patches
+        // their labels (32), the ladder heading (22) and the note (30).
+        let rungs = 10;
+        let room = c.height as i32 - c.margin_bottom as i32 - y - 32 - 22 - 30;
+        // Square patches as wide as a quarter of the screen, shorter when the
+        // ladders would not fit otherwise (sideways); rungs 20 to 44 px.
         let pw = (w - 3 * 8) / 4;
+        let ph = pw.min(room - rungs * 20).max(24);
+        let rung_h = ((room - ph) / rungs).clamp(20, 44);
         for (i, (cov, name)) in [(0u8, "white"), (RAW_LIGHT, "light"), (RAW_DARK, "dark"), (255, "black")].into_iter().enumerate() {
             let x = left + i as i32 * (pw + 8);
-            canvas.stroke_rect(x, y, pw, pw, 1, 255);
-            canvas.fill_rect(x + 1, y + 1, pw - 2, pw - 2, cov);
-            uifont::draw_text_centered(canvas, name, x + pw / 2, y + pw + 4, 2, 255);
+            canvas.stroke_rect(x, y, pw, ph, 1, 255);
+            canvas.fill_rect(x + 1, y + 1, pw - 2, ph - 2, cov);
+            uifont::draw_text_centered(canvas, name, x + pw / 2, y + ph + 4, 2, 255);
         }
-        y += pw + 4 + 14 + 14;
+        y += ph + 4 + 14 + 14;
         // Two ladders: the gray on the left of each rung, dither of `pct`
         // ink on the right. The number where the halves look the same is
         // the gray's ink.
         let col_w = (w - 12) / 2;
-        let rungs = 10;
-        let rung_h = ((c.height as i32 - c.margin_bottom as i32 - 8 - (y + 22)) / rungs).clamp(20, 44);
         for (col, (cov, name, first)) in [(RAW_LIGHT, "light", 15u32), (RAW_DARK, "dark", 45)].into_iter().enumerate() {
             let x0 = left + col as i32 * (col_w + 12);
             uifont::draw_text(canvas, name, x0, y, 2, 255);
