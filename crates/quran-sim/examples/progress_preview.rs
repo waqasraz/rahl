@@ -42,6 +42,8 @@ fn reader(days: i32, per_day: u16, review: bool, ago: i32) -> Progress {
     p
 }
 
+/// Render each state at the X4's and the Kobo's sizes into the directory
+/// given (out/progress by default).
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "out/progress".into()));
     std::fs::create_dir_all(&out).unwrap();

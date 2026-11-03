@@ -440,6 +440,8 @@ fn save_png(path: &Path, w: usize, h: usize, lum: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Open the pack and run: the demo screens or a screenshot when asked,
+/// else the simulator's window.
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
     let pack_dir = cli.pack.take().unwrap_or_else(|| {

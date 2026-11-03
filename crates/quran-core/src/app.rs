@@ -809,6 +809,10 @@ impl App {
         self.state.bookmarks.binary_search(&self.state.page).is_ok()
     }
 
+    /// Put the reader on `page`, by a turn or a jump: note it for the
+    /// reading progress, merge a place it lands next to, start a half or
+    /// third view at its top, keep a magnified line magnified, and count
+    /// the turn toward a full refresh. Save when the page changed.
     fn go_to(&mut self, page: u16) -> Action {
         let page = page.clamp(1, PAGE_COUNT);
         if page == self.state.page {
@@ -1317,6 +1321,8 @@ impl App {
         }
     }
 
+    /// Open menu row `item`: the place on the places card, a list or a
+    /// settings screen, the bookmark toggle or the line zoom.
     fn activate_menu(&mut self, item: u8, idx: &PackIndex<'_>) -> Action {
         let Some(&(id, _)) = self.menu().get(item as usize) else { return Action::None };
         match id {

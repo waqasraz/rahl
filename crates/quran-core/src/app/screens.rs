@@ -368,6 +368,8 @@ impl App {
         Action::Redraw { full: false }
     }
 
+    /// Act on Clock & sleep row `row`: step a setting to its next value
+    /// (saved), open the time zones, or show the clock.
     fn clock_activate(&mut self, row: u8) -> Action {
         let Some(&(id, _)) = CLOCK_ROWS.get(row as usize) else { return Action::None };
         let next_sleep = self.next_sleep_screen();
@@ -517,6 +519,8 @@ impl App {
         Action::Redraw { full: false }
     }
 
+    /// A confirmation's answer: Select or the action button does `action`,
+    /// Back or Cancel returns to `back`.
     fn handle_confirm(&mut self, ev: Event, action: Confirm, back: Screen) -> Action {
         let yes = match ev {
             Event::Select => Some(true),

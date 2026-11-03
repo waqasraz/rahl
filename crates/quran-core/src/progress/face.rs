@@ -58,6 +58,8 @@ enum Hero {
     Begin,
 }
 
+/// What the medallion holds: congratulations within a week of a khatam
+/// (or when asked), else the khatam in progress, else an invitation.
 fn hero(f: &Facts) -> Hero {
     if f.celebrate || f.summary.just_completed() {
         Hero::Done
@@ -77,6 +79,8 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// The layout of a `width`×`height` screen whose bezel hides `insets`:
+    /// landscape when the visible area is wider than it is tall.
     pub fn new(width: u32, height: u32, insets: Insets) -> Layout {
         let vw = width.saturating_sub(insets.left + insets.right).max(1) as f32;
         let vh = height.saturating_sub(insets.top + insets.bottom).max(1) as f32;
@@ -90,6 +94,8 @@ impl Layout {
         self.area.px(v)
     }
 
+    /// The X4's visible area, in this orientation: what positions are
+    /// designed on.
     fn design(&self) -> (f32, f32) {
         if self.landscape { (786.0, 464.0) } else { (464.0, 786.0) }
     }
@@ -128,6 +134,8 @@ struct Spots {
     hadith: f32,
 }
 
+/// Where the parts go. Portrait: the lattice band and medallion on top,
+/// the text under them. Landscape: the band on the left, the text beside.
 fn spots(l: &Layout) -> Spots {
     let (ix0, iy0, ix1, iy1) = clock::border_inner(&l.area);
     if l.landscape {
@@ -737,6 +745,7 @@ fn wrap(text: &str, size: f32, max_w: f32) -> Vec<String> {
     }
 }
 
+/// Word-wrap `text` greedily: as many words on a line as fit `max_w`.
 fn wrap_greedy(text: &str, size: f32, max_w: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
