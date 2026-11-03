@@ -53,6 +53,10 @@ pub(super) enum NetRow {
 pub enum Confirm {
     Install,
     Forget,
+    /// The khatam carries on from the page being read.
+    KhatamHere,
+    /// A new khatam from Al-Fatiha, the one in progress set aside.
+    NewKhatam,
 }
 
 /// Where a busy request came from, so its answer lands in the right place.
@@ -304,6 +308,15 @@ impl App {
                     Action::Redraw { full: true }
                 }
             },
+            Screen::Progress { cursor } => self.handle_progress(ev, cursor),
+            Screen::Goal { cursor } => self.handle_goal(ev, cursor),
+            Screen::ProgressView { celebrate } => match ev {
+                Event::Bookmark => Action::None,
+                _ => {
+                    self.screen = if celebrate { Screen::Reading } else { Screen::Progress { cursor: 0 } };
+                    Action::Redraw { full: true }
+                }
+            },
             Screen::GrayTest => match ev {
                 Event::Bookmark => Action::None,
                 _ => {
@@ -355,15 +368,15 @@ impl App {
         Action::Redraw { full: false }
     }
 
+    /// Act on Clock & sleep row `row`: step a setting to its next value
+    /// (saved), open the time zones, or show the clock.
     fn clock_activate(&mut self, row: u8) -> Action {
         let Some(&(id, _)) = CLOCK_ROWS.get(row as usize) else { return Action::None };
+        let next_sleep = self.next_sleep_screen();
         let s = &mut self.state.settings;
         match id {
             ClockRow::SleepScreen => {
-                s.sleep_screen = match s.sleep_screen {
-                    SleepScreen::Hadith => SleepScreen::Clock,
-                    SleepScreen::Clock => SleepScreen::Hadith,
-                };
+                s.sleep_screen = next_sleep;
                 if s.sleep_screen == SleepScreen::Clock && self.now.is_none() {
                     let _ = self.notice(
                         "Clock",
@@ -506,6 +519,8 @@ impl App {
         Action::Redraw { full: false }
     }
 
+    /// A confirmation's answer: Select or the action button does `action`,
+    /// Back or Cancel returns to `back`.
     fn handle_confirm(&mut self, ev: Event, action: Confirm, back: Screen) -> Action {
         let yes = match ev {
             Event::Select => Some(true),
@@ -536,6 +551,7 @@ impl App {
                     self.screen = Screen::Network { cursor: 0 };
                     Action::Save
                 }
+                Confirm::KhatamHere | Confirm::NewKhatam => self.confirm_khatam(action),
             },
         }
     }
@@ -849,10 +865,7 @@ impl App {
                 for (i, (id, label)) in CLOCK_ROWS.iter().enumerate() {
                     ui.preference_outline(i as u16, i as u8 == *cursor);
                     let value = match id {
-                        ClockRow::SleepScreen => match s.sleep_screen {
-                            SleepScreen::Hadith => "hadith",
-                            SleepScreen::Clock => "clock",
-                        },
+                        ClockRow::SleepScreen => self.sleep_screen_label(),
                         ClockRow::Format => {
                             if s.clock_24h {
                                 "24-hour"
@@ -1056,6 +1069,8 @@ impl App {
                 let label = match action {
                     Confirm::Install => "Install",
                     Confirm::Forget => "Forget",
+                    Confirm::KhatamHere => "Continue",
+                    Confirm::NewKhatam => "Start",
                 };
                 for (r, l, fill) in [(no, "Cancel", false), (yes, label, true)] {
                     if fill {

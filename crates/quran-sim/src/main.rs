@@ -396,11 +396,20 @@ impl Sim {
         }
     }
 
-    /// The sleep screen: the clock when chosen and set, else a notice.
+    /// The sleep screen: the reading progress or the clock when chosen
+    /// (and set), else a notice.
     fn sleep_screen(&mut self) -> Vec<u8> {
         self.app.now = self.net.clock_set.then(now_unix);
         let (w, h) = (self.app.cfg.width as usize, self.app.cfg.height as usize);
         let mut c = Canvas::new(w, h);
+        if self.app.sleep_progress() {
+            let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+            if self.app.draw_sleep_progress(&idx, &mut c) {
+                use quran_core::progress::face;
+                self.canvas = Canvas::new(w, h);
+                return if self.preview == Preview::Ideal || w == 600 { face::gray16(&c) } else { tones_to_lum(&face::planes(&c).tones(), &self.levels) };
+            }
+        }
         if self.app.sleep_clock() {
             if let (Some(a), Some(now)) = (quran_core::clock::assets::embedded(), self.app.now) {
                 let l = self.app.clock_layout();
@@ -431,6 +440,8 @@ fn save_png(path: &Path, w: usize, h: usize, lum: Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// Open the pack and run: the demo screens or a screenshot when asked,
+/// else the simulator's window.
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
     let pack_dir = cli.pack.take().unwrap_or_else(|| {
@@ -528,6 +539,9 @@ fn main() -> Result<()> {
             ("notice", Screen::Notice { title: "Wi-Fi".into(), lines: vec!["Connected to Home-5G.".into(), "The clock is set: 10:42 PM, Friday 30 October.".into()], back: Box::new(Screen::Reading) }),
             ("confirm", Screen::Confirm { title: "Install 0.2.61?".into(), lines: vec!["Wi-Fi updates and a clock on the sleep screen.".into(), "The reader downloads the update, checks its signature and restarts into it. Keep it charged.".into()], action: quran_core::app::Confirm::Install, back: Box::new(Screen::Reading) }),
             ("clock_preview", Screen::ClockPreview),
+            ("progress", Screen::Progress { cursor: 0 }),
+            ("goal", Screen::Goal { cursor: 7 }),
+            ("progress_view", Screen::ProgressView { celebrate: false }),
             ("gray_test", Screen::GrayTest),
         ];
         sim.app.now = Some(now_unix());

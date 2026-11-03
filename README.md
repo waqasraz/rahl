@@ -125,6 +125,41 @@ to `main` is tested, built, signed and published by CI; the readers check
 the signature, the build and the pack version before they install
 anything. docs/ota.md has the details, including the first install over USB.
 
+## Reading progress
+
+Menu → Reading progress follows the reading (`quran_core::progress`). A
+page counts when the reader turns on from it after at least 20 seconds on
+it, so flipping through to find a place does not. The khatam follows the
+reader through the Quran in order: it begins when Al-Fatiha and the first
+page of al-Baqarah are read one after the other (Al-Fatiha recited on its
+own starts nothing), or by hand: "Continue khatam here" for one begun on
+paper, "Start a new khatam". Reading its next page moves it on, and so
+does a page or two past it reached by turning pages (a page turned twice
+by mistake), never by a jump. Reading anywhere else, such as review or
+al-Kahf on a Friday, counts toward the day's pages and the streak and
+leaves the khatam where it is, unless the khatam has come to that very
+page; the places card brings the reader back to it. A turn on from page
+604 completes it.
+
+A daily goal (Reading progress → Daily goal: none, or 1 to 40 pages a
+day) is shown with how long the khatam would take at each choice and the
+day it would be complete. Only khatam pages count toward it; review is
+extra.
+
+Chosen as the sleep screen (Clock & sleep, or Reading progress → Sleep
+screen), it shows the khatam as a ring of the 30 juz on the clock's star
+lattice, the day's goal and the pages left in the current juz as bars,
+the day the khatam will be complete at the goal (else at the pace of the
+last two weeks; Gregorian and Hijri), the last seven days as bars (khatam
+pages solid, review hollow, the goal as a dashed line) beside the streak,
+and Sahih al-Bukhari 6464 on keeping to a deed. It is drawn once as the
+reader goes to sleep and never woken for; the day's goal is named by its
+weekday ("Tuesday's goal"), so it reads true the next morning too. The
+daily upkeep redraws it, also when it sets the clock for the first time.
+Without the clock set it shows the khatam and the totals. `cargo run -p
+quran-sim --example progress_preview` renders its states for the X4 (also
+sideways) and the Kobo.
+
 ## Simulator
 
 ```sh
@@ -150,7 +185,7 @@ bitmap cache.
 | G | toggle 16-gray / 1-bit |
 | H | cycle full / top half / bottom half |
 | S | save `out/sim_shotN.png` |
-| Z | sleep (clock or hadith); any key wakes |
+| Z | sleep (clock, reading progress or hadith); any key wakes |
 
 Mouse: left third of the page turns forward, right third back, the middle
 opens the menu; drag horizontally to swipe; tap list rows and keypad keys.

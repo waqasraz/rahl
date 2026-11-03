@@ -797,16 +797,20 @@ impl Reader {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
         };
+        let in_view = self.app.full_view();
         let action = self.app.handle_page(ev, &idx, pd.as_ref());
         self.skip_missing(before, third);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
+        // A full-screen view (the progress after a khatam's last page) comes
+        // up clean, as the page does after a menu.
+        let to_view = !in_view && self.app.full_view();
         match action {
             Action::None => None,
-            Action::Redraw { full } => Some(full || to_reading),
+            Action::Redraw { full } => Some(full || to_reading || to_view),
             Action::Save => {
                 self.dirty = true;
                 self.save_state();
-                Some(to_reading || (self.app.page() != before && self.app.turns_since_full == 0))
+                Some(to_reading || to_view || (self.app.page() != before && self.app.turns_since_full == 0))
             }
         }
     }
@@ -1187,6 +1191,7 @@ pub const GET_WARMTH: i32 = 1;
 pub const GET_ONEBIT: i32 = 2;
 pub const GET_FULL_EVERY: i32 = 3;
 pub const GET_SLEEP_CLOCK: i32 = 4;
+pub const GET_SLEEP_PROGRESS: i32 = 5;
 
 /// # Safety
 /// `r` must come from `midad_open`.
@@ -1201,6 +1206,9 @@ pub unsafe extern "C" fn midad_get(r: *mut Reader, key: i32) -> i32 {
         GET_FULL_EVERY => s.full_refresh_every as i32,
         // The clock is the chosen sleep screen (whether or not the time is set).
         GET_SLEEP_CLOCK => (s.sleep_screen == quran_core::app::SleepScreen::Clock && reader.app.caps.clock) as i32,
+        // The progress is the chosen sleep screen (it gains its dates once
+        // the clock is set).
+        GET_SLEEP_PROGRESS => reader.app.sleep_progress() as i32,
         _ => -1,
     }
 }

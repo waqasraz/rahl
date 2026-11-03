@@ -241,7 +241,7 @@ install again with `out/kobo/full/` and copy the pack back.
 
 Menu → Wi-Fi & updates joins a network (scan, password on the keyboard),
 sets the clock, checks for and installs updates; Menu → Clock & sleep picks
-the sleep screen (hadith or clock), 12/24-hour time, digits, the time zone
+the sleep screen (hadith, clock or reading progress), 12/24-hour time, digits, the time zone
 and a Hijri correction. docs/ota.md has the whole picture; Kobo specifics
 (`crates/quran-kobo/src/net.rs`, findings from Kobo's 3.19 firmware and
 KOReader):
