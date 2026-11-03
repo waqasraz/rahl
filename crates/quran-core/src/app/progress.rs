@@ -94,6 +94,7 @@ impl App {
         }
     }
 
+    /// The chosen sleep screen as the settings rows name it.
     pub(super) fn sleep_screen_label(&self) -> &'static str {
         match self.state.settings.sleep_screen {
             SleepScreen::Hadith => "hadith",
@@ -143,6 +144,8 @@ impl App {
 
     // ---------------------------------------------- Reading progress screen
 
+    /// The rows Reading progress shows, with their labels: "Continue
+    /// khatam here" only when it would move something.
     fn progress_rows(&self) -> Vec<(ProgressRow, &'static str)> {
         let khatam = self.state.progress.khatam;
         let page = self.state.page;
@@ -157,6 +160,9 @@ impl App {
         v
     }
 
+    /// The value under a Reading progress row: the khatam and the streak,
+    /// the goal and today's pages, where the khatam would move, the sleep
+    /// screen.
     fn progress_value(&self, id: ProgressRow) -> String {
         let p = &self.state.progress;
         let page = self.state.page;
@@ -187,6 +193,8 @@ impl App {
         }
     }
 
+    /// Events on Reading progress: move between the rows, open one, or go
+    /// back to the menu.
     pub(super) fn handle_progress(&mut self, ev: Event, cursor: u8) -> Action {
         let rows = self.progress_rows();
         let n = rows.len() as u8;
@@ -217,6 +225,10 @@ impl App {
         }
     }
 
+    /// Open Reading progress row `id` (at `cursor`): the progress full
+    /// screen, the goals, a confirmation before the khatam moves or starts
+    /// again (none to start one when none is in progress), or the next
+    /// sleep screen.
     fn progress_activate(&mut self, id: ProgressRow, cursor: u8) -> Action {
         let back = Box::new(Screen::Progress { cursor });
         let page = self.state.page;
@@ -282,6 +294,7 @@ impl App {
         self.progress_rows().iter().position(|(r, _)| *r == id).unwrap_or(0) as u8
     }
 
+    /// Events on the goal list; leaving it goes back to Reading progress.
     pub(super) fn handle_goal(&mut self, ev: Event, cursor: u8) -> Action {
         let n = GOALS.len() as u16;
         let a = self.handle_list(ev, cursor as u16, n, |app, i| app.pick_goal(i as usize), |c| Screen::Goal { cursor: c as u8 });
@@ -319,6 +332,8 @@ impl App {
         v
     }
 
+    /// The goal list: each goal with the khatam at it, the one in force
+    /// starred, and a note on what counts toward it.
     pub(super) fn render_goal_list(&self, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Daily goal");
@@ -345,6 +360,8 @@ impl App {
         }
     }
 
+    /// The Reading progress screen: its rows, and a note on how the khatam
+    /// is followed.
     pub(super) fn render_progress_list(&self, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Reading progress");

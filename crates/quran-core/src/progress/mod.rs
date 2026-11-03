@@ -171,6 +171,8 @@ impl Progress {
         if finished_before { Read::Completed } else { read }
     }
 
+    /// The khatam in progress is complete on `day`: counted, with the days
+    /// it took when it was read from Al-Fatiha with the clock set.
     fn complete(&mut self, day: Option<Day>) {
         self.on_khatam = false;
         let Some(k) = self.khatam.take() else { return };
@@ -200,6 +202,8 @@ impl Progress {
         self.on_khatam = true;
     }
 
+    /// Count a page read on `day`, of the khatam or not: the day's tally,
+    /// the days kept, the streak.
     fn count_day(&mut self, day: Day, khatam: bool) {
         self.since = Some(self.since.map_or(day, |s| s.min(day)));
         let i = match self.days.binary_search_by_key(&day, |d| d.day) {
