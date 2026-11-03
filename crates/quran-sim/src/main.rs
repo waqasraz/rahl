@@ -538,6 +538,7 @@ fn main() -> Result<()> {
             ("confirm", Screen::Confirm { title: "Install 0.2.61?".into(), lines: vec!["Wi-Fi updates and a clock on the sleep screen.".into(), "The reader downloads the update, checks its signature and restarts into it. Keep it charged.".into()], action: quran_core::app::Confirm::Install, back: Box::new(Screen::Reading) }),
             ("clock_preview", Screen::ClockPreview),
             ("progress", Screen::Progress { cursor: 0 }),
+            ("goal", Screen::Goal { cursor: 7 }),
             ("progress_view", Screen::ProgressView { celebrate: false }),
             ("gray_test", Screen::GrayTest),
         ];
