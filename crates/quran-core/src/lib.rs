@@ -64,7 +64,7 @@ pub fn prefetch_page(
     let layout = layout_page(page, fonts, cfg)?;
     for g in &layout.glyphs {
         if let Some(face) = fonts.face(g.font_id) {
-            cache.warm(face, g.font_id, g.glyph_id, g.scale, g.x);
+            cache.warm(face, g.font_id, g.glyph_id, g.scale, g.x, g.y, g.ink);
         }
     }
     Ok(())

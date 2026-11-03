@@ -21,6 +21,8 @@
 //! gamma=0.8 contrast=1.0  tone curve (see quran_core::output)
 //! diffuse=1             4 tones by error diffusion (0 = fixed band edges)
 //! gray_start=64         ink amount where light gray begins (ToneBands, diffuse=0)
+//! gray_light=81 gray_dark=93  the panel's two grays as ink %, read off the gray test
+//! gray_test=0           1 = a "Gray test" row in Settings (calibration screen)
 //! threshold=110         1-bit threshold
 //! sleep_card=1          show a hadith card while asleep (quran/hadith_480x800.bin, else quran/hadith.bin)
 //! ```
@@ -54,7 +56,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View, Zoom};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
-use quran_core::output::{pack_1bpp, planes_by, to_1bit, Ink, Planes, ToneBands, ToneCurve, ToneMethod};
+use quran_core::output::{pack_1bpp, planes_by, raw_planes, to_1bit, GrayLevels, Planes, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig, TapGate};
 use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
@@ -377,6 +379,7 @@ pub struct Reader {
     curve: ToneCurve,
     bands: ToneBands,
     method: ToneMethod,
+    levels: GrayLevels,
     threshold: u8,
     gray: bool,
     width: usize,
@@ -479,6 +482,7 @@ impl Reader {
             clock: caps & CAP_CLOCK != 0,
             stock_slot: caps & CAP_STOCK_SLOT != 0,
             buttons_only: caps & CAP_TOUCH == 0,
+            gray_test: cfg.get_u32("gray_test", 0) == 1,
         };
         app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
         app.wifi = read_whole(&format!("{BASE_DIR}/wifi.txt"), 4096)
@@ -500,6 +504,7 @@ impl Reader {
             curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
             bands: ToneBands::from_gray_start(cfg.get_u32("gray_start", 64).clamp(1, 252) as u8),
             method: if cfg.get_u32("diffuse", 1) == 0 { ToneMethod::Bands } else { ToneMethod::Diffuse },
+            levels: GrayLevels::from_percent(cfg.get_u32("gray_light", 81), cfg.get_u32("gray_dark", 93)),
             threshold: cfg.get_u32("threshold", 110).min(255) as u8,
             gray: caps & CAP_GRAY != 0,
             width,
@@ -549,17 +554,17 @@ impl Reader {
 
     /// Coverage → panel planes for the current settings.
     fn finish(&mut self) -> Frame {
+        // Bold's thicker glyphs came from the cache; the curve does the rest.
         let ink = self.app.state.settings.ink;
-        if ink == Ink::Bold {
-            self.canvas.embolden();
-        }
         let curve = self.curve.with_ink(ink);
-        if self.app.state.settings.onebit || !self.gray {
+        if self.app.raw_tones() && self.gray {
+            Frame::Gray(raw_planes(&self.canvas))
+        } else if self.app.state.settings.onebit || !self.gray {
             let lum = to_1bit(&self.canvas, &curve, self.threshold);
             let (width, height) = (self.canvas.width, self.canvas.height);
             Frame::Bw { width, height, bits: pack_1bpp(&lum, width, height) }
         } else {
-            Frame::Gray(planes_by(&self.canvas, &curve, &self.bands, self.method))
+            Frame::Gray(planes_by(&self.canvas, &curve, &self.bands, &self.levels, self.method))
         }
     }
 
@@ -1434,10 +1439,10 @@ mod tests {
             assert_eq!(midad_prefetch(r), 1);
             // A frame rendered with another ink weight is not reused.
             let before = (*r).frames.len();
-            (*r).app.state.settings.ink = Ink::Bold;
+            (*r).app.state.settings.ink = quran_core::output::Ink::Bold;
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert!((*r).frames.len() <= before + 1);
-            assert!((*r).frames.iter().all(|(k, _)| k.ink == Ink::Bold as u8 || k.page != (*r).app.page() || k.view != View::TopHalf));
+            assert!((*r).frames.iter().all(|(k, _)| k.ink == quran_core::output::Ink::Bold as u8 || k.page != (*r).app.page() || k.view != View::TopHalf));
             midad_close(r);
         }
     }

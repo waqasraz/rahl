@@ -304,6 +304,14 @@ impl App {
                     Action::Redraw { full: true }
                 }
             },
+            Screen::GrayTest => match ev {
+                Event::Bookmark => Action::None,
+                _ => {
+                    let cursor = self.settings_len().saturating_sub(1);
+                    self.screen = Screen::Settings { cursor };
+                    Action::Redraw { full: true }
+                }
+            },
             _ => return None,
         })
     }
@@ -997,8 +1005,13 @@ impl App {
                 let top = area.y - 150;
                 uifont::draw_text(canvas, &prompt, x, top, 2, 255);
                 canvas.stroke_rounded_rect(x, top + 30, w, 60, 8, 2, 255);
-                let max = ((w - 24) / (6 * UI_ZOOM as i32)).max(4) as usize;
-                let shown = kb.shown_text(max);
+                // As many trailing characters as fit the box.
+                let mut max = kb.text_len().max(4);
+                let mut shown = kb.shown_text(max);
+                while max > 4 && uifont::text_width(&shown, UI_ZOOM) as i32 > w - 30 {
+                    max -= 1;
+                    shown = kb.shown_text(max);
+                }
                 uifont::draw_text(canvas, &shown, x + 12, top + 30 + 30 - 10, UI_ZOOM, 255);
                 // A caret after the text.
                 let cx = x + 12 + uifont::text_width(&shown, UI_ZOOM) as i32 + 2;
@@ -1059,9 +1072,62 @@ impl App {
                     clock::draw(canvas, &a, &self.clock_face(now, self.battery), &l);
                 }
             }
+            Screen::GrayTest => self.draw_gray_test(canvas),
             _ => return false,
         }
         true
+    }
+
+    /// The gray test (drawn in exact tones, see [`App::raw_tones`]): the
+    /// four tones as large patches to photograph, then each gray beside a
+    /// ladder of black-and-white dither of known ink, to match by eye.
+    fn draw_gray_test(&self, canvas: &mut Canvas) {
+        use crate::output::{RAW_DARK, RAW_LIGHT};
+        let c = self.ui_cfg();
+        let (left, right) = (c.margin_left as i32 + 4, c.width as i32 - c.margin_right as i32 - 4);
+        let w = right - left;
+        let mut y = c.margin_top as i32 + 8;
+        uifont::draw_text_centered(canvas, "Gray test", (left + right) / 2, y, UI_ZOOM, 255);
+        y += 7 * UI_ZOOM as i32 + 12;
+        // Four patches: white (framed), light, dark, black.
+        let pw = (w - 3 * 8) / 4;
+        for (i, (cov, name)) in [(0u8, "white"), (RAW_LIGHT, "light"), (RAW_DARK, "dark"), (255, "black")].into_iter().enumerate() {
+            let x = left + i as i32 * (pw + 8);
+            canvas.stroke_rect(x, y, pw, pw, 1, 255);
+            canvas.fill_rect(x + 1, y + 1, pw - 2, pw - 2, cov);
+            uifont::draw_text_centered(canvas, name, x + pw / 2, y + pw + 4, 2, 255);
+        }
+        y += pw + 4 + 14 + 14;
+        // Two ladders: the gray on the left of each rung, dither of `pct`
+        // ink on the right. The number where the halves look the same is
+        // the gray's ink.
+        let col_w = (w - 12) / 2;
+        let rungs = 10;
+        let rung_h = ((c.height as i32 - c.margin_bottom as i32 - 8 - (y + 22)) / rungs).clamp(20, 44);
+        for (col, (cov, name, first)) in [(RAW_LIGHT, "light", 15u32), (RAW_DARK, "dark", 45)].into_iter().enumerate() {
+            let x0 = left + col as i32 * (col_w + 12);
+            uifont::draw_text(canvas, name, x0, y, 2, 255);
+            let label_w = 34;
+            let half = (col_w - label_w) / 2;
+            for r in 0..rungs {
+                let pct = first + 5 * r as u32;
+                let ry = y + 22 + r * rung_h;
+                let mut num = String::new();
+                let _ = write!(num, "{pct}");
+                uifont::draw_text(canvas, &num, x0, ry + (rung_h - 14) / 2 - 2, 2, 255);
+                let (gx, dx) = (x0 + label_w, x0 + label_w + half);
+                canvas.fill_rect(gx, ry, half, rung_h - 4, cov);
+                for py in ry..ry + rung_h - 4 {
+                    for px in dx..dx + half {
+                        if bayer8(px, py) < pct * 64 / 100 {
+                            canvas.blend(px, py, 255);
+                        }
+                    }
+                }
+            }
+        }
+        let note = if self.caps.buttons_only { "Where do both halves match? Any button: back." } else { "Where do both halves match? Tap: back." };
+        uifont::draw_text_centered(canvas, note, (left + right) / 2, y + 22 + rungs * rung_h + 8, 2, 255);
     }
 
     /// A message card: title, rule, word-wrapped lines, centred on the
@@ -1120,13 +1186,13 @@ impl Ui<'_> {
     pub(super) fn notes(&mut self, r: u16, texts: &[&str]) {
         let (x, y0, w, _) = self.row_rect(r);
         let small = UI_ZOOM - 1;
-        let room = ((w - 28) / (6 * small as i32)).max(1) as usize;
+        let room = w - 28;
         let line_h = 7 * small as i32 + 6;
         let mut y = y0 + 4;
         for text in texts {
             let mut line = String::new();
             for word in text.split(' ').filter(|w| !w.is_empty()) {
-                if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > room {
+                if !line.is_empty() && uifont::text_width(&line, small) + uifont::text_width(" ", small) + uifont::text_width(word, small) > room as u32 {
                     uifont::draw_text(self.canvas, &line, x + 14, y, small, 200);
                     y += line_h;
                     line.clear();
@@ -1151,8 +1217,7 @@ impl Ui<'_> {
         let small = UI_ZOOM - 1;
         let ty = y + h / 2 - (7 * small as i32) / 2;
         let vw = uifont::text_width(value, small) as i32;
-        let room = ((w - 28 - vw - 12) / (6 * small as i32)).max(0) as usize;
-        let shown: String = if label.chars().count() > room { label.chars().take(room.saturating_sub(1)).chain(core::iter::once('.')).collect() } else { String::from(label) };
+        let shown = uifont::fit(label, small, w - 28 - vw - 12);
         uifont::draw_text(self.canvas, &shown, x + 14, ty, small, 255);
         uifont::draw_text(self.canvas, value, x + w - 14 - vw, ty, small, 255);
     }
@@ -1192,6 +1257,22 @@ impl Ui<'_> {
 #[allow(dead_code)]
 fn page_of(cursor: u16, len: u16, forward: bool, rows: u16) -> u16 {
     list_page(cursor, len, forward, rows)
+}
+
+/// 8×8 ordered-dither threshold (0..64) at a pixel: a pixel is inked when
+/// its threshold is below `ink% * 64 / 100`, spreading the dots evenly.
+fn bayer8(x: i32, y: i32) -> u32 {
+    const M: [[u8; 8]; 8] = [
+        [0, 32, 8, 40, 2, 34, 10, 42],
+        [48, 16, 56, 24, 50, 18, 58, 26],
+        [12, 44, 4, 36, 14, 46, 6, 38],
+        [60, 28, 52, 20, 62, 30, 54, 22],
+        [3, 35, 11, 43, 1, 33, 9, 41],
+        [51, 19, 59, 27, 49, 17, 57, 25],
+        [15, 47, 7, 39, 13, 45, 5, 37],
+        [63, 31, 55, 23, 61, 29, 53, 21],
+    ];
+    M[y.rem_euclid(8) as usize][x.rem_euclid(8) as usize] as u32
 }
 
 #[cfg(test)]
@@ -1457,3 +1538,4 @@ mod tests {
         assert_eq!((f.hour, f.minute, f.day, f.month), (3, 0, 31, 10));
     }
 }
+

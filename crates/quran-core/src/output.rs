@@ -29,7 +29,8 @@ pub enum Ink {
     Normal,
     /// Steeper tone curve: edge pixels darken, stems stay the same width.
     Dark,
-    /// Dark plus a half-pixel dilation of every stroke.
+    /// Dark's curve plus text glyphs thickened by about 0.6 px a side,
+    /// leaving gaps up to two pixels (harakat, small loops) open.
     Bold,
 }
 
@@ -56,8 +57,8 @@ impl ToneCurve {
     pub fn with_ink(self, ink: Ink) -> ToneCurve {
         match ink {
             Ink::Normal => self,
-            Ink::Dark => ToneCurve { gamma: self.gamma * 0.7, contrast: self.contrast * 1.25 },
-            Ink::Bold => ToneCurve { gamma: self.gamma * 0.6, contrast: self.contrast * 1.4 },
+            // Bold's extra weight comes from thicker glyphs, not the curve.
+            Ink::Dark | Ink::Bold => ToneCurve { gamma: self.gamma * 0.7, contrast: self.contrast * 1.25 },
         }
     }
 
@@ -90,11 +91,9 @@ pub fn to_gray(canvas: &Canvas, curve: &ToneCurve, levels: u16) -> Vec<u8> {
 }
 
 /// Coverage → luminance for a screen: ink weight, then 16-level gray or a
-/// 1-bit threshold. `Ink::Bold` dilates the canvas in place first.
-pub fn finish(canvas: &mut Canvas, base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> Vec<u8> {
-    if ink == Ink::Bold {
-        canvas.embolden();
-    }
+/// 1-bit threshold. (`Ink::Bold`'s thicker strokes come from the glyph
+/// cache, [`crate::GlyphCache::set_bold`].)
+pub fn finish(canvas: &Canvas, base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> Vec<u8> {
     let curve = base.with_ink(ink);
     if onebit {
         to_1bit(canvas, &curve, threshold)
@@ -311,6 +310,47 @@ pub fn to_planes(canvas: &Canvas, curve: &ToneCurve, bands: &ToneBands) -> Plane
 // its length (see docs/eink-antialiasing.md for the measurements).
 // ---------------------------------------------------------------------------
 
+/// How dark the panel's two grays look, as ink 0..=255 (0 = paper,
+/// 255 = black), measured with the gray test screen (`Screen::GrayTest`).
+/// Error diffusion rounds against these, so the closer they are to the
+/// panel's real grays, the more even stroke weight comes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrayLevels {
+    pub light: u8,
+    pub dark: u8,
+}
+
+impl Default for GrayLevels {
+    /// Measured on the X4 Pro (2026-11-03, photo of the gray test, corrected
+    /// for uneven light): light gray ≈ 81 % ink, dark ≈ 93 %. Both sit close
+    /// to black; the evenly spaced guess (33 / 67 %) drew text edges 20–30 %
+    /// heavier than the coverage asked for.
+    fn default() -> Self {
+        GrayLevels::from_percent(81, 93)
+    }
+}
+
+impl GrayLevels {
+    /// From the percentages the gray test reads off (ink, 0..=100). Kept
+    /// strictly between paper and black, light below dark.
+    pub fn from_percent(light: u32, dark: u32) -> Self {
+        let pct = |p: u32| (p.min(100) * 255 / 100) as u8;
+        let light = pct(light).clamp(20, 230);
+        let dark = pct(dark).clamp(light + 10, 250);
+        GrayLevels { light, dark }
+    }
+
+    /// Ink each tone shows.
+    pub fn ink(&self) -> [i32; 4] {
+        [0, self.light as i32, self.dark as i32, 255]
+    }
+
+    /// Luminance each tone shows (for previews).
+    pub fn lum(&self) -> [u8; 4] {
+        [255, 255 - self.light, 255 - self.dark, 0]
+    }
+}
+
 /// How coverage becomes the four tones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToneMethod {
@@ -320,9 +360,6 @@ pub enum ToneMethod {
     #[default]
     Diffuse,
 }
-
-/// Ink (0..=255) each tone shows, from the luminance in [`TONE_LUM`].
-const TONE_INK: [i32; 4] = [255 - TONE_LUM[0] as i32, 255 - TONE_LUM[1] as i32, 255 - TONE_LUM[2] as i32, 255 - TONE_LUM[3] as i32];
 
 /// Most error, in ink units, a pixel takes from its neighbours: a tenth of
 /// full ink. That breaks up the steps of a leaning stem, and is too little
@@ -335,12 +372,13 @@ const DIFFUSE_CLAMP: i32 = 26;
 /// passes its own error on to the ink pixels among its four forward
 /// neighbours, weighted 7 / 3 / 5 / 1 and shared out among those alone, so
 /// no ink leaks onto the paper around a glyph. `put` gets every ink pixel's
-/// tone; paper pixels are skipped (white).
-fn diffuse(canvas: &Canvas, curve: &ToneCurve, mut put: impl FnMut(usize, usize, Tone)) {
+/// tone; paper pixels are skipped (white). Tones show the ink in `levels`.
+fn diffuse(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels, mut put: impl FnMut(usize, usize, Tone)) {
     // Fixed point: 16 steps per ink unit.
     const F: i32 = 16;
+    let tone_ink = levels.ink();
     let ink = curve.lut();
-    let mid = [(TONE_INK[0] + TONE_INK[1]) * F / 2, (TONE_INK[1] + TONE_INK[2]) * F / 2, (TONE_INK[2] + TONE_INK[3]) * F / 2];
+    let mid = [(tone_ink[0] + tone_ink[1]) * F / 2, (tone_ink[1] + tone_ink[2]) * F / 2, (tone_ink[2] + tone_ink[3]) * F / 2];
     let lim = DIFFUSE_CLAMP * F;
     let (w, h) = (canvas.width, canvas.height);
     // Error waiting for each pixel of this row and of the next.
@@ -359,7 +397,7 @@ fn diffuse(canvas: &Canvas, curve: &ToneCurve, mut put: impl FnMut(usize, usize,
             let v = ink[c as usize] as i32 * F + cur[x].clamp(-lim, lim);
             let tone = mid.iter().filter(|&&m| v >= m).count();
             put(x, y, tone as Tone);
-            let e = v - TONE_INK[tone] * F;
+            let e = v - tone_ink[tone] * F;
             if e == 0 {
                 continue;
             }
@@ -399,35 +437,48 @@ fn diffuse(canvas: &Canvas, curve: &ToneCurve, mut put: impl FnMut(usize, usize,
 }
 
 /// Quantize coverage to 4 tones by error diffusion ([`ToneMethod::Diffuse`]).
-pub fn diffuse_tones(canvas: &Canvas, curve: &ToneCurve) -> Vec<Tone> {
+pub fn diffuse_tones(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels) -> Vec<Tone> {
     let w = canvas.width;
     let mut tones = alloc::vec![0u8; w * canvas.height];
-    diffuse(canvas, curve, |x, y, t| tones[y * w + x] = t);
+    diffuse(canvas, curve, levels, |x, y, t| tones[y * w + x] = t);
     tones
 }
 
 /// [`to_planes`] by error diffusion instead of fixed band edges.
-pub fn diffuse_planes(canvas: &Canvas, curve: &ToneCurve) -> Planes {
+pub fn diffuse_planes(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels) -> Planes {
     let mut p = Planes::white(canvas.width, canvas.height);
-    diffuse(canvas, curve, |x, y, t| p.set(x, y, t));
+    diffuse(canvas, curve, levels, |x, y, t| p.set(x, y, t));
     p
 }
 
-/// Planes for `method`; `bands` only matters for [`ToneMethod::Bands`].
-pub fn planes_by(canvas: &Canvas, curve: &ToneCurve, bands: &ToneBands, method: ToneMethod) -> Planes {
+/// Planes for `method`; `bands` only matters for [`ToneMethod::Bands`],
+/// `levels` only for [`ToneMethod::Diffuse`].
+pub fn planes_by(canvas: &Canvas, curve: &ToneCurve, bands: &ToneBands, levels: &GrayLevels, method: ToneMethod) -> Planes {
     match method {
         ToneMethod::Bands => to_planes(canvas, curve, bands),
-        ToneMethod::Diffuse => diffuse_planes(canvas, curve),
+        ToneMethod::Diffuse => diffuse_planes(canvas, curve, levels),
     }
 }
 
-/// Preview luminance for each tone. The real panel's gray levels are not
-/// measured yet; evenly spaced is the starting guess.
-pub const TONE_LUM: [u8; 4] = [255, 170, 85, 0];
+/// Planes for a screen drawn in exact tones (the gray test): coverage 0,
+/// [`RAW_LIGHT`], [`RAW_DARK`] and 255 become white, light, dark and black,
+/// with no tone curve or diffusion in between.
+pub fn raw_planes(canvas: &Canvas) -> Planes {
+    to_planes(canvas, &ToneCurve { gamma: 1.0, contrast: 1.0 }, &ToneBands::default())
+}
+
+/// Coverage that [`raw_planes`] shows as light gray.
+pub const RAW_LIGHT: u8 = 96;
+/// Coverage that [`raw_planes`] shows as dark gray.
+pub const RAW_DARK: u8 = 160;
+
+/// Preview luminance for each tone with the default (measured) levels.
+pub const TONE_LUM: [u8; 4] = [255, 49, 18, 0];
 
 /// Tones → luminance for display on a normal screen.
-pub fn tones_to_lum(tones: &[Tone]) -> Vec<u8> {
-    tones.iter().map(|&t| TONE_LUM[t.min(3) as usize]).collect()
+pub fn tones_to_lum(tones: &[Tone], levels: &GrayLevels) -> Vec<u8> {
+    let lum = levels.lum();
+    tones.iter().map(|&t| lum[t.min(3) as usize]).collect()
 }
 
 #[inline]
@@ -447,6 +498,8 @@ mod tests {
     use super::*;
 
     const LINEAR: ToneCurve = ToneCurve { gamma: 1.0, contrast: 1.0 };
+    /// Evenly spaced grays (the guess before the panel was measured).
+    const EVEN: GrayLevels = GrayLevels { light: 85, dark: 170 };
 
     fn canvas(vals: &[u8], w: usize) -> Canvas {
         Canvas { width: w, height: vals.len() / w, data: vals.to_vec() }
@@ -505,7 +558,7 @@ mod tests {
 
     /// Ink each row shows, over three rows (roughly what the eye averages).
     fn row_weights(tones: &[Tone], w: usize) -> Vec<i32> {
-        let rows: Vec<i32> = tones.chunks(w).map(|r| r.iter().map(|&t| TONE_INK[t as usize]).sum()).collect();
+        let rows: Vec<i32> = tones.chunks(w).map(|r| r.iter().map(|&t| GrayLevels::default().ink()[t as usize]).sum()).collect();
         rows.windows(3).map(|r| r.iter().sum()).collect()
     }
 
@@ -525,7 +578,7 @@ mod tests {
         for (rows, num, den) in [(12.0, 2, 3), (5.0, 1, 1)] {
             let c = leaning_stem(w, h, rows);
             let bands = row_weights(&to_tones(&c, &curve, &ToneBands::default()), w);
-            let diffused = row_weights(&diffuse_tones(&c, &curve), w);
+            let diffused = row_weights(&diffuse_tones(&c, &curve, &GrayLevels::default()), w);
             // Skip the ends, where the error has not settled.
             let (b, d) = (variance(&bands[2..h - 12]), variance(&diffused[2..h - 12]));
             assert!(d * den <= b * num, "1 px per {rows} rows: weight variance {d} diffused, {b} banded");
@@ -542,7 +595,7 @@ mod tests {
             *p = if (x + 3 * y) % 5 == 0 { 0 } else { ((x * 255) / (w - 1)) as u8 };
         }
         let curve = ToneCurve::default();
-        let tones = diffuse_tones(&c, &curve);
+        let tones = diffuse_tones(&c, &curve, &EVEN);
         let lut = curve.lut();
         let mut want = 0i64;
         let mut got = 0i64;
@@ -551,7 +604,7 @@ mod tests {
                 assert_eq!(t, 0, "ink on paper");
             }
             want += lut[cov as usize] as i64;
-            got += TONE_INK[t as usize] as i64;
+            got += EVEN.ink()[t as usize] as i64;
         }
         assert!((got - want).abs() * 50 <= want, "shown ink {got}, wanted {want}");
     }
@@ -562,9 +615,11 @@ mod tests {
         let curve = ToneCurve::default();
         let mut c = Canvas::new(w, h);
         c.data.iter_mut().for_each(|p| *p = crate::layout::CHROME_INK);
-        assert!(diffuse_tones(&c, &curve).iter().all(|&t| t == 2), "a dark-gray mark gained another tone");
+        assert!(diffuse_tones(&c, &curve, &EVEN).iter().all(|&t| t == 2), "a dark-gray mark gained another tone");
+        // At the measured levels it is the (solid) light gray.
+        assert!(diffuse_tones(&c, &curve, &GrayLevels::default()).iter().all(|&t| t == 1), "chrome is not solid light gray");
         c.data.iter_mut().for_each(|p| *p = 255);
-        assert!(diffuse_tones(&c, &curve).iter().all(|&t| t == 3));
+        assert!(diffuse_tones(&c, &curve, &GrayLevels::default()).iter().all(|&t| t == 3));
     }
 
     #[test]
@@ -576,10 +631,38 @@ mod tests {
             let mut c = Canvas::new(30, 30);
             c.data.iter_mut().for_each(|p| *p = ink.chrome(chrome));
             assert!(to_tones(&c, &curve, &ToneBands::default()).iter().all(|&t| t == 2), "{ink:?}: banded chrome is not dark gray");
-            assert!(diffuse_tones(&c, &curve).iter().all(|&t| t == 2), "{ink:?}: diffused chrome is not dark gray");
+            assert!(diffuse_tones(&c, &curve, &EVEN).iter().all(|&t| t == 2), "{ink:?}: diffused chrome is not dark gray");
+            assert!(diffuse_tones(&c, &curve, &GrayLevels::default()).iter().all(|&t| t == 1), "{ink:?}: chrome is not solid light gray at the measured levels");
         }
         assert_eq!(Ink::Normal.chrome(chrome), chrome);
-        assert!(Ink::Bold.chrome(chrome) < Ink::Dark.chrome(chrome) && Ink::Dark.chrome(chrome) < chrome);
+        assert!(Ink::Bold.chrome(chrome) == Ink::Dark.chrome(chrome) && Ink::Dark.chrome(chrome) < chrome);
+    }
+
+    #[test]
+    fn gray_levels_from_the_test_percentages() {
+        assert_eq!(GrayLevels::from_percent(33, 67), GrayLevels { light: 84, dark: 170 });
+        assert_eq!(GrayLevels::default(), GrayLevels { light: 206, dark: 237 });
+        // Out of range or crossed readings stay usable.
+        let g = GrayLevels::from_percent(90, 10);
+        assert!(g.light < g.dark && g.dark < 255 && g.light > 0, "{g:?}");
+        assert_eq!(GrayLevels::default().lum(), TONE_LUM);
+    }
+
+    #[test]
+    fn diffusion_rounds_against_the_measured_grays() {
+        // A flat patch with exactly the measured light gray's ink comes out
+        // all light gray; against the evenly spaced guess it is a mix.
+        let levels = GrayLevels { light: 140, dark: 200 };
+        let mut c = Canvas::new(20, 20);
+        c.data.iter_mut().for_each(|p| *p = 140);
+        assert!(diffuse_tones(&c, &LINEAR, &levels).iter().all(|&t| t == 1));
+        assert!(diffuse_tones(&c, &LINEAR, &EVEN).iter().any(|&t| t != 1));
+    }
+
+    #[test]
+    fn raw_planes_show_the_test_tones() {
+        let c = canvas(&[0, RAW_LIGHT, RAW_DARK, 255], 4);
+        assert_eq!(raw_planes(&c).tones(), [0, 1, 2, 3]);
     }
 
     #[test]
@@ -587,8 +670,8 @@ mod tests {
         // 11 px wide so the last byte of each row is partial.
         let c = leaning_stem(11, 30, 5.0);
         let curve = ToneCurve::default();
-        let p = diffuse_planes(&c, &curve);
-        assert_eq!(p.tones(), diffuse_tones(&c, &curve));
+        let p = diffuse_planes(&c, &curve, &GrayLevels::default());
+        assert_eq!(p.tones(), diffuse_tones(&c, &curve, &GrayLevels::default()));
         for (t, b) in p.tones().iter().zip(p.base_lum()) {
             assert_eq!(*t == 0, b == 255, "base must ink every non-white tone");
         }
@@ -598,8 +681,8 @@ mod tests {
             assert_eq!(p.base[y * 2 + 1] & 0x1F, 0);
             assert_eq!(banded.base[y * 2 + 1] & 0x1F, 0);
         }
-        assert_eq!(planes_by(&c, &curve, &ToneBands::default(), ToneMethod::Bands), banded);
-        assert_eq!(planes_by(&c, &curve, &ToneBands::default(), ToneMethod::Diffuse), p);
+        assert_eq!(planes_by(&c, &curve, &ToneBands::default(), &GrayLevels::default(), ToneMethod::Bands), banded);
+        assert_eq!(planes_by(&c, &curve, &ToneBands::default(), &GrayLevels::default(), ToneMethod::Diffuse), p);
     }
 
     #[test]
