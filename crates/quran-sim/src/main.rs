@@ -36,7 +36,7 @@ use clap::Parser;
 use minifb::{Key, KeyRepeat, MouseButton, MouseMode, Window, WindowOptions};
 use quran_core::app::{parse_networks, Action, App, Event, Persisted, Reply, Request, Screen, UpdateInfo, WifiConfig};
 use quran_core::fontstore::{FontLoader, FontStore};
-use quran_core::output::{planes_by, to_1bit, to_gray, tones_to_lum, Ink, ToneBands, ToneCurve, ToneMethod};
+use quran_core::output::{planes_by, raw_planes, to_1bit, to_gray, tones_to_lum, GrayLevels, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{Canvas, GlyphCache};
 use quran_pack::{PackIndex, PageData};
 
@@ -84,6 +84,16 @@ struct Cli {
     /// (the device's `diffuse=0`).
     #[arg(long)]
     x4_bands: bool,
+    /// X4: ink of the panel's light gray, in percent as the gray test reads
+    /// it (`gray_light` in midad.cfg).
+    #[arg(long, default_value_t = 81)]
+    gray_light: u32,
+    /// X4: ink of the panel's dark gray, in percent (`gray_dark`).
+    #[arg(long, default_value_t = 93)]
+    gray_dark: u32,
+    /// Offer the gray test screen in Settings (`gray_test=1` in midad.cfg).
+    #[arg(long)]
+    gray_test: bool,
     /// Simulate the Kobo Mini panel (600×800) with its layout preset.
     #[arg(long)]
     kobo: bool,
@@ -168,6 +178,7 @@ struct Sim {
     x4_curve: ToneCurve,
     bands: ToneBands,
     method: ToneMethod,
+    levels: GrayLevels,
     /// B/W base of the last X4 render (shown briefly on page turns).
     last_base: Option<Vec<u8>>,
     wifi_path: PathBuf,
@@ -224,27 +235,28 @@ impl Sim {
             canvas.data.resize(canvas.width * canvas.height, 0);
         }
         app.render(&idx, page.as_ref(), &faces, canvas, cache)?;
-        // Ink setting (normal / dark / bold), as `output::finish` does on the device.
+        // Ink setting (normal / dark / bold), as `output::finish` does on the
+        // device (Bold's thicker glyphs came from the cache).
         let ink = self.app.state.settings.ink;
-        if ink == Ink::Bold {
-            self.canvas.embolden();
-        }
         let curve = self.curve.with_ink(ink);
         self.last_base = None;
-        let lum = if self.app.state.settings.onebit {
+        let lum = if self.app.raw_tones() {
+            // The gray test is drawn in exact tones, as the X4 shows it.
+            tones_to_lum(&raw_planes(&self.canvas).tones(), &self.levels)
+        } else if self.app.state.settings.onebit {
             to_1bit(&self.canvas, &curve, self.threshold)
         } else if self.preview == Preview::Ideal {
             to_gray(&self.canvas, &curve, 16)
         } else {
             // Go through the real panel buffers so the preview shows exactly
             // what the device would receive.
-            let planes = planes_by(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands, self.method);
+            let planes = planes_by(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands, &self.levels, self.method);
             let base = planes.base_lum();
             if self.preview == Preview::X4Base {
                 base
             } else {
                 self.last_base = Some(base);
-                tones_to_lum(&planes.tones())
+                tones_to_lum(&planes.tones(), &self.levels)
             }
         };
         Ok((lum, t0.elapsed().as_secs_f64() * 1e3))
@@ -397,7 +409,7 @@ impl Sim {
                 return if self.preview == Preview::Ideal || w == 600 {
                     to_gray(&c, &ToneCurve::default(), 16)
                 } else {
-                    tones_to_lum(&quran_core::clock::planes(&c, &l).tones())
+                    tones_to_lum(&quran_core::clock::planes(&c, &l).tones(), &self.levels)
                 };
             }
         }
@@ -461,6 +473,7 @@ fn main() -> Result<()> {
         x4_curve: ToneCurve { gamma: cli.x4_gamma, contrast: cli.x4_contrast },
         bands: ToneBands::from_gray_start(cli.gray_start),
         method: if cli.x4_bands { ToneMethod::Bands } else { ToneMethod::Diffuse },
+        levels: GrayLevels::from_percent(cli.gray_light, cli.gray_dark),
         last_base: None,
         wifi_path,
         net: SimNet { client, device, clock_set: !cli.clock_unset, manifest: None },
@@ -468,6 +481,7 @@ fn main() -> Result<()> {
     sim.app.wifi = wifi;
     sim.app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
     sim.app.caps.wifi = true;
+    sim.app.caps.gray_test = cli.gray_test;
     sim.app.caps.clock = true;
     sim.app.battery = Some(82);
     if cli.kobo {
@@ -514,6 +528,7 @@ fn main() -> Result<()> {
             ("notice", Screen::Notice { title: "Wi-Fi".into(), lines: vec!["Connected to Home-5G.".into(), "The clock is set: 10:42 PM, Friday 30 October.".into()], back: Box::new(Screen::Reading) }),
             ("confirm", Screen::Confirm { title: "Install 0.2.61?".into(), lines: vec!["Wi-Fi updates and a clock on the sleep screen.".into(), "The reader downloads the update, checks its signature and restarts into it. Keep it charged.".into()], action: quran_core::app::Confirm::Install, back: Box::new(Screen::Reading) }),
             ("clock_preview", Screen::ClockPreview),
+            ("gray_test", Screen::GrayTest),
         ];
         sim.app.now = Some(now_unix());
         for (name, screen) in screens {
@@ -570,7 +585,7 @@ fn main() -> Result<()> {
             let _ = to_gray(&sim.canvas, &sim.curve, 16);
             let t_out = t.elapsed().as_secs_f64() * 1e3;
             let t = Instant::now();
-            let planes = planes_by(&sim.canvas, &sim.x4_curve, &sim.bands, sim.method);
+            let planes = planes_by(&sim.canvas, &sim.x4_curve, &sim.bands, &sim.levels, sim.method);
             let t_planes = t.elapsed().as_secs_f64() * 1e3;
             let tones = planes.tones();
             let mut hist = [0usize; 4];

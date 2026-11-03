@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use quran_core::clock::{self, assets, Face, Insets, Layout};
-use quran_core::output::{tones_to_lum, to_gray, ToneCurve};
+use quran_core::output::{tones_to_lum, to_gray, GrayLevels, ToneCurve};
 use quran_core::Canvas;
 
 fn save(path: &PathBuf, w: u32, h: u32, lum: Vec<u8>) {
@@ -28,7 +28,7 @@ fn main() {
         let mut c = Canvas::new(w as usize, h as usize);
         clock::draw(&mut c, &a, &f, &l);
         let p = clock::planes(&c, &l);
-        let mut lum = tones_to_lum(&p.tones());
+        let mut lum = tones_to_lum(&p.tones(), &GrayLevels::default());
         // Show the bezel as dark so the visible area is obvious.
         for y in 0..h as usize {
             for x in 0..w as usize {

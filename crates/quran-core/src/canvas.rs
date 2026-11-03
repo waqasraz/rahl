@@ -35,38 +35,10 @@ impl Canvas {
         *p = p.saturating_add(cov);
     }
 
-    /// Half-pixel dilation: every pixel takes at least 60% of its darkest
-    /// 4-neighbour. Thickens strokes by about half a pixel on each side
-    /// without filling counters.
-    pub fn embolden(&mut self) {
-        let (w, h) = (self.width, self.height);
-        if w < 2 || h < 2 {
-            return;
-        }
-        let src = self.data.clone();
-        for y in 0..h {
-            let row = y * w;
-            for x in 0..w {
-                let i = row + x;
-                let mut m = 0u8;
-                if x > 0 {
-                    m = m.max(src[i - 1]);
-                }
-                if x + 1 < w {
-                    m = m.max(src[i + 1]);
-                }
-                if y > 0 {
-                    m = m.max(src[i - w]);
-                }
-                if y + 1 < h {
-                    m = m.max(src[i + w]);
-                }
-                let grown = (m as u16 * 153 / 255) as u8;
-                if grown > self.data[i] {
-                    self.data[i] = grown;
-                }
-            }
-        }
+    /// Thicken strokes in place by about `grow` / 255 of a pixel on each
+    /// side; see [`embolden`].
+    pub fn embolden(&mut self, grow: u8) {
+        embolden(&mut self.data, self.width, self.height, grow);
     }
 
     /// Outline of a rectangle with rounded corners (radius `r`), `thickness`
@@ -116,5 +88,68 @@ impl Canvas {
         self.fill_rect(x0, y0 + h - thickness, w, thickness, cov);
         self.fill_rect(x0, y0, thickness, h, cov);
         self.fill_rect(x0 + w - thickness, y0, thickness, h, cov);
+    }
+}
+
+/// Coverage at or above which a pixel counts as stroke for the gap guard.
+const STROKE: u8 = 128;
+/// Gaps this many pixels wide or less are kept open by [`embolden`].
+const GAP_REACH: i32 = 2;
+
+/// Thicken the strokes of a coverage bitmap (`w` × `h`): every pixel takes
+/// at least `grow` / 255 of its darkest 4-neighbour, so a stroke gains about
+/// that much of a pixel on each side.
+///
+/// A paper pixel with stroke within two pixels on both opposite sides (left
+/// and right, or above and below) is in a narrow gap, such as the space
+/// between a haraka and its letter or inside a small loop, and is left
+/// alone, so gaps up to two pixels wide stay open instead of filling in.
+/// Measured on eight pages (examples/bold_weight.rs), Bold this way adds
+/// ~2/3 more ink than Dark and fills ~10% of such gaps; the old whole-page
+/// dilation with its steeper curve filled ~80%.
+pub fn embolden(data: &mut [u8], w: usize, h: usize, grow: u8) {
+    if w < 2 || h < 2 || grow == 0 {
+        return;
+    }
+    let src = data.to_vec();
+    let at = |x: i32, y: i32| if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h { src[y as usize * w + x as usize] } else { 0 };
+    // Stroke within GAP_REACH pixels in direction (dx, dy).
+    let near = |x: i32, y: i32, dx: i32, dy: i32| (1..=GAP_REACH).any(|k| at(x + dx * k, y + dy * k) >= STROKE);
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = y as usize * w + x as usize;
+            let (l, r, u, d) = (at(x - 1, y), at(x + 1, y), at(x, y - 1), at(x, y + 1));
+            if src[i] < STROKE && ((near(x, y, -1, 0) && near(x, y, 1, 0)) || (near(x, y, 0, -1) && near(x, y, 0, 1))) {
+                continue;
+            }
+            let m = l.max(r).max(u).max(d);
+            let grown = (m as u16 * grow as u16 / 255) as u8;
+            if grown > data[i] {
+                data[i] = grown;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embolden_grows_strokes_but_keeps_one_pixel_gaps() {
+        // Strokes with a one-, a two- and a three-pixel gap between them.
+        let (w, h) = (14, 3);
+        let mut c = Canvas::new(w, h);
+        for y in 0..h {
+            for x in [1, 3, 6, 10] {
+                c.data[y * w + x] = 255;
+            }
+        }
+        c.embolden(100);
+        let row = &c.data[w..2 * w];
+        assert_eq!((row[2], row[4], row[5]), (0, 0, 0), "a narrow gap filled: {row:?}");
+        assert_eq!((row[7], row[9]), (100, 100), "the wide gap kept its paper: {row:?}");
+        assert_eq!(row[8], 0);
+        assert_eq!((row[0], row[11]), (100, 100), "outer edges grow: {row:?}");
     }
 }
