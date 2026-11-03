@@ -221,6 +221,11 @@ impl Keyboard {
         s
     }
 
+    /// Characters typed so far.
+    pub fn text_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
     /// The text as shown: stars for a hidden password, the tail when it
     /// is longer than `max_chars`.
     pub fn shown_text(&self, max_chars: usize) -> String {

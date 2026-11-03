@@ -363,6 +363,9 @@ pub enum Screen {
     Confirm { title: String, lines: Vec<String>, action: Confirm, back: Box<Screen> },
     /// The sleep clock, full screen, until any input.
     ClockPreview,
+    /// Patches of the panel's two grays beside dither scales, to measure
+    /// them (see [`crate::output::GrayLevels`]); until any input.
+    GrayTest,
 }
 
 /// The line magnified on the reading screen (double tap; see
@@ -422,12 +425,15 @@ pub struct Caps {
     pub stock_slot: bool,
     /// No touch screen: show the keyboard's cursor.
     pub buttons_only: bool,
+    /// Offer the gray test screen in Settings (a calibration aid, off for
+    /// readers).
+    pub gray_test: bool,
 }
 
 impl Default for Caps {
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
-        Caps { frontlight: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false }
+        Caps { frontlight: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
     }
 }
 
@@ -443,9 +449,10 @@ enum SettingId {
     Warmth,
     Frame,
     Ink,
+    GrayTest,
 }
 
-const SETTINGS_ALL: [(SettingId, &str); 10] = [
+const SETTINGS_ALL: [(SettingId, &str); 11] = [
     (SettingId::Sideways, "Sideways"),
     (SettingId::View, "View"),
     (SettingId::Mode, "Mode"),
@@ -456,6 +463,7 @@ const SETTINGS_ALL: [(SettingId, &str); 10] = [
     (SettingId::Warmth, "Warmth"),
     (SettingId::Frame, "Page border"),
     (SettingId::Ink, "Ink weight"),
+    (SettingId::GrayTest, "Gray test"),
 ];
 const UI_ZOOM: u32 = 3;
 /// Places kept in the stack to go back to.
@@ -625,6 +633,7 @@ impl App {
                 SettingId::Sideways => self.caps.sideways,
                 // Full / half page does not apply to a sideways screen.
                 SettingId::View => self.sideways().is_none(),
+                SettingId::GrayTest => self.caps.gray_test,
                 _ => true,
             })
             .collect()
@@ -632,6 +641,13 @@ impl App {
 
     fn settings_len(&self) -> u8 {
         self.settings().len() as u8
+    }
+
+    /// The screen is drawn in exact tones (the gray test): the frontend
+    /// should convert it with [`crate::output::raw_planes`], not the
+    /// reading curve and diffusion.
+    pub fn raw_tones(&self) -> bool {
+        matches!(self.screen, Screen::GrayTest)
     }
 
     pub fn page(&self) -> u16 {
@@ -1275,8 +1291,13 @@ impl App {
 
     fn cycle_setting(&mut self, item: u8) -> Action {
         let Some(&(id, _)) = self.settings().get(item as usize) else { return Action::None };
+        if id == SettingId::GrayTest {
+            self.screen = Screen::GrayTest;
+            return Action::Redraw { full: true };
+        }
         let s = &mut self.state.settings;
         match id {
+            SettingId::GrayTest => {}
             SettingId::View => s.view = match s.view { View::Full => View::TopHalf, _ => View::Full },
             SettingId::Mode => s.mode = match s.mode { Mode::Mushaf => Mode::Reflow, Mode::Reflow => Mode::Mushaf },
             SettingId::Sideways => {
@@ -1370,6 +1391,7 @@ impl App {
         cache: &mut GlyphCache,
     ) -> Result<(), LayoutError> {
         canvas.clear();
+        cache.set_bold(self.state.settings.ink == Ink::Bold);
         if self.render_extra(fonts, canvas, cache) {
             return Ok(());
         }
@@ -1555,6 +1577,7 @@ impl App {
                         SettingId::Warmth => &warm,
                         SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
                         SettingId::Ink => match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" },
+                        SettingId::GrayTest => "measure the panel's grays",
                     }
                 };
                 for (i, (id, label)) in self.settings().into_iter().enumerate() {
@@ -1566,7 +1589,9 @@ impl App {
                     }
                 }
                 let hint = if self.caps.buttons_only { "Select to change. Back for menu." } else { "Tap to change. Changes save automatically." };
-                ui.notes(self.settings_len() as u16, &[hint]);
+                if (self.settings_len() as u16) < self.rows() {
+                    ui.notes(self.settings_len() as u16, &[hint]);
+                }
             }
             // Drawn by render_extra above.
             Screen::ClockSettings { .. }
@@ -1577,7 +1602,8 @@ impl App {
             | Screen::Working { .. }
             | Screen::Notice { .. }
             | Screen::Confirm { .. }
-            | Screen::ClockPreview => {}
+            | Screen::ClockPreview
+            | Screen::GrayTest => {}
         }
         Ok(())
     }
@@ -1791,14 +1817,17 @@ impl<'a> Ui<'a> {
     fn menu_row(&mut self, r: u16, label: &str, update: bool) {
         let (x, y, w, h) = self.row_rect(r);
         let badge_w = if update { 82 } else { 0 };
-        let size = if crate::uifont::text_width(label, UI_ZOOM) as i32 <= w - 64 - badge_w { UI_ZOOM } else { UI_ZOOM - 1 };
+        // The small size on short (sideways) rows, where the large one's
+        // descenders would touch the card edge, and for long labels.
+        let fits = crate::uifont::text_width(label, UI_ZOOM) as i32 <= w - 64 - badge_w;
+        let size = if fits && h >= 44 { UI_ZOOM } else { UI_ZOOM - 1 };
         crate::uifont::draw_text(self.canvas, label, x + 18, y + (h - 7 * size as i32) / 2, size, 255);
         if update {
             let bx = x + w - 36 - badge_w;
             self.canvas.fill_rect(bx, y + h / 2 - 12, badge_w - 6, 24, 255);
             crate::uifont::draw_text(self.canvas, "UPDATE", bx + 3, y + h / 2 - 7, 2, 0);
         }
-        crate::uifont::draw_text(self.canvas, ">", x + w - 24, y + h / 2 - 7, 2, 255);
+        crate::uifont::chevron(self.canvas, x + w - 20, y + h / 2, 7, true, 255);
     }
 
     fn preference_row(&mut self, r: u16, label: &str, value: &str) {
@@ -1808,16 +1837,11 @@ impl<'a> Ui<'a> {
         let ly = if tall { y + 8 } else { y + h / 2 - 7 };
         crate::uifont::draw_text(self.canvas, label, x + 18, ly, size, 255);
         let available = if tall { w - 64 } else { w - 64 - crate::uifont::text_width(label, size) as i32 - 16 };
-        let limit = (available / 12).max(0) as usize;
-        let text = if value.chars().count() > limit {
-            let mut t: String = value.chars().take(limit.saturating_sub(3)).collect();
-            t.push_str("...");
-            t
-        } else { String::from(value) };
+        let text = crate::uifont::fit(value, 2, available);
         let vx = if tall { x + 18 } else { x + w - 36 - crate::uifont::text_width(&text, 2) as i32 };
         let vy = if tall { y + h - 22 } else { ly };
         crate::uifont::draw_text(self.canvas, &text, vx, vy, 2, 255);
-        crate::uifont::draw_text(self.canvas, ">", x + w - 24, y + h / 2 - 7, 2, 255);
+        crate::uifont::chevron(self.canvas, x + w - 20, y + h / 2, 7, true, 255);
     }
 
     /// Paging controls under the rows, only when the list has more than one page.
@@ -1867,30 +1891,24 @@ impl<'a> Ui<'a> {
                 self.canvas.stroke_rounded_rect(cx + 2, oy, cell - 4, oh, 4, 2, 255);
             }
             let name = idx.surah(surah_of_page(idx, places[i])).map(|s| s.name).unwrap_or_default();
-            let limit = ((cell - 16) / 12).max(3) as usize;
-            let name = if name.chars().count() > limit {
-                let mut short: String = name.chars().take(limit - 3).collect();
-                short.push_str("...");
-                short
-            } else { name };
+            let name = crate::uifont::fit(&name, 2, cell - 16);
             // Two 14px lines. Short cards fit them inside the 2px outline,
             // splitting the spare rows so the lines stay apart.
             let (top, bottom) = if tall {
-                (y + 9, y + h - 19)
+                (y + 8, y + h - 22)
             } else {
                 let spare = (h - 4 - 28).max(0) / 3;
-                (y + 2 + spare, y + h - 16 - spare)
+                (y + 1 + spare, y + h - 17 - spare)
             };
             crate::uifont::draw_text_centered(self.canvas, &name, cx + cell / 2, top, 2, 255);
             let value = alloc::format!("P{} {}/{n}", places[i], i + 1);
             crate::uifont::draw_text_centered(self.canvas, &value, cx + cell / 2, bottom, 2, 255);
         }
-        let ay = y + h / 2 - 10;
         if at > 0 {
-            crate::uifont::draw_text(self.canvas, "<", x + 16, ay, UI_ZOOM, 255);
+            crate::uifont::chevron(self.canvas, x + 24, y + h / 2, 10, false, 255);
         }
         if at + 1 < n {
-            crate::uifont::draw_text(self.canvas, ">", x + w - 16 - 6 * UI_ZOOM as i32, ay, UI_ZOOM, 255);
+            crate::uifont::chevron(self.canvas, x + w - 24, y + h / 2, 10, true, 255);
         }
     }
 
@@ -2018,6 +2036,26 @@ mod tests {
                 assert_ne!(app.state.settings.brightness, 0);
             }
         }
+    }
+
+    #[test]
+    fn gray_test_opens_from_settings_only_when_enabled_and_returns() {
+        let bytes = zoom_pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut app = App::new(Persisted::default());
+        assert!(!app.settings().iter().any(|(id, _)| *id == SettingId::GrayTest));
+        app.caps.gray_test = true;
+        let row = app.settings().iter().position(|(id, _)| *id == SettingId::GrayTest).unwrap() as u8;
+        assert_eq!(row + 1, app.settings_len(), "the gray test is the last row");
+        app.screen = Screen::Settings { cursor: row };
+        let before = app.state.settings;
+        app.handle(Event::Select, &idx);
+        assert_eq!(app.screen, Screen::GrayTest);
+        assert!(app.raw_tones());
+        assert_eq!(app.state.settings, before, "opening the test changed a setting");
+        app.handle(Event::Next, &idx);
+        assert_eq!(app.screen, Screen::Settings { cursor: row });
+        assert!(!app.raw_tones());
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! Rasterized glyph cache (LRU by byte budget).
 //!
-//! Keyed by font id, glyph id, quantized scale and the subpixel x phase
-//! (quarter pixels), so a page re-render is a sequence of bitmap blits.
-//! On the device the cache lives in PSRAM; the budget is set by the caller.
+//! Keyed by font id, glyph id, quantized scale and the subpixel phase of
+//! the glyph origin, so a page re-render is a sequence of bitmap blits.
+//! Origins snap to the nearest phase: [`X_PHASES`] steps a pixel across,
+//! [`Y_PHASES`] down. On the device the cache lives in PSRAM; the budget is
+//! set by the caller.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -13,7 +15,16 @@ use ttf_parser::{Face, GlyphId};
 use crate::canvas::Canvas;
 use crate::raster::{ceil_i32, floor_i32, Sink};
 
-pub const PHASES: u8 = 4;
+/// How far Bold thickens each side of a stroke, in 1/255 px of coverage.
+pub const BOLD_GROW: u8 = 153;
+
+/// Subpixel steps across: an origin is off by at most 1/8 px.
+pub const X_PHASES: u8 = 4;
+/// Subpixel steps down. Marks sit at fractional heights over their base
+/// letters; rounding them to whole pixels moved harakat up to half a pixel
+/// against their letters. Measured on eight pages (examples/glyph_phases.rs):
+/// quarter steps cut the placement error by a third for ~6% more entries.
+pub const Y_PHASES: u8 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GlyphKey {
@@ -21,22 +32,32 @@ pub struct GlyphKey {
     pub glyph_id: u16,
     /// `scale * 4096`, rounded.
     pub scale_q: u32,
-    /// Subpixel x phase, 0..PHASES.
+    /// Subpixel x phase, 0..x phases.
     pub phase: u8,
+    /// Subpixel y phase, 0..y phases.
+    pub yphase: u8,
+    /// Bold growth, 0 = none (see [`GlyphCache::set_bold`]).
+    pub bold: u8,
+}
+
+/// `v` to the nearest of `steps` phases per pixel: (whole pixel, phase).
+fn snap(v: f32, steps: u8) -> (i32, u8) {
+    let s = steps.max(1) as i32;
+    let q = floor_i32(v * s as f32 + 0.5);
+    (q.div_euclid(s), q.rem_euclid(s) as u8)
 }
 
 impl GlyphKey {
-    pub fn new(font_id: u16, glyph_id: u16, scale: f32, x: f32) -> (Self, i32) {
-        let xi = floor_i32(x);
-        let frac = x - xi as f32;
-        let phase = ((frac * PHASES as f32) as u8).min(PHASES - 1);
-        (GlyphKey { font_id, glyph_id, scale_q: (scale * 4096.0 + 0.5) as u32, phase }, xi)
+    /// The key for a glyph with its origin at (`x`, `y`), and the whole
+    /// pixel its bitmap is drawn from.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, x_phases: u8, y_phases: u8) -> (Self, i32, i32) {
+        let (xi, phase) = snap(x, x_phases);
+        let (yi, yphase) = snap(y, y_phases);
+        (GlyphKey { font_id, glyph_id, scale_q: (scale * 4096.0 + 0.5) as u32, phase, yphase, bold: 0 }, xi, yi)
     }
     pub fn scale(&self) -> f32 {
         self.scale_q as f32 / 4096.0
-    }
-    pub fn phase_offset(&self) -> f32 {
-        self.phase as f32 / PHASES as f32
     }
 }
 
@@ -56,14 +77,15 @@ impl GlyphBitmap {
         self.data.len() + core::mem::size_of::<Self>()
     }
 
-    /// Rasterize `glyph` at `scale` with subpixel x offset `phase_offset`,
-    /// y origin on an integer pixel. `None` for glyphs without an outline.
-    pub fn rasterize(r: &mut Rasterizer, face: &Face<'_>, glyph: GlyphId, scale: f32, phase_offset: f32) -> Option<Self> {
+    /// Rasterize `glyph` at `scale` with its origin (`ox`, `oy`) pixels
+    /// right of and below a whole pixel (the subpixel phase). `None` for
+    /// glyphs without an outline.
+    pub fn rasterize(r: &mut Rasterizer, face: &Face<'_>, glyph: GlyphId, scale: f32, ox: f32, oy: f32) -> Option<Self> {
         let bbox = face.glyph_bounding_box(glyph)?;
-        let dx0 = phase_offset + bbox.x_min as f32 * scale;
-        let dx1 = phase_offset + bbox.x_max as f32 * scale;
-        let dy0 = -(bbox.y_max as f32) * scale;
-        let dy1 = -(bbox.y_min as f32) * scale;
+        let dx0 = ox + bbox.x_min as f32 * scale;
+        let dx1 = ox + bbox.x_max as f32 * scale;
+        let dy0 = oy - bbox.y_max as f32 * scale;
+        let dy1 = oy - bbox.y_min as f32 * scale;
         let px0 = floor_i32(dx0) - 1;
         let py0 = floor_i32(dy0) - 1;
         let px1 = ceil_i32(dx1) + 1;
@@ -74,7 +96,7 @@ impl GlyphBitmap {
             return None;
         }
         r.reset(w, h);
-        let mut sink = Sink::new(r, scale, phase_offset - px0 as f32, -(py0 as f32));
+        let mut sink = Sink::new(r, scale, ox - px0 as f32, oy - py0 as f32);
         face.outline_glyph(glyph, &mut sink)?;
         let mut data = alloc::vec![0u8; w * h];
         r.for_each_pixel(|i, a| {
@@ -130,13 +152,60 @@ pub struct GlyphCache {
     used: usize,
     clock: u64,
     rasterizer: Rasterizer,
+    x_phases: u8,
+    y_phases: u8,
+    bold: u8,
     pub hits: u64,
     pub misses: u64,
 }
 
 impl GlyphCache {
     pub fn new(budget_bytes: usize) -> Self {
-        GlyphCache { map: BTreeMap::new(), budget: budget_bytes, used: 0, clock: 0, rasterizer: Rasterizer::new(1, 1), hits: 0, misses: 0 }
+        Self::with_phases(budget_bytes, X_PHASES, Y_PHASES)
+    }
+
+    /// A cache with its own subpixel steps (for measuring the trade-off).
+    pub fn with_phases(budget_bytes: usize, x_phases: u8, y_phases: u8) -> Self {
+        GlyphCache {
+            map: BTreeMap::new(),
+            budget: budget_bytes,
+            used: 0,
+            clock: 0,
+            rasterizer: Rasterizer::new(1, 1),
+            x_phases: x_phases.max(1),
+            y_phases: y_phases.max(1),
+            bold: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// The Bold ink setting: text glyphs (drawn at full ink) are thickened
+    /// one by one as they are rasterized, gaps between strokes kept open
+    /// ([`crate::canvas::embolden`]). Lighter marks (the ayah rings, the
+    /// header frame) and everything not drawn through the cache keep their
+    /// weight. Both weights can sit in the cache at once.
+    pub fn set_bold(&mut self, bold: bool) {
+        self.set_bold_grow(if bold { BOLD_GROW } else { 0 });
+    }
+
+    /// [`set_bold`](Self::set_bold) with its own growth (0 = off).
+    pub fn set_bold_grow(&mut self, grow: u8) {
+        self.bold = grow;
+    }
+
+    fn key(&self, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) -> (GlyphKey, i32, i32) {
+        let (mut k, xi, yi) = GlyphKey::new(font_id, glyph_id, scale, x, y, self.x_phases, self.y_phases);
+        k.bold = if ink == 255 { self.bold } else { 0 };
+        (k, xi, yi)
+    }
+
+    fn rasterize(&mut self, face: &Face<'_>, key: &GlyphKey) -> Option<GlyphBitmap> {
+        let (ox, oy) = (key.phase as f32 / self.x_phases as f32, key.yphase as f32 / self.y_phases as f32);
+        let mut b = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(key.glyph_id), key.scale(), ox, oy)?;
+        // The bitmap has a pixel of padding all round to grow into.
+        crate::canvas::embolden(&mut b.data, b.w as usize, b.h as usize, key.bold);
+        Some(b)
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -162,8 +231,7 @@ impl GlyphCache {
     /// [`draw`](Self::draw) with the coverage scaled by `ink` / 255.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
-        let (key, xi) = GlyphKey::new(font_id, glyph_id, scale, x);
-        let yi = floor_i32(y + 0.5);
+        let (key, xi, yi) = self.key(font_id, glyph_id, scale, x, y, ink);
         self.clock += 1;
         let clock = self.clock;
         if let Some(e) = self.map.get_mut(&key) {
@@ -175,7 +243,7 @@ impl GlyphCache {
             return;
         }
         self.misses += 1;
-        let bitmap = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(glyph_id), key.scale(), key.phase_offset());
+        let bitmap = self.rasterize(face, &key);
         if let Some(b) = &bitmap {
             b.blit_ink(canvas, xi, yi, ink);
         }
@@ -187,14 +255,15 @@ impl GlyphCache {
 
     /// Rasterize a glyph into the cache without drawing it (used to
     /// pre-render the next page while idle).
-    pub fn warm(&mut self, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32) {
-        let (key, _) = GlyphKey::new(font_id, glyph_id, scale, x);
+    #[allow(clippy::too_many_arguments)]
+    pub fn warm(&mut self, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
+        let (key, _, _) = self.key(font_id, glyph_id, scale, x, y, ink);
         self.clock += 1;
         if let Some(e) = self.map.get_mut(&key) {
             e.last_used = self.clock;
             return;
         }
-        let bitmap = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(glyph_id), key.scale(), key.phase_offset());
+        let bitmap = self.rasterize(face, &key);
         let bytes = bitmap.as_ref().map(|b| b.bytes()).unwrap_or(32);
         self.evict_for(bytes);
         self.used += bytes;
@@ -243,7 +312,7 @@ mod tests {
     #[test]
     fn eviction_frees_the_oldest_in_a_batch() {
         let mut c = GlyphCache::new(10 * 32);
-        let key = |g: u16| GlyphKey { font_id: 1, glyph_id: g, scale_q: 4096, phase: 0 };
+        let key = |g: u16| GlyphKey { font_id: 1, glyph_id: g, scale_q: 4096, phase: 0, yphase: 0, bold: 0 };
         // Ten outline-less entries (32 bytes each) fill the budget.
         for g in 0..10 {
             c.clock += 1;
@@ -261,12 +330,19 @@ mod tests {
     }
 
     #[test]
-    fn key_phase() {
-        let (k, xi) = GlyphKey::new(1, 2, 0.5, 10.6);
-        assert_eq!(xi, 10);
-        assert_eq!(k.phase, 2);
-        let (k, xi) = GlyphKey::new(1, 2, 0.5, -0.3);
-        assert_eq!(xi, -1);
-        assert_eq!(k.phase, 2);
+    fn key_phase_is_the_nearest() {
+        let key = |x: f32, y: f32| GlyphKey::new(1, 2, 0.5, x, y, 4, 2);
+        // 10.6 is nearest 10.5 (phase 2), 10.9 nearest 11.0 (next pixel).
+        let (k, xi, _) = key(10.6, 0.0);
+        assert_eq!((xi, k.phase), (10, 2));
+        let (k, xi, _) = key(10.9, 0.0);
+        assert_eq!((xi, k.phase), (11, 0));
+        let (k, xi, _) = key(-0.3, 0.0);
+        assert_eq!((xi, k.phase), (-1, 3));
+        // Half-pixel steps down.
+        let (k, _, yi) = key(0.0, 7.3);
+        assert_eq!((yi, k.yphase), (7, 1));
+        let (k, _, yi) = key(0.0, 7.8);
+        assert_eq!((yi, k.yphase), (8, 0));
     }
 }
