@@ -153,8 +153,102 @@ edges), across-stroke diffusion by the local gradient, wider kernels
 (Jarvis–Judice–Ninke, Sierra), a dead zone instead of the clamp. Plain
 round-to-nearest bands sit in between (15.5 / 9.9).
 
-The error is computed against `TONE_LUM`, which is still a guess for the
-panel's two grays; measuring them would sharpen both methods.
+The error is computed against the panel's two grays (`GrayLevels`), which
+start as an evenly spaced guess; measuring them sharpens the diffusion.
+
+## Measuring the two grays (2026-11-03)
+
+`gray_light` / `gray_dark` in `midad.cfg` (ink %, defaults 81 / 93 since the measurement below; 33 / 67 before) set the
+levels the diffusion rounds against (`quran_core::output::GrayLevels`; the
+simulator takes `--gray-light` / `--gray-dark`). To measure them, put
+`gray_test=1` in `midad.cfg`: Settings then ends with a **Gray test** row.
+The screen is drawn in exact tones, with no curve and no diffusion
+(`App::raw_tones`, `output::raw_planes`):
+
+- four large patches, white / light / dark / black, to photograph;
+- two ladders, each rung the gray on the left and black-and-white Bayer
+  dither of a known ink % on the right (light 40–85, dark 55–100; first
+  15–60 and 45–90, which the X4 Pro's grays turned out to lie beyond).
+
+Either reading works:
+
+1. **Photo** (preferred). Even, diffuse light, no glare, phone square to
+   the screen, exposure locked on the white patch. From the image, decode
+   sRGB to linear and take
+   `ink = (L_white - L_patch) / (L_white - L_black)` for light and dark.
+2. **By eye.** At reading distance, the rung where both halves look the
+   same. One-pixel dither spreads a little on e-ink (dot gain), so the
+   dither reads somewhat darker than its number; by-eye readings run a few
+   percent low against the photo.
+
+Then set `gray_light` / `gray_dark` (and, once settled, the defaults in
+`GrayLevels`, so readers updating over the air get them too).
+
+**Result, X4 Pro (2026-11-03).** One photo (phone, daylight), each patch
+divided by the paper right beside it to cancel the uneven light (the paper
+varied ±10 % across the screen): **light gray ≈ 81 % ink, dark gray ≈ 93 %**.
+Both sit near black; the light patch is darker than the 60 % rung of its
+ladder (the dither ladders, after dot gain, read 16–80 % and 51–94 %). These
+are now the defaults (`GrayLevels::default`, `gray_light=81 gray_dark=93`).
+
+What it changes (`--example gray_levels`, eight pages, ink=dark, tones shown
+at the measured levels against the ink the curve asks for, blur σ 1 px):
+
+| rounding against | blur RMS ×1000 | ink shown | faint edge px (< 30 %) inked |
+|---|---|---|---|
+| the old guess 33 / 67 % | 76.0 | 120 % | 50 % |
+| the measured 81 / 93 % | 22.8 | 100 % | 0 % |
+
+With the guess, every edge pixel the diffusion made "light" showed at 81 %,
+so text came out about a fifth heavier than its coverage. Now faint edge
+pixels go to paper and their ink moves into the stroke. Raising
+`DIFFUSE_CLAMP` (tried 26–1000) changes the error by under 10 %, so it stays.
+The ayah rings and header frame (`CHROME_INK`) now come out as solid light
+gray (81 %), a step lighter than the text, instead of dark gray (93 %).
+
+## Bold (2026-11-03)
+
+Bold used to dilate the whole canvas (every pixel ≥ 60 % of its darkest
+neighbour) and steepen the curve to gamma ×0.6, contrast ×1.4. That
+thickened the ayah rings, the header frame and the menus along with the text,
+and filled the narrow gaps between harakat and their letters and inside
+small loops (و, ه, ص, the صلى sign). Now the glyph cache thickens each text
+glyph on its own as it is rasterized (`GlyphCache::set_bold`,
+`canvas::embolden`): every pixel grows to 60 % of its darkest 4-neighbour,
+except a paper pixel with stroke within two pixels on both opposite sides,
+which is a narrow gap and stays paper. Bold uses Dark's curve. Marks drawn
+lighter than the text (`CHROME_INK`) and anything drawn outside the cache
+keep their weight.
+
+Measured on eight pages (`cargo run --release -p quran-sim --example
+bold_weight`), X4 tones, against Normal. The example rounds against
+`GrayLevels::default()`; the first columns are from before the panel was
+measured (evenly spaced 33 / 67 %), the last are what it prints now (81 /
+93 %):
+
+| | ink, 33/67 | gaps filled, 33/67 | ink, 81/93 | gaps filled, 81/93 |
+|---|---|---|---|---|
+| dark | 130 % | 0.4 % | 130 % | 0.0 % |
+| old bold | 247 % | 79 % | 247 % | 76 % |
+| new bold | 205 % | 10 % | 205 % | 0.7 % |
+
+## Subpixel glyph placement (2026-11-03)
+
+The glyph cache used to floor x to a quarter pixel (up to 1/4 px off,
+always leftwards) and round y to a whole pixel (up to 1/2 px). Marks sit at
+fractional heights over their letters, so the y rounding moved harakat up to
+half a pixel against their base. Now both snap to the nearest quarter pixel
+(`cache::X_PHASES`, `Y_PHASES`). Against an exact (uncached) render of eight
+pages (`--example glyph_phases`), RMS ×1000 over ink:
+
+| | coverage | X4 tones, blur σ 1 | cache entries | KiB |
+|---|---|---|---|---|
+| x floor /4, y whole px (old) | 120.0 | 45.0 | 1065 | 1688 |
+| x nearest /4, y whole px | 112.8 | 42.3 | 1065 | 1702 |
+| x nearest /4, y /4 (now) | 76.0 | 28.6 | 1132 | 1780 |
+| x nearest /8, y /2 | 84.5 | 31.6 | 1138 | 1758 |
+
+The device's cache budget (3 MiB) holds this easily.
 
 ## Other prior art
 

@@ -1514,7 +1514,7 @@ fn main() {
     app.cfg = layout;
     // The Mini has no front light; Mode B is not rendered by this build. It
     // has Wi-Fi and an RTC, so the clock and updates are on offer.
-    app.caps = Caps { frontlight: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false };
+    app.caps = Caps { frontlight: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false, gray_test: false };
     app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
     let wifi_path = base.join("wifi.txt");
     app.wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
