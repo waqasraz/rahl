@@ -278,6 +278,18 @@ impl Reader {
         }
     }
 
+    /// The reading progress as a `width`×`height` luminance frame, when it
+    /// is the chosen sleep screen.
+    fn progress_frame(&self, width: usize, height: usize) -> Option<Vec<u8>> {
+        if !self.app.sleep_progress() {
+            return None;
+        }
+        let idx = PackIndex::parse(&self.idx_bytes).ok()?;
+        let _phase = watchdog::enter(Phase::Render, 0);
+        let mut c = Canvas::new(width, height);
+        self.app.draw_sleep_progress(&idx, &mut c).then(|| quran_core::progress::face::gray16(&c))
+    }
+
     /// Draw one sleep card (see `quran_core::hadith`) as a luminance frame.
     fn card_frame(&mut self, bytes: &[u8]) -> Result<Vec<u8>, String> {
         let card = Card::parse(bytes).map_err(|e| format!("{e:?}"))?;
@@ -336,16 +348,20 @@ impl Reader {
             _ => ev,
         };
         let page = page_data(&idx, &self.pages_bin, self.app.page());
+        let in_view = self.app.full_view();
         let action = self.app.handle_page(ev, &idx, page.as_ref());
         self.skip_missing(before);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
+        // A full-screen view (the progress after a khatam's last page) comes
+        // up clean, as the page does after a menu.
+        let to_view = !in_view && self.app.full_view();
         match action {
             Action::None => None,
-            Action::Redraw { full } => Some(full || to_reading),
+            Action::Redraw { full } => Some(full || to_reading || to_view),
             Action::Save => {
                 self.save_state(log);
                 // `go_to` resets the counter on the turn that earned a full refresh.
-                Some(to_reading || (self.app.page() != before && self.app.turns_since_full == 0))
+                Some(to_reading || to_view || (self.app.page() != before && self.app.turns_since_full == 0))
             }
         }
     }
@@ -857,7 +873,14 @@ fn sleep_cycle(
     // clock that is not set shows a card until the upkeep sets it).
     let t = Instant::now();
     let mut clock = ClockSleep::start(&reader.app, fb, log);
-    if clock.is_none() {
+    // The reading progress: drawn once, nothing to wake for.
+    let progress = if clock.is_none() { reader.progress_frame(fb.width, fb.height) } else { None };
+    if let Some(lum) = progress {
+        fb.blit(&lum);
+        let _ = fb.refresh(true, fb::WAVEFORM_GC16);
+        fb.wait_previous();
+        log.line(&format!("sleep progress drawn in {:.1} ms", t.elapsed().as_secs_f64() * 1e3));
+    } else if clock.is_none() {
         let card = cards.and_then(|c| c.next()).and_then(|bytes| match reader.card_frame(&bytes) {
             Ok(lum) => Some(lum),
             Err(e) => {

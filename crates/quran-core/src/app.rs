@@ -8,10 +8,12 @@
 
 mod keyboard;
 pub mod net;
+mod progress;
 mod screens;
 
 pub use keyboard::{Keyboard, Purpose as KeyboardPurpose};
 pub use net::{parse_networks, Network, Reply, Request, UpdateInfo, WifiConfig};
+pub use progress::MIN_READ_S;
 pub use screens::{Confirm, UPKEEP_EVERY_S, UPKEEP_RETRY_S, ZONE_AUTO};
 use screens::Origin;
 
@@ -29,6 +31,7 @@ use crate::fonts::FontSource;
 use crate::layout::{layout_page, LayoutConfig, LayoutError, SIDEWAYS_LINES};
 use crate::ornament::Frame;
 use crate::output::Ink;
+use crate::progress::Progress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -61,6 +64,9 @@ pub enum SleepScreen {
     Hadith,
     /// The clock (time, Hijri and Gregorian dates), kept current.
     Clock,
+    /// Reading progress: the khatam, the pace, the last days (see
+    /// [`crate::progress::face`]); drawn once, never woken for.
+    Progress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +176,8 @@ pub struct Persisted {
     /// The stack of places left by jumps, most recent first (see
     /// [`App::places`]).
     pub places: Vec<u16>,
+    /// The khatam, pages read by day, the streak.
+    pub progress: Progress,
 }
 
 impl Default for Persisted {
@@ -181,6 +189,7 @@ impl Default for Persisted {
             time: TimeState::default(),
             zoom: None,
             places: Vec::new(),
+            progress: Progress::default(),
         }
     }
 }
@@ -208,7 +217,7 @@ impl Persisted {
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
         let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
-        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock" });
+        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress" });
         let _ = writeln!(out, "clock_24h={}", s.clock_24h as u8);
         let _ = writeln!(out, "arabic_digits={}", s.arabic_digits as u8);
         let _ = writeln!(out, "hijri_adjust={}", s.hijri_adjust);
@@ -226,6 +235,7 @@ impl Persisted {
             let _ = write!(out, "{}{}", if i > 0 { "," } else { "" }, p);
         }
         let _ = writeln!(out);
+        self.progress.write(&mut out);
         let t = &self.time;
         let _ = writeln!(out, "zone={}", t.zone);
         let _ = writeln!(out, "posix={}", t.posix);
@@ -266,7 +276,13 @@ impl Persisted {
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
                 "frame" => p.settings.frame = match v { "ornate" => Frame::Ornate, "plain" => Frame::Plain, _ => Frame::Off },
                 "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
-                "sleep_screen" => p.settings.sleep_screen = if v == "clock" { SleepScreen::Clock } else { SleepScreen::Hadith },
+                "sleep_screen" => {
+                    p.settings.sleep_screen = match v {
+                        "clock" => SleepScreen::Clock,
+                        "progress" => SleepScreen::Progress,
+                        _ => SleepScreen::Hadith,
+                    }
+                }
                 "clock_24h" => p.settings.clock_24h = num == Some(1),
                 "arabic_digits" => p.settings.arabic_digits = num == Some(1),
                 "hijri_adjust" => p.settings.hijri_adjust = v.parse::<i8>().map(|n| n.clamp(-2, 2)).unwrap_or(0),
@@ -294,7 +310,9 @@ impl Persisted {
                 "update_build" => p.time.update_build = v.parse().unwrap_or(0),
                 "update_version" => p.time.update_version = String::from(v),
                 "update_notes" => p.time.update_notes = String::from(v),
-                _ => {}
+                _ => {
+                    p.progress.read_key(k, v);
+                }
             }
         }
         p
@@ -363,6 +381,12 @@ pub enum Screen {
     Confirm { title: String, lines: Vec<String>, action: Confirm, back: Box<Screen> },
     /// The sleep clock, full screen, until any input.
     ClockPreview,
+    /// Reading progress: show it, move or restart the khatam, choose it for
+    /// the sleep screen.
+    Progress { cursor: u8 },
+    /// The progress, full screen, until any input: back to Reading
+    /// progress, or (`celebrate`: a khatam was just completed) the page.
+    ProgressView { celebrate: bool },
     /// Patches of the panel's two grays beside dither scales, to measure
     /// them (see [`crate::output::GrayLevels`]); until any input.
     GrayTest,
@@ -388,6 +412,7 @@ enum MenuId {
     Surah,
     Juz,
     Bookmarks,
+    Progress,
     Settings,
     Clock,
     Network,
@@ -395,11 +420,12 @@ enum MenuId {
     Zoom,
 }
 
-const MENU_ALL: [(MenuId, &str); 9] = [
+const MENU_ALL: [(MenuId, &str); 10] = [
     (MenuId::GoTo, "Go to page"),
     (MenuId::Surah, "Surah"),
     (MenuId::Juz, "Juz"),
     (MenuId::Bookmarks, "Bookmarks"),
+    (MenuId::Progress, "Reading progress"),
     (MenuId::Settings, "Settings"),
     (MenuId::Clock, "Clock & sleep"),
     (MenuId::Network, "Wi-Fi & updates"),
@@ -502,6 +528,12 @@ pub struct App {
     pub zoom: Option<Zoom>,
     /// The place the one-row card shows: an index into [`App::places`].
     pub card: u8,
+    /// When the page on screen came up (Unix seconds, when the clock is
+    /// set), to tell reading it from flipping past it (see `note_read`).
+    arrived: Option<i64>,
+    /// The page on screen is counted as read already (a turn on at the
+    /// last page, which stays).
+    counted: bool,
 }
 
 impl App {
@@ -523,6 +555,8 @@ impl App {
             origin: Origin::Screen,
             zoom,
             card: 0,
+            arrived: None,
+            counted: false,
         }
     }
 
@@ -650,6 +684,13 @@ impl App {
         matches!(self.screen, Screen::GrayTest)
     }
 
+    /// A full-screen view (the clock, the progress, the gray test): coming
+    /// to one from another screen deserves a full refresh, as going back to
+    /// the page does.
+    pub fn full_view(&self) -> bool {
+        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest)
+    }
+
     pub fn page(&self) -> u16 {
         self.state.page
     }
@@ -693,9 +734,10 @@ impl App {
                 SIDEWAYS_ROWS
             }
         } else if matches!(self.screen, Screen::Menu { .. }) {
-            // One sliding places card leaves room for settings-sized rows.
-            10
-        } else if matches!(self.screen, Screen::Settings { .. } | Screen::ClockSettings { .. } | Screen::Network { .. }) {
+            // One sliding places card leaves room for settings-sized rows
+            // (one more for the zoom action on button-only readers).
+            10.max(self.menu_items().len() as u16 + u16::from(!self.places().is_empty()))
+        } else if matches!(self.screen, Screen::Settings { .. } | Screen::ClockSettings { .. } | Screen::Network { .. } | Screen::Progress { .. }) {
             10
         } else {
             ROWS
@@ -761,6 +803,8 @@ impl App {
             return Action::Redraw { full: false };
         }
         self.state.page = page;
+        self.arrived = self.now;
+        self.counted = false;
         // Reading on into a place (or next to it): they are one place now.
         self.state.places.retain(|&p| p.abs_diff(page) > 1);
         self.turns_since_full += 1;
@@ -786,7 +830,8 @@ impl App {
         self.advance(forward != self.state.settings.swap_direction)
     }
 
-    /// Advance by one unit of reading, `forward` as it is.
+    /// Advance by one unit of reading, `forward` as it is. Turning on from
+    /// a page's last screen counts the page as read (see `note_read`).
     fn advance(&mut self, forward: bool) -> Action {
         if self.sideways().is_some() {
             let third = self.state.settings.third.min(2);
@@ -799,7 +844,11 @@ impl App {
                     self.state.settings.third = third - 1;
                     Action::Save
                 }
-                true if self.state.page < PAGE_COUNT => self.go_to(self.state.page + 1),
+                true if self.state.page < PAGE_COUNT => {
+                    self.note_read();
+                    self.go_to(self.state.page + 1)
+                }
+                true => self.read_last_page(),
                 false if self.state.page > 1 => {
                     let a = self.go_to(self.state.page - 1);
                     // Land on the last third of the previous page.
@@ -820,9 +869,10 @@ impl App {
             }
             (View::BottomHalf, true) | (View::Full, true) => {
                 if self.state.page < PAGE_COUNT {
+                    self.note_read();
                     self.go_to(self.state.page + 1)
                 } else {
-                    Action::None
+                    self.read_last_page()
                 }
             }
             (View::TopHalf, false) | (View::Full, false) => {
@@ -911,8 +961,10 @@ impl App {
             self.zoom = Some(Zoom { line, forward });
             return Action::Redraw { full: false };
         }
+        let at = (self.state.page, self.state.settings.view, self.state.settings.third);
         let a = self.advance(forward);
-        if a != Action::None {
+        // Moved on (not just the last page counted where it stands).
+        if (self.state.page, self.state.settings.view, self.state.settings.third) != at {
             let c = self.layout_config();
             self.zoom = Some(if forward { Zoom { line: c.first_line, forward } } else { Zoom { line: c.first_line + c.line_count - 1, forward } });
         }
@@ -1270,6 +1322,7 @@ impl App {
                 self.screen = Screen::JuzList { cursor: cur - 1 };
             }
             MenuId::Bookmarks => self.screen = Screen::Bookmarks { cursor: 0 },
+            MenuId::Progress => self.screen = Screen::Progress { cursor: 0 },
             MenuId::Settings => self.screen = Screen::Settings { cursor: 0 },
             MenuId::Clock => self.screen = Screen::ClockSettings { cursor: 0 },
             MenuId::Network => self.screen = Screen::Network { cursor: 0 },
@@ -1595,6 +1648,8 @@ impl App {
                     ui.notes(self.settings_len() as u16, &[hint]);
                 }
             }
+            Screen::Progress { cursor } => self.render_progress_list(*cursor, fonts, canvas, cache),
+            Screen::ProgressView { celebrate } => self.render_progress_view(idx, canvas, *celebrate),
             // Drawn by render_extra above.
             Screen::ClockSettings { .. }
             | Screen::Zones { .. }
@@ -2131,6 +2186,9 @@ mod tests {
         assert_eq!(app.turn(false), Action::None);
         app.state.page = PAGE_COUNT;
         app.state.settings.third = 2;
+        // Turning on from the last page counts it as read (once).
+        assert_eq!(app.turn(true), Action::Save);
+        assert_eq!((app.page(), app.state.settings.third), (PAGE_COUNT, 2));
         assert_eq!(app.turn(true), Action::None);
     }
 
@@ -2447,8 +2505,8 @@ mod tests {
         app.caps.sideways = true;
         app.state.settings.sideways = Sideways::Left;
         assert_eq!(app.menu()[0].0, MenuId::Places);
-        assert!(app.menu().len() as u16 <= app.rows());
         app.handle(Event::Menu, &idx);
+        assert!(app.menu().len() as u16 <= app.rows());
         app.handle(Event::Next, &idx);
         assert_eq!((app.screen.clone(), app.card), (Screen::Menu { cursor: 0 }, 1));
         app.handle(Event::Swipe { dx: 40 }, &idx);

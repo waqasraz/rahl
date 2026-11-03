@@ -23,6 +23,7 @@ pub mod hijri;
 pub mod layout;
 pub mod ornament;
 pub mod output;
+pub mod progress;
 pub mod raster;
 pub mod reflow;
 pub mod time;

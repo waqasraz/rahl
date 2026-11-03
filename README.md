@@ -118,6 +118,29 @@ OFL) by `quran-build clock-assets` and embedded in the firmware
 without the card. `cargo run -p quran-sim --example clock_preview` renders
 it for the X4 and the Kobo.
 
+## Reading progress
+
+Menu → Reading progress follows the reading (`quran_core::progress`). A
+page counts when the reader turns on from it after at least 20 seconds on
+it, so flipping through to find a place does not. The khatam follows the
+reader through the Quran in order: it begins when Al-Fatiha is read (or
+at the page being read, with "Continue khatam here", for one begun on
+paper), and reading its next page, or a page or two past it, moves it on.
+Reading anywhere else (review, al-Kahf on a Friday) counts toward the
+day's pages and the streak and leaves the khatam where it is; the places
+card brings the reader back to it. A turn on from page 604 completes it.
+
+Chosen as the sleep screen (Clock & sleep, or Reading progress → Sleep
+screen), it shows the khatam as a ring of the 30 juz on the clock's star
+lattice, the pages left in the current juz as a bar, the day the khatam
+will be complete at the pace of the last two weeks (Gregorian and Hijri),
+the last seven days as bars (khatam pages solid, review hollow) beside
+the streak, and Sahih al-Bukhari 6464 on keeping to a deed. It is drawn
+once as the reader goes to sleep and never woken for (only the daily
+upkeep redraws it). Without the clock set it shows the khatam and the
+totals. `cargo run -p quran-sim --example progress_preview` renders its
+states for the X4 (also sideways) and the Kobo.
+
 Wi-Fi is switched on only to set the clock and to fetch updates (Menu →
 Wi-Fi & updates; also for a few seconds once a day while the reader
 sleeps, and not again for six hours when that fails). Every merge
@@ -150,7 +173,7 @@ bitmap cache.
 | G | toggle 16-gray / 1-bit |
 | H | cycle full / top half / bottom half |
 | S | save `out/sim_shotN.png` |
-| Z | sleep (clock or hadith); any key wakes |
+| Z | sleep (clock, reading progress or hadith); any key wakes |
 
 Mouse: left third of the page turns forward, right third back, the middle
 opens the menu; drag horizontally to swipe; tap list rows and keypad keys.
