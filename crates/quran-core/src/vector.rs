@@ -262,6 +262,39 @@ impl Path {
     }
 }
 
+/// Fill an axis-aligned rectangle like `Path::rect(..).fill(..)`, each pixel
+/// covered by the area it shares with the rectangle, without the
+/// rasterizer's buffer: that buffer is 4 bytes a pixel of the box, so a
+/// screen-sized rectangle asked the X4 for 1.4 MB in one piece.
+pub fn fill_rect(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, ink: u8, mode: Mode) {
+    if !(w > 0.0 && h > 0.0) {
+        return;
+    }
+    let (x1, y1) = (x + w, y + h);
+    let cols = floor_i32(x).max(0)..ceil_i32(x1).min(canvas.width as i32);
+    let rows = floor_i32(y).max(0)..ceil_i32(y1).min(canvas.height as i32);
+    let span = |p: i32, a: f32, b: f32| (b.min(p as f32 + 1.0) - a.max(p as f32)).max(0.0);
+    let k = ink as f32;
+    for py in rows {
+        let ay = span(py, y, y1);
+        let row = py as usize * canvas.width;
+        for px in cols.clone() {
+            let a = (ay * span(px, x, x1)).min(1.0);
+            if a <= 0.002 {
+                continue;
+            }
+            let i = row + px as usize;
+            let old = canvas.data[i] as f32;
+            let new = match mode {
+                Mode::Add => old + a * k,
+                Mode::Over => old * (1.0 - a) + a * k,
+                Mode::Erase => old * (1.0 - a),
+            };
+            canvas.data[i] = (new + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// A straight stroke from (`x0`, `y0`) to (`x1`, `y1`), `width` px wide,
 /// with flat ends.
 pub fn line(canvas: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: u8) {
