@@ -558,10 +558,21 @@ fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec,
 }
 
 impl PageLayout {
-    fn draw_frames(&self, canvas: &mut Canvas) {
+    /// The plain header frames (drawn first, before the glyphs).
+    pub fn draw_frames(&self, canvas: &mut Canvas) {
         for f in &self.frames {
             canvas.stroke_rect(f.x, f.y, f.w, f.h, 2, 255);
             canvas.stroke_rect(f.x + 4, f.y + 4, f.w - 8, f.h - 8, 1, 255);
+        }
+    }
+
+    /// Glyph `i` through the glyph bitmap cache, as
+    /// [`draw_cached`](Self::draw_cached) draws it (nothing when its font
+    /// is not loaded).
+    pub fn draw_glyph_cached(&self, i: usize, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut crate::cache::GlyphCache) {
+        let g = &self.glyphs[i];
+        if let Some(face) = fonts.face(g.font_id) {
+            cache.draw_ink(canvas, face, g.font_id, g.glyph_id, g.scale, g.x, g.y, g.ink);
         }
     }
 
@@ -578,10 +589,8 @@ impl PageLayout {
     /// Same as [`draw`](Self::draw) but through the glyph bitmap cache.
     pub fn draw_cached(&self, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut crate::cache::GlyphCache) {
         self.draw_frames(canvas);
-        for g in &self.glyphs {
-            if let Some(face) = fonts.face(g.font_id) {
-                cache.draw_ink(canvas, face, g.font_id, g.glyph_id, g.scale, g.x, g.y, g.ink);
-            }
+        for i in 0..self.glyphs.len() {
+            self.draw_glyph_cached(i, fonts, canvas, cache);
         }
     }
 

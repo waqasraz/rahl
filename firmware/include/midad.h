@@ -70,9 +70,12 @@ int midad_event_at(midad_reader* r, int ev, int a, int b, uint32_t at_ms);
 int midad_tick(midad_reader* r);
 // 0 = gray planes written, 1 = B/W only (lsb/msb untouched, may be null), -1 = error.
 int midad_render(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
+// One slice of idle work (30 ms at most): the neighbouring screens' frames,
+// drawn a glyph and converted a band of rows at a time. 1 = work was done,
+// call again (with the lock let go in between); 0 = nothing left, or paused.
 int midad_prefetch(midad_reader* r);
-// 1 = the prefetch stops after the step it is on (input waits for the lock),
-// 0 = it may run again. Needs no reader lock.
+// 1 = the prefetch stops after the glyph, band of rows or font read it is on
+// (input waits for the lock), 0 = it may run again. Needs no reader lock.
 void midad_prefetch_pause(int on);
 int midad_sleep_card(midad_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
 void midad_invalidate(midad_reader* r);
