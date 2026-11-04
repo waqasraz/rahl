@@ -44,13 +44,14 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use quran_core::app::{Action, App, Caps, Event, Persisted, Reply, Request, Screen, View, WifiConfig, Zoom};
+use quran_core::app::{Action, App, Caps, Event, FrameKey, PageRender, Persisted, Reply, Request, Screen, WifiConfig};
 use quran_core::clock;
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
-use quran_core::output::{finish, to_gray, ToneCurve};
+use quran_core::output::{finish, map_lut, to_gray, FinishLut, ToneCurve};
 use quran_core::uifont;
 use quran_core::{Canvas, GlyphCache, LayoutConfig, TapGate};
 use quran_pack::{PackIndex, PageData, PAGE_COUNT};
@@ -90,12 +91,28 @@ impl FontLoader for DiskLoader {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct FrameKey {
-    page: u16,
-    view: View,
-    onebit: bool,
-    zoom: Option<Zoom>,
+impl DiskLoader {
+    /// The pack has a font with this id.
+    fn has(&self, font_id: u16) -> bool {
+        self.paths.iter().any(|(id, _)| *id == font_id)
+    }
+}
+
+/// How long one slice of idle work may run before the loop looks at the
+/// input again.
+const SLICE: Duration = Duration::from_millis(12);
+
+/// A neighbour's frame being made while idle: the screen drawn a few
+/// glyphs at a time into a canvas of its own (the foreground draws in
+/// between), then converted.
+struct Job {
+    key: FrameKey,
+    render: PageRender,
+    /// When it began, the time spent on it and in how many slices (for the
+    /// log).
+    began: Instant,
+    busy: Duration,
+    slices: u32,
 }
 
 /// The hadith card file: only its header/index stays in memory; one card is
@@ -190,8 +207,21 @@ struct Reader {
     canvas: Canvas,
     curve: ToneCurve,
     threshold: u8,
-    /// The frame a forward turn would show, rendered while idle.
-    prefetched: Option<(FrameKey, Vec<u8>)>,
+    /// Coverage → luminance for the current look, built again when it changes.
+    lut: FinishLut,
+    /// Reading frames for the current screen and its neighbours, so a turn
+    /// either way (and back, and a redraw after a menu or sleep) is a copy.
+    frames: Vec<(FrameKey, Rc<Vec<u8>>)>,
+    /// Neighbours whose render failed: not tried again until a turn moves on.
+    failed: Vec<FrameKey>,
+    /// The neighbour frame the idle work is making, a slice at a time.
+    job: Option<Job>,
+    /// A finished job's canvas, for the next one.
+    spare: Option<Canvas>,
+    /// The page whose neighbour fonts the idle work is loading (one a
+    /// slice), and the fonts it has tried for it.
+    fonts_for: Option<u16>,
+    fonts_tried: Vec<u16>,
 }
 
 /// Page `p`'s record, `None` when the pack lacks it.
@@ -200,81 +230,245 @@ fn page_data<'a>(idx: &PackIndex<'_>, pages_bin: &'a [u8], p: u16) -> Option<Pag
     pages_bin.get(l.offset as usize..(l.offset + l.len) as usize).and_then(|b| PageData::parse(b).ok())
 }
 
-fn render_screen(
-    app: &App,
-    idx_bytes: &[u8],
-    pages_bin: &[u8],
-    fonts: &FontStore,
-    canvas: &mut Canvas,
-    cache: &mut GlyphCache,
-    curve: &ToneCurve,
-    threshold: u8,
-) -> Result<Vec<u8>, String> {
+/// Draw `app`'s screen and convert it through `lut` (see `Reader::lut`).
+fn render_screen(app: &App, idx_bytes: &[u8], pages_bin: &[u8], fonts: &FontStore, canvas: &mut Canvas, cache: &mut GlyphCache, lut: &[u8; 256]) -> Result<Vec<u8>, String> {
     let _phase = watchdog::enter(Phase::Render, if app.screen == Screen::Reading { app.page() as u32 } else { 0 });
     let idx = PackIndex::parse(idx_bytes).map_err(|e| format!("{e:?}"))?;
     let page = page_data(&idx, pages_bin, app.page());
     let faces = fonts.faces();
     app.render(&idx, page.as_ref(), &faces, canvas, cache).map_err(|e| format!("{e:?}"))?;
-    Ok(finish(canvas, curve, app.state.settings.ink, app.state.settings.onebit, threshold))
+    Ok(map_lut(canvas, lut))
 }
 
 impl Reader {
-    fn key(app: &App) -> FrameKey {
-        FrameKey { page: app.page(), view: app.state.settings.view, onebit: app.state.settings.onebit, zoom: app.zoom }
-    }
-
-    /// Keep the shared fonts, the page font and its neighbours resident.
-    fn ensure_fonts(&mut self, p: u16) {
+    /// The shared fonts and the page's own font: what one frame needs.
+    fn ensure_page_font(&mut self, p: u16) {
         for id in quran_pack::SHARED_FONTS {
             self.fonts.ensure(id, true, &mut self.loader);
         }
         self.fonts.ensure_page(p, &mut self.loader);
-        if p < PAGE_COUNT {
-            self.fonts.ensure_page(p + 1, &mut self.loader);
-        }
-        if p > 1 {
-            self.fonts.ensure_page(p - 1, &mut self.loader);
-        }
     }
 
-    /// Luminance frame for the current screen, using the prefetched one when
-    /// it matches.
-    fn frame(&mut self) -> Result<Vec<u8>, String> {
-        if self.app.screen == Screen::Reading {
-            if let Some((k, _)) = &self.prefetched {
-                if *k == Self::key(&self.app) {
-                    return Ok(self.prefetched.take().unwrap().1);
+    /// Luminance frame for the current screen. A reading frame comes from
+    /// the cache when it is there (finished here when the idle work is half
+    /// way through it); one drawn here loads only its page's own font first,
+    /// the neighbours' fonts load while idle.
+    fn frame(&mut self) -> Result<Rc<Vec<u8>>, String> {
+        let reading = self.app.screen == Screen::Reading;
+        let key = self.app.frame_key();
+        if reading {
+            self.trim_frames();
+            if let Some(f) = self.cached(key) {
+                return Ok(f);
+            }
+            self.ensure_page_font(self.app.page());
+            // Half drawn already: the rest of it costs less than all of it.
+            if self.job.as_ref().is_some_and(|j| j.key == key) {
+                self.job_step(&mut || false, None);
+                if let Some(f) = self.cached(key) {
+                    return Ok(f);
                 }
             }
+        } else {
+            // Menus and lists draw with the shared fonts only.
+            for id in quran_pack::SHARED_FONTS {
+                self.fonts.ensure(id, true, &mut self.loader);
+            }
         }
-        self.prefetched = None;
-        self.ensure_fonts(self.app.page());
-        let Reader { app, idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, .. } = self;
-        render_screen(app, idx_bytes, pages_bin, fonts, canvas, cache, curve, *threshold)
+        let Reader { app, idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, lut, .. } = self;
+        let lut = lut.get(curve, app.state.settings.ink, app.state.settings.onebit, *threshold);
+        let lum = Rc::new(render_screen(app, idx_bytes, pages_bin, fonts, canvas, cache, lut)?);
+        if reading {
+            self.frames.push((key, Rc::clone(&lum)));
+        }
+        Ok(lum)
     }
 
-    /// Render what a forward turn from the current position would show.
-    fn prefetch(&mut self) {
-        if self.app.screen != Screen::Reading {
-            return;
-        }
+    /// The cached frame for `key`, if there is one.
+    fn cached(&self, key: FrameKey) -> Option<Rc<Vec<u8>>> {
+        self.frames.iter().find(|(k, _)| *k == key).map(|(_, f)| Rc::clone(f))
+    }
+
+    /// The reader as it would be after `ev` from here, missing pages
+    /// skipped the way `handle` skips them.
+    fn turned(&self, ev: Event) -> App {
         let mut tmp = self.app.clone();
         tmp.screen = Screen::Reading;
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
-        // With a line magnified, the next line's frame.
-        tmp.handle_page(Event::Next, &idx, page_data(&idx, &self.pages_bin, self.app.page()).as_ref());
-        let key = Self::key(&tmp);
-        if key == Self::key(&self.app) || tmp.screen != Screen::Reading {
-            return;
+        let before = tmp.page();
+        // With a line magnified, the next or previous line.
+        tmp.handle_page(ev, &idx, page_data(&idx, &self.pages_bin, before).as_ref());
+        tmp.state.page = self.landed(before, tmp.page());
+        tmp
+    }
+
+    /// The frames a turn can need from here: this screen's, the next one's
+    /// and the previous one's (in the half-page view those differ in view,
+    /// not only in page).
+    fn wanted_keys(&self) -> [FrameKey; 3] {
+        [self.app.frame_key(), self.turned(Event::Next).frame_key(), self.turned(Event::Prev).frame_key()]
+    }
+
+    /// Drop every frame a turn from here cannot show, and the idle work on
+    /// one.
+    fn trim_frames(&mut self) {
+        let keep = self.wanted_keys();
+        self.frames.retain(|(k, _)| keep.contains(k));
+        self.failed.retain(|k| keep.contains(k));
+        if self.job.as_ref().is_some_and(|j| !keep.contains(&j.key)) {
+            self.spare = self.job.take().map(|j| j.render.into_canvas());
         }
-        if matches!(&self.prefetched, Some((k, _)) if *k == key) {
-            return;
+    }
+
+    /// One slice of idle work (`SLICE` at most, plus the step it is on)
+    /// toward the frames a turn from here can need: the neighbours' fonts,
+    /// one a slice, then the next screen's frame (the likelier turn) and
+    /// the previous one's, each drawn a few glyphs at a time. The main loop
+    /// looks at the input between slices. True while there is more to do.
+    fn idle_work(&mut self, log: &Log) -> bool {
+        if self.app.screen != Screen::Reading {
+            return false;
         }
-        self.ensure_fonts(self.app.page());
-        self.ensure_fonts(tmp.page());
-        let Reader { idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, .. } = self;
-        if let Ok(lum) = render_screen(&tmp, idx_bytes, pages_bin, fonts, canvas, cache, curve, *threshold) {
-            self.prefetched = Some((key, lum));
+        let t0 = Instant::now();
+        let mut stop = || t0.elapsed() >= SLICE;
+        self.trim_frames();
+        if self.neighbour_font() {
+            return true;
+        }
+        let mut worked = false;
+        loop {
+            if self.job.is_none() {
+                self.job = self.next_job();
+                if self.job.is_none() {
+                    return worked;
+                }
+            }
+            if let Some(job) = &mut self.job {
+                job.slices += 1;
+            }
+            worked = true;
+            if !self.job_step(&mut stop, Some(log)) || stop() {
+                return true;
+            }
+        }
+    }
+
+    /// Load one font a turn from here needs that is not in memory yet: the
+    /// shared ones, then the current page's and its neighbours' (and their
+    /// companions). The ones in memory are touched first, so the load never
+    /// pushes another of them out. False once every one is loaded or has
+    /// been tried.
+    fn neighbour_font(&mut self) -> bool {
+        let p = self.app.page();
+        if self.fonts_for != Some(p) {
+            self.fonts_for = Some(p);
+            self.fonts_tried.clear();
+        }
+        // (font, pinned): the shared fonts stay for good.
+        let mut want: Vec<(u16, bool)> = quran_pack::SHARED_FONTS.iter().map(|&id| (id, true)).collect();
+        for q in [p, p + 1, p.wrapping_sub(1)] {
+            if (1..=PAGE_COUNT).contains(&q) {
+                want.extend([(q, false), (quran_pack::companion_font_id(q), false)]);
+            }
+        }
+        want.retain(|&(id, _)| self.loader.has(id));
+        for &(id, pinned) in &want {
+            if self.fonts.contains(id) {
+                self.fonts.ensure(id, pinned, &mut self.loader);
+            }
+        }
+        let Some((id, pinned)) = want.into_iter().find(|&(id, _)| !self.fonts.contains(id) && !self.fonts_tried.contains(&id)) else {
+            return false;
+        };
+        self.fonts_tried.push(id);
+        self.fonts.ensure(id, pinned, &mut self.loader);
+        true
+    }
+
+    /// The next neighbour frame to make: not the current screen, not
+    /// cached, not failed.
+    fn next_job(&mut self) -> Option<Job> {
+        let cur = self.app.frame_key();
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        for ev in [Event::Next, Event::Prev] {
+            let tmp = self.turned(ev);
+            let key = tmp.frame_key();
+            if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) || self.failed.contains(&key) {
+                continue;
+            }
+            let record = idx
+                .page_loc(tmp.page())
+                .ok()
+                .filter(|l| l.len > 0)
+                .and_then(|l| self.pages_bin.get(l.offset as usize..(l.offset + l.len) as usize))
+                .map(|b| b.to_vec());
+            let canvas = self.spare.take().unwrap_or_else(|| Canvas::new(self.canvas.width, self.canvas.height));
+            return Some(Job { key, render: PageRender::new(tmp, record, canvas), began: Instant::now(), busy: Duration::ZERO, slices: 0 });
+        }
+        None
+    }
+
+    /// Take the idle work's job on until it is over or `stop` says to stop
+    /// (asked between glyphs and font loads). False when it stopped half
+    /// way; true when it is over: its frame cached, or failed (logged when
+    /// there is a log, and not tried again until a turn moves on).
+    fn job_step(&mut self, stop: &mut dyn FnMut() -> bool, log: Option<&Log>) -> bool {
+        let Some(mut job) = self.job.take() else { return true };
+        let t0 = Instant::now();
+        let p = job.render.app().page();
+        let _phase = watchdog::enter(Phase::Render, p as u32);
+        let fail = |reader: &mut Reader, job: Job, why: String| {
+            if let Some(log) = log {
+                log.line(&format!("prefetch error: page {p}: {why}"));
+            }
+            reader.failed.push(job.key);
+            reader.spare = Some(job.render.into_canvas());
+            true
+        };
+        // Every font the page needs, loaded: the foreground may have pushed
+        // one out since the last slice, and a glyph without its font would
+        // be left out of the frame. (Font, pinned): the shared fonts stay.
+        let needed = || quran_pack::SHARED_FONTS.into_iter().map(|id| (id, true)).chain([(p, false), (quran_pack::companion_font_id(p), false)]);
+        while let Some((id, pinned)) = needed().find(|&(id, _)| self.loader.has(id) && !self.fonts.contains(id)) {
+            if !self.fonts.ensure(id, pinned, &mut self.loader) {
+                return fail(self, job, format!("font {id} would not load"));
+            }
+            if stop() {
+                job.busy += t0.elapsed();
+                self.job = Some(job);
+                return false;
+            }
+        }
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        let faces = self.fonts.faces();
+        let drawn = job.render.step(&idx, &faces, &mut self.cache, stop);
+        drop(faces);
+        match drawn {
+            Ok(false) => {
+                job.busy += t0.elapsed();
+                self.job = Some(job);
+                false
+            }
+            Ok(true) => {
+                let s = &job.render.app().state.settings;
+                let lut = self.lut.get(&self.curve, s.ink, s.onebit, self.threshold);
+                self.frames.push((job.key, Rc::new(map_lut(job.render.canvas(), lut))));
+                if let Some(log) = log {
+                    log.line(&format!(
+                        "prefetch page {} {:?}: {:.1} ms of work in {} slices, ready {:.1} ms after it began (cache {} glyphs, {} KiB)",
+                        job.key.page,
+                        job.key.view,
+                        (job.busy + t0.elapsed()).as_secs_f64() * 1e3,
+                        job.slices,
+                        job.began.elapsed().as_secs_f64() * 1e3,
+                        self.cache.len(),
+                        self.cache.used_bytes() / 1024
+                    ));
+                }
+                self.spare = Some(job.render.into_canvas());
+                true
+            }
+            Err(e) => fail(self, job, format!("{e:?}")),
         }
     }
 
@@ -325,16 +519,22 @@ impl Reader {
 
     /// Partial packs: continue in the same direction to the nearest page present.
     fn skip_missing(&mut self, before: u16) {
-        let now = self.app.page();
+        self.app.state.page = self.landed(before, self.app.page());
+    }
+
+    /// Where a move from `before` to `now` lands once missing pages are
+    /// skipped: on in the same direction to the nearest page present, or
+    /// back at `before` when there is none.
+    fn landed(&self, before: u16, now: u16) -> u16 {
         if now == before || self.has_page(now) {
-            return;
+            return now;
         }
         let dir: i32 = if now > before { 1 } else { -1 };
         let mut p = now as i32;
         while (1..=PAGE_COUNT as i32).contains(&p) && !self.has_page(p as u16) {
             p += dir;
         }
-        self.app.state.page = if (1..=PAGE_COUNT as i32).contains(&p) { p as u16 } else { before };
+        if (1..=PAGE_COUNT as i32).contains(&p) { p as u16 } else { before }
     }
 
     /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
@@ -366,9 +566,9 @@ impl Reader {
         }
     }
 
-    /// Redraw the current screen with a full refresh (after sleep, USB, menus).
+    /// Redraw the current screen with a full refresh (after sleep, USB,
+    /// menus): the page's kept frame when it has one.
     fn redraw(&mut self, fb: &mut Framebuffer, waveform: u32, log: &Log) {
-        self.prefetched = None;
         match self.frame() {
             Ok(lum) => {
                 fb.blit(&lum);
@@ -1577,7 +1777,13 @@ fn main() {
         canvas: Canvas::new(w, h),
         curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
         threshold: cfg.get_u32("threshold", 110).min(255) as u8,
-        prefetched: None,
+        lut: FinishLut::default(),
+        frames: Vec::new(),
+        failed: Vec::new(),
+        job: None,
+        spare: None,
+        fonts_for: None,
+        fonts_tried: Vec::new(),
     };
     let waveform = waveform_from(&cfg.get("waveform", "gc16"));
     let usb_script_path = cfg.get("usb_script", "/usr/local/Kobo/udev/usb");
@@ -1735,10 +1941,9 @@ fn main() {
 
         if n == 0 && !sleep_now {
             if need_prefetch && usb == Usb::Idle && !taps.pending() {
-                let t = Instant::now();
-                reader.prefetch();
-                need_prefetch = false;
-                log.line(&format!("prefetch {:.1} ms (cache {} glyphs, {} KiB)", t.elapsed().as_secs_f64() * 1e3, reader.cache.len(), reader.cache.used_bytes() / 1024));
+                // A slice at a time: the poll above sees any input between
+                // two slices.
+                need_prefetch = reader.idle_work(&log);
                 continue;
             }
             if let Usb::Prompt { deadline: Some(d) } = usb {
@@ -1937,7 +2142,16 @@ fn main() {
         }
         if let Some(full) = redraw {
             let t = Instant::now();
-            let hit = reader.prefetched.as_ref().map(|(k, _)| *k == Reader::key(&reader.app)).unwrap_or(false);
+            let key = reader.app.frame_key();
+            let hit = if reader.app.screen != Screen::Reading {
+                ""
+            } else if reader.frames.iter().any(|(k, _)| *k == key) {
+                " (prefetched)"
+            } else if reader.job.as_ref().is_some_and(|j| j.key == key) {
+                " (prefetch finished)"
+            } else {
+                ""
+            };
             match reader.frame() {
                 Ok(lum) => {
                     let t_render = t.elapsed();
@@ -1947,11 +2161,10 @@ fn main() {
                         log.line(&format!("refresh failed: {e}"));
                     }
                     log.line(&format!(
-                        "page {} {:?} render {:.1} ms{} blit {:.1} ms full={}",
+                        "page {} {:?} render {:.1} ms{hit} blit {:.1} ms full={}",
                         reader.app.page(),
                         reader.app.state.settings.view,
                         t_render.as_secs_f64() * 1e3,
-                        if hit { " (prefetched)" } else { "" },
                         t_blit.as_secs_f64() * 1e3,
                         full
                     ));
@@ -1976,5 +2189,144 @@ fn main() {
         }
         // Network work the last event asked for (the "working" screen is up).
         serve_requests(&mut reader, &mut fb, &mut online, &log, waveform);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Mini-sized reader on `page` of the test pack (`out/pack`, pages
+    /// 1-3 as CI builds it); `None` without the pack.
+    fn reader(page: u16) -> Option<Reader> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/pack");
+        let idx_bytes = fs::read(dir.join("pack.idx")).ok()?;
+        let pages_bin = fs::read(dir.join("pages.bin")).ok()?;
+        let paths = PackIndex::parse(&idx_bytes).ok()?.fonts().map(|f| (f.id, f.path)).collect();
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_kobo_test");
+        fs::create_dir_all(&base).ok()?;
+        let mut app = App::new(Persisted { page, ..Default::default() });
+        app.cfg = LayoutConfig::kobo_mini();
+        Some(Reader {
+            idx_bytes,
+            pages_bin,
+            fonts: FontStore::new(4),
+            loader: DiskLoader { dir, paths },
+            cache: GlyphCache::new(16 << 20),
+            app,
+            state_path: base.join("state.txt"),
+            wifi_path: base.join("wifi.txt"),
+            canvas: Canvas::new(600, 800),
+            curve: ToneCurve::default(),
+            threshold: 110,
+            lut: FinishLut::default(),
+            frames: Vec::new(),
+            failed: Vec::new(),
+            job: None,
+            spare: None,
+            fonts_for: None,
+            fonts_tried: Vec::new(),
+        })
+    }
+
+    fn quiet_log() -> Log {
+        Log::new(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_kobo_test/midad.log"), false, false)
+    }
+
+    /// `app`'s reading frame drawn from scratch by a reader of its own.
+    fn fresh(app: &App) -> Rc<Vec<u8>> {
+        let mut r = reader(app.page()).unwrap();
+        r.app = app.clone();
+        r.frame().unwrap()
+    }
+
+    #[test]
+    fn neighbours_drawn_while_idle_are_the_frames_a_turn_draws() {
+        let Some(mut r) = reader(2) else {
+            eprintln!("out/pack missing: skipping");
+            return;
+        };
+        let log = quiet_log();
+        for look in 0..3 {
+            match look {
+                1 => r.app.state.settings.ink = quran_core::output::Ink::Bold,
+                2 => r.app.state.settings.onebit = true,
+                _ => {}
+            }
+            let first = r.frame().unwrap();
+            if look == 0 {
+                // Only the page's own font before the page is up.
+                assert!(r.fonts.contains(2) && !r.fonts.contains(1) && !r.fonts.contains(3));
+            }
+            // Slices, with the foreground drawing a menu now and then.
+            let mut slices = 0;
+            while r.idle_work(&log) {
+                slices += 1;
+                assert!(slices < 10_000, "the idle work never ends");
+                if slices % 3 == 0 {
+                    r.app.screen = Screen::Menu { cursor: 0 };
+                    r.frame().unwrap();
+                    r.app.screen = Screen::Reading;
+                    assert!(Rc::ptr_eq(&r.frame().unwrap(), &first), "the page is kept");
+                }
+            }
+            assert!(slices >= 2, "{slices} slices");
+            assert!(r.fonts.contains(1) && r.fonts.contains(2) && r.fonts.contains(3));
+            assert_eq!(r.frames.len(), 3);
+            for ev in [Event::Next, Event::Prev] {
+                let app = r.turned(ev);
+                assert_eq!(*r.cached(app.frame_key()).expect("made while idle"), *fresh(&app), "{ev:?}, look {look}");
+            }
+        }
+    }
+
+    #[test]
+    fn turns_either_way_are_copies() {
+        let Some(mut r) = reader(2) else { return };
+        let log = quiet_log();
+        r.frame().unwrap();
+        while r.idle_work(&log) {}
+        let next = r.cached(r.turned(Event::Next).frame_key()).unwrap();
+        let before = r.app.page();
+        assert!(r.handle(Event::Next, &log).is_some());
+        let now = r.app.frame_key();
+        assert_ne!(now.page, before);
+        let shown = r.frame().unwrap();
+        assert!(Rc::ptr_eq(&shown, &next), "the turn drew again");
+        // The page left behind is the previous one now: still there.
+        let back = r.turned(Event::Prev).frame_key();
+        assert_eq!(back.page, before);
+        assert!(r.cached(back).is_some());
+        assert!(r.handle(Event::Prev, &log).is_some());
+        let again = r.frame().unwrap();
+        assert!(r.frames.iter().any(|(_, f)| Rc::ptr_eq(f, &again)));
+        assert_eq!(r.app.page(), before);
+        assert_eq!(*again, *fresh(&r.app));
+    }
+
+    #[test]
+    fn a_turn_onto_a_half_made_frame_finishes_it() {
+        let Some(mut r) = reader(2) else { return };
+        r.frame().unwrap();
+        let next = r.turned(Event::Next);
+        let want = fresh(&next);
+        // The fonts, then part of the next page.
+        r.trim_frames();
+        while r.neighbour_font() {}
+        r.job = r.next_job();
+        assert!(r.job.as_ref().is_some_and(|j| j.key == next.frame_key()));
+        let mut asks = 0;
+        assert!(!r.job_step(
+            &mut || {
+                asks += 1;
+                asks > 25
+            },
+            None
+        ));
+        assert!(r.job.is_some() && r.cached(next.frame_key()).is_none());
+        assert!(r.handle(Event::Next, &quiet_log()).is_some());
+        let shown = r.frame().unwrap();
+        assert!(r.job.is_none(), "the turn finished the half-made frame");
+        assert_eq!(*shown, *want);
     }
 }

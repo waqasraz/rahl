@@ -74,31 +74,72 @@ impl ToneCurve {
     }
 }
 
-/// Quantize to `levels` gray levels (2, 4, 16 or 256); returns luminance bytes.
-pub fn to_gray(canvas: &Canvas, curve: &ToneCurve, levels: u16) -> Vec<u8> {
-    let lut = curve.lut();
+/// Coverage → luminance quantized to `levels` gray levels (2, 4, 16 or
+/// 256), one entry per coverage value: the table [`to_gray`] maps pixels
+/// through.
+pub fn gray_lut(curve: &ToneCurve, levels: u16) -> [u8; 256] {
+    let ink = curve.lut();
     let levels = levels.clamp(2, 256) as u32;
     let step = 255.0 / (levels - 1) as f32;
-    canvas
-        .data
-        .iter()
-        .map(|&c| {
-            let lum = 255 - lut[c as usize] as u32;
-            let q = ((lum as f32 / step) + 0.5) as u32;
-            (q.min(levels - 1) as f32 * step + 0.5) as u8
-        })
-        .collect()
+    let mut lut = [0u8; 256];
+    for (v, &i) in lut.iter_mut().zip(ink.iter()) {
+        let lum = 255 - i as u32;
+        let q = ((lum as f32 / step) + 0.5) as u32;
+        *v = (q.min(levels - 1) as f32 * step + 0.5) as u8;
+    }
+    lut
+}
+
+/// Quantize to `levels` gray levels (2, 4, 16 or 256); returns luminance bytes.
+pub fn to_gray(canvas: &Canvas, curve: &ToneCurve, levels: u16) -> Vec<u8> {
+    map_lut(canvas, &gray_lut(curve, levels))
+}
+
+/// Every pixel of `canvas` through `lut` (coverage → luminance).
+pub fn map_lut(canvas: &Canvas, lut: &[u8; 256]) -> Vec<u8> {
+    canvas.data.iter().map(|&c| lut[c as usize]).collect()
+}
+
+/// The table [`finish`] maps pixels through: the ink setting's curve, then
+/// 16-level gray or the 1-bit threshold.
+pub fn finish_lut(base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> [u8; 256] {
+    let curve = base.with_ink(ink);
+    if onebit {
+        let ink = curve.lut();
+        let mut lut = [0u8; 256];
+        for (v, &i) in lut.iter_mut().zip(ink.iter()) {
+            *v = if i >= threshold { 0 } else { 255 };
+        }
+        lut
+    } else {
+        gray_lut(&curve, 16)
+    }
 }
 
 /// Coverage → luminance for a screen: ink weight, then 16-level gray or a
 /// 1-bit threshold. (`Ink::Bold`'s thicker strokes come from the glyph
 /// cache, [`crate::GlyphCache::set_bold`].)
 pub fn finish(canvas: &Canvas, base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> Vec<u8> {
-    let curve = base.with_ink(ink);
-    if onebit {
-        to_1bit(canvas, &curve, threshold)
-    } else {
-        to_gray(canvas, &curve, 16)
+    map_lut(canvas, &finish_lut(base, ink, onebit, threshold))
+}
+
+/// [`finish_lut`] kept from frame to frame: built again only when the
+/// settings it was built for change.
+#[derive(Debug, Clone, Default)]
+pub struct FinishLut {
+    built: Option<(FinishSettings, [u8; 256])>,
+}
+
+type FinishSettings = (ToneCurve, Ink, bool, u8);
+
+impl FinishLut {
+    /// The table for these settings (see [`finish_lut`]).
+    pub fn get(&mut self, base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> &[u8; 256] {
+        let settings = (*base, ink, onebit, threshold);
+        if self.built.as_ref().is_none_or(|(s, _)| *s != settings) {
+            self.built = Some((settings, finish_lut(base, ink, onebit, threshold)));
+        }
+        &self.built.as_ref().expect("built above").1
     }
 }
 
@@ -122,6 +163,25 @@ pub fn pack_1bpp(lum: &[u8], width: usize, height: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Rows `rows` of a 1 bpp frame (1 = white, rows MSB first, as
+/// [`pack_1bpp`]) straight from coverage through `lum`, a coverage →
+/// luminance table such as [`finish_lut`]'s: a pixel is white at 128 and
+/// up. `out` holds the whole frame and starts zeroed; called band by band
+/// it builds what `pack_1bpp` of the mapped canvas would.
+pub fn pack_lut_rows(canvas: &Canvas, lum: &[u8; 256], out: &mut [u8], rows: core::ops::Range<usize>) {
+    let w = canvas.width;
+    let stride = w.div_ceil(8);
+    for y in rows {
+        let src = &canvas.data[y * w..(y + 1) * w];
+        let dst = &mut out[y * stride..(y + 1) * stride];
+        for (x, &c) in src.iter().enumerate() {
+            if lum[c as usize] >= 128 {
+                dst[x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -284,18 +344,7 @@ impl Planes {
 
 /// Build the base + mask planes from coverage, each pixel by the band edges.
 pub fn to_planes(canvas: &Canvas, curve: &ToneCurve, bands: &ToneBands) -> Planes {
-    let lut = bands.lut(curve);
-    let (w, h) = (canvas.width, canvas.height);
-    let mut p = Planes::white(w, h);
-    for y in 0..h {
-        let row = &canvas.data[y * w..(y + 1) * w];
-        for (x, &c) in row.iter().enumerate() {
-            if c != 0 {
-                p.set(x, y, lut[c as usize]);
-            }
-        }
-    }
-    p
+    planes_by(canvas, curve, bands, &GrayLevels::default(), ToneMethod::Bands)
 }
 
 // ---------------------------------------------------------------------------
@@ -367,72 +416,99 @@ pub enum ToneMethod {
 /// `CHROME_INK`) black anywhere.
 const DIFFUSE_CLAMP: i32 = 26;
 
+/// Error diffusion's fixed point: 16 steps per ink unit.
+const F: i32 = 16;
+
 /// Floyd–Steinberg over the ink after `curve`, serpentine. Each ink pixel
 /// takes the tone nearest its ink plus the (clamped) error it was given and
 /// passes its own error on to the ink pixels among its four forward
 /// neighbours, weighted 7 / 3 / 5 / 1 and shared out among those alone, so
-/// no ink leaks onto the paper around a glyph. `put` gets every ink pixel's
-/// tone; paper pixels are skipped (white). Tones show the ink in `levels`.
-fn diffuse(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels, mut put: impl FnMut(usize, usize, Tone)) {
-    // Fixed point: 16 steps per ink unit.
-    const F: i32 = 16;
-    let tone_ink = levels.ink();
-    let ink = curve.lut();
-    let mid = [(tone_ink[0] + tone_ink[1]) * F / 2, (tone_ink[1] + tone_ink[2]) * F / 2, (tone_ink[2] + tone_ink[3]) * F / 2];
-    let lim = DIFFUSE_CLAMP * F;
-    let (w, h) = (canvas.width, canvas.height);
-    // Error waiting for each pixel of this row and of the next.
-    let mut cur = alloc::vec![0i32; w];
-    let mut next = alloc::vec![0i32; w];
-    for y in 0..h {
-        let row = &canvas.data[y * w..(y + 1) * w];
-        let below = if y + 1 < h { &canvas.data[(y + 1) * w..(y + 2) * w] } else { &[][..] };
-        let rtl = y % 2 == 1;
-        for n in 0..w {
-            let x = if rtl { w - 1 - n } else { n };
-            let c = row[x];
-            if c == 0 {
-                continue;
-            }
-            let v = ink[c as usize] as i32 * F + cur[x].clamp(-lim, lim);
-            let tone = mid.iter().filter(|&&m| v >= m).count();
-            put(x, y, tone as Tone);
-            let e = v - tone_ink[tone] * F;
-            if e == 0 {
-                continue;
-            }
-            let ahead = if rtl { x.checked_sub(1) } else { Some(x + 1).filter(|&a| a < w) };
-            let behind = if rtl { Some(x + 1).filter(|&b| b < w) } else { x.checked_sub(1) };
-            let inked_below = |i: Option<usize>| i.filter(|&i| !below.is_empty() && below[i] != 0);
-            let right = ahead.filter(|&a| row[a] != 0);
-            let targets = [(right, 7, false), (inked_below(behind), 3, true), (inked_below(Some(x)), 5, true), (inked_below(ahead), 1, true)];
-            let total: i32 = targets.iter().filter(|t| t.0.is_some()).map(|t| t.1).sum();
-            if total == 0 {
-                continue;
-            }
-            let mut rest = e;
-            let mut last = None;
-            for (i, wt, down) in targets {
-                if let Some(i) = i {
-                    let share = e * wt / total;
-                    rest -= share;
-                    if down {
-                        next[i] += share;
-                    } else {
-                        cur[i] += share;
+/// no ink leaks onto the paper around a glyph. Paper pixels are skipped
+/// (white). Tones show the ink in `levels`.
+///
+/// The error still owed to the rows ahead is all the state there is, so a
+/// frame can be diffused a band of rows at a time ([`Diffusion::rows`]).
+struct Diffusion {
+    /// Coverage → ink after the curve.
+    ink: [u8; 256],
+    /// Ink each tone shows, and the midpoints between them (fixed point).
+    tone_ink: [i32; 4],
+    mid: [i32; 3],
+    /// Error waiting for each pixel of the next row to do, and of the one
+    /// after it.
+    cur: Vec<i32>,
+    next: Vec<i32>,
+    /// The next row to do.
+    y: usize,
+}
+
+impl Diffusion {
+    fn new(width: usize, curve: &ToneCurve, levels: &GrayLevels) -> Self {
+        let tone_ink = levels.ink();
+        let mid = [(tone_ink[0] + tone_ink[1]) * F / 2, (tone_ink[1] + tone_ink[2]) * F / 2, (tone_ink[2] + tone_ink[3]) * F / 2];
+        Diffusion { ink: curve.lut(), tone_ink, mid, cur: alloc::vec![0; width], next: alloc::vec![0; width], y: 0 }
+    }
+
+    /// Diffuse the rows from where the last call stopped up to `end`
+    /// (exclusive), always of the same canvas. `put` gets every ink
+    /// pixel's tone.
+    fn rows(&mut self, canvas: &Canvas, end: usize, mut put: impl FnMut(usize, usize, Tone)) {
+        let (w, h) = (canvas.width, canvas.height);
+        let lim = DIFFUSE_CLAMP * F;
+        let (ink, tone_ink, mid) = (&self.ink, self.tone_ink, self.mid);
+        while self.y < end.min(h) {
+            let y = self.y;
+            let (cur, next) = (&mut self.cur, &mut self.next);
+            let row = &canvas.data[y * w..(y + 1) * w];
+            let below = if y + 1 < h { &canvas.data[(y + 1) * w..(y + 2) * w] } else { &[][..] };
+            let rtl = y % 2 == 1;
+            for n in 0..w {
+                let x = if rtl { w - 1 - n } else { n };
+                let c = row[x];
+                if c == 0 {
+                    continue;
+                }
+                let v = ink[c as usize] as i32 * F + cur[x].clamp(-lim, lim);
+                let tone = mid.iter().filter(|&&m| v >= m).count();
+                put(x, y, tone as Tone);
+                let e = v - tone_ink[tone] * F;
+                if e == 0 {
+                    continue;
+                }
+                let ahead = if rtl { x.checked_sub(1) } else { Some(x + 1).filter(|&a| a < w) };
+                let behind = if rtl { Some(x + 1).filter(|&b| b < w) } else { x.checked_sub(1) };
+                let inked_below = |i: Option<usize>| i.filter(|&i| !below.is_empty() && below[i] != 0);
+                let right = ahead.filter(|&a| row[a] != 0);
+                let targets = [(right, 7, false), (inked_below(behind), 3, true), (inked_below(Some(x)), 5, true), (inked_below(ahead), 1, true)];
+                let total: i32 = targets.iter().filter(|t| t.0.is_some()).map(|t| t.1).sum();
+                if total == 0 {
+                    continue;
+                }
+                let mut rest = e;
+                let mut last = None;
+                for (i, wt, down) in targets {
+                    if let Some(i) = i {
+                        let share = e * wt / total;
+                        rest -= share;
+                        if down {
+                            next[i] += share;
+                        } else {
+                            cur[i] += share;
+                        }
+                        last = Some((i, down));
                     }
-                    last = Some((i, down));
+                }
+                // Integer rounding remainder: give it to the last target.
+                match last {
+                    Some((i, true)) => next[i] += rest,
+                    Some((i, false)) => cur[i] += rest,
+                    None => {}
                 }
             }
-            // Integer rounding remainder: give it to the last target.
-            match last {
-                Some((i, true)) => next[i] += rest,
-                Some((i, false)) => cur[i] += rest,
-                None => {}
-            }
+            core::mem::swap(cur, next);
+            next.iter_mut().for_each(|e| *e = 0);
+            self.y += 1;
         }
-        core::mem::swap(&mut cur, &mut next);
-        next.iter_mut().for_each(|e| *e = 0);
     }
 }
 
@@ -440,23 +516,79 @@ fn diffuse(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels, mut put: imp
 pub fn diffuse_tones(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels) -> Vec<Tone> {
     let w = canvas.width;
     let mut tones = alloc::vec![0u8; w * canvas.height];
-    diffuse(canvas, curve, levels, |x, y, t| tones[y * w + x] = t);
+    Diffusion::new(w, curve, levels).rows(canvas, canvas.height, |x, y, t| tones[y * w + x] = t);
     tones
 }
 
 /// [`to_planes`] by error diffusion instead of fixed band edges.
 pub fn diffuse_planes(canvas: &Canvas, curve: &ToneCurve, levels: &GrayLevels) -> Planes {
-    let mut p = Planes::white(canvas.width, canvas.height);
-    diffuse(canvas, curve, levels, |x, y, t| p.set(x, y, t));
-    p
+    planes_by(canvas, curve, &ToneBands::default(), levels, ToneMethod::Diffuse)
 }
 
 /// Planes for `method`; `bands` only matters for [`ToneMethod::Bands`],
 /// `levels` only for [`ToneMethod::Diffuse`].
 pub fn planes_by(canvas: &Canvas, curve: &ToneCurve, bands: &ToneBands, levels: &GrayLevels, method: ToneMethod) -> Planes {
-    match method {
-        ToneMethod::Bands => to_planes(canvas, curve, bands),
-        ToneMethod::Diffuse => diffuse_planes(canvas, curve, levels),
+    let mut job = PlanesJob::new(canvas.width, canvas.height, curve, bands, levels, method);
+    job.rows(canvas, canvas.height);
+    job.into_planes()
+}
+
+/// [`planes_by`] a band of rows at a time: idle work (a frontend preparing
+/// the next page's frame) converts between other work and can stop after
+/// any band. Rows go in order, all from the same canvas.
+pub struct PlanesJob {
+    planes: Planes,
+    /// Rows converted so far.
+    row: usize,
+    how: How,
+}
+
+enum How {
+    /// Each pixel on its own: coverage → tone.
+    Bands([Tone; 256]),
+    Diffuse(Diffusion),
+}
+
+impl PlanesJob {
+    /// Planes for a `width`×`height` canvas, by `method` (see [`planes_by`]).
+    pub fn new(width: usize, height: usize, curve: &ToneCurve, bands: &ToneBands, levels: &GrayLevels, method: ToneMethod) -> Self {
+        let how = match method {
+            ToneMethod::Bands => How::Bands(bands.lut(curve)),
+            ToneMethod::Diffuse => How::Diffuse(Diffusion::new(width, curve, levels)),
+        };
+        PlanesJob { planes: Planes::white(width, height), row: 0, how }
+    }
+
+    /// Convert the next `rows` rows of `canvas`. True once every row is done.
+    pub fn rows(&mut self, canvas: &Canvas, rows: usize) -> bool {
+        let (start, end) = (self.row, (self.row + rows).min(self.planes.height));
+        let w = self.planes.width;
+        let p = &mut self.planes;
+        match &mut self.how {
+            How::Bands(lut) => {
+                for y in start..end {
+                    let row = &canvas.data[y * w..(y + 1) * w];
+                    for (x, &c) in row.iter().enumerate() {
+                        if c != 0 {
+                            p.set(x, y, lut[c as usize]);
+                        }
+                    }
+                }
+            }
+            How::Diffuse(d) => d.rows(canvas, end, |x, y, t| p.set(x, y, t)),
+        }
+        self.row = end;
+        self.done()
+    }
+
+    /// Every row converted.
+    pub fn done(&self) -> bool {
+        self.row >= self.planes.height
+    }
+
+    /// The planes (complete once [`done`](Self::done)).
+    pub fn into_planes(self) -> Planes {
+        self.planes
     }
 }
 
@@ -683,6 +815,120 @@ mod tests {
         }
         assert_eq!(planes_by(&c, &curve, &ToneBands::default(), &GrayLevels::default(), ToneMethod::Bands), banded);
         assert_eq!(planes_by(&c, &curve, &ToneBands::default(), &GrayLevels::default(), ToneMethod::Diffuse), p);
+    }
+
+    /// Curves the tables are checked under: the base, the ink settings'
+    /// steeper ones, and some a midad.cfg could ask for.
+    fn curves() -> Vec<ToneCurve> {
+        let base = ToneCurve::default();
+        let mut v = alloc::vec![base, LINEAR, base.with_ink(Ink::Dark), base.with_ink(Ink::Bold)];
+        for (gamma, contrast) in [(0.5, 1.0), (1.7, 0.8), (0.8, 1.3), (1.0, 2.0)] {
+            v.push(ToneCurve { gamma, contrast });
+        }
+        v
+    }
+
+    /// Every coverage value once, then a few again (any width will do).
+    fn all_values() -> Canvas {
+        let vals: Vec<u8> = (0..=255u8).chain([0, 255, 128, 1, 254, 64, 191]).collect();
+        canvas(&vals, 37)
+    }
+
+    #[test]
+    fn gray_lut_matches_the_per_pixel_formula() {
+        for curve in curves() {
+            let ink = curve.lut();
+            for levels in [0u16, 1, 2, 3, 4, 16, 255, 256, 300] {
+                let lut = gray_lut(&curve, levels);
+                let n = levels.clamp(2, 256) as u32;
+                let step = 255.0 / (n - 1) as f32;
+                for c in 0..256 {
+                    // to_gray's arithmetic before the table.
+                    let lum = 255 - ink[c] as u32;
+                    let q = ((lum as f32 / step) + 0.5) as u32;
+                    let want = (q.min(n - 1) as f32 * step + 0.5) as u8;
+                    assert_eq!(lut[c], want, "{curve:?}, {levels} levels, coverage {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finish_maps_through_its_table_as_before() {
+        let c = all_values();
+        for curve in curves() {
+            for ink in [Ink::Normal, Ink::Dark, Ink::Bold] {
+                let gray = to_gray(&c, &curve.with_ink(ink), 16);
+                assert_eq!(finish(&c, &curve, ink, false, 110), gray);
+                for threshold in [0, 1, 110, 128, 255] {
+                    assert_eq!(finish(&c, &curve, ink, true, threshold), to_1bit(&c, &curve.with_ink(ink), threshold));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn finish_lut_is_built_again_only_for_new_settings() {
+        let mut kept = FinishLut::default();
+        let base = ToneCurve::default();
+        let first = *kept.get(&base, Ink::Dark, false, 110);
+        assert_eq!(first, finish_lut(&base, Ink::Dark, false, 110));
+        assert_eq!(*kept.get(&base, Ink::Dark, false, 110), first);
+        // Each setting changes the table it gives.
+        assert_eq!(*kept.get(&base, Ink::Normal, false, 110), finish_lut(&base, Ink::Normal, false, 110));
+        assert_eq!(*kept.get(&base, Ink::Normal, true, 110), finish_lut(&base, Ink::Normal, true, 110));
+        assert_eq!(*kept.get(&base, Ink::Normal, true, 90), finish_lut(&base, Ink::Normal, true, 90));
+        assert_eq!(*kept.get(&LINEAR, Ink::Normal, true, 90), finish_lut(&LINEAR, Ink::Normal, true, 90));
+        assert_eq!(*kept.get(&base, Ink::Dark, false, 110), first);
+    }
+
+    #[test]
+    fn planes_in_bands_match_planes_at_once() {
+        // 11 px wide so the last byte of each row is partial.
+        let stem = leaning_stem(11, 40, 5.0);
+        let ramp = {
+            let (w, h) = (23, 17);
+            let mut c = Canvas::new(w, h);
+            for (i, p) in c.data.iter_mut().enumerate() {
+                let (x, y) = (i % w, i / w);
+                *p = if (x * 7 + y * 3) % 6 == 0 { 0 } else { ((x * 255 / (w - 1) + y * 13) % 256) as u8 };
+            }
+            c
+        };
+        let (bands, levels) = (ToneBands::default(), GrayLevels::default());
+        for c in [stem, ramp, all_values()] {
+            for curve in [ToneCurve::default(), LINEAR, ToneCurve::default().with_ink(Ink::Dark)] {
+                for method in [ToneMethod::Bands, ToneMethod::Diffuse] {
+                    let whole = planes_by(&c, &curve, &bands, &levels, method);
+                    for band in [1, 2, 7, 16, c.height] {
+                        let mut job = PlanesJob::new(c.width, c.height, &curve, &bands, &levels, method);
+                        let mut calls = 0;
+                        while !job.rows(&c, band) {
+                            calls += 1;
+                            assert!(!job.done());
+                        }
+                        assert_eq!(calls + 1, c.height.div_ceil(band), "{method:?}, bands of {band}");
+                        assert!(job.done() && job.rows(&c, band), "done stays done");
+                        assert_eq!(job.into_planes(), whole, "{method:?} in bands of {band}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn packed_rows_match_pack_1bpp() {
+        let c = leaning_stem(11, 30, 12.0);
+        let base = ToneCurve::default();
+        for threshold in [1, 110, 200] {
+            let lum = finish_lut(&base, Ink::Normal, true, threshold);
+            let want = pack_1bpp(&to_1bit(&c, &base, threshold), c.width, c.height);
+            let mut out = alloc::vec![0u8; want.len()];
+            for y in (0..c.height).step_by(4) {
+                pack_lut_rows(&c, &lum, &mut out, y..(y + 4).min(c.height));
+            }
+            assert_eq!(out, want, "threshold {threshold}");
+        }
     }
 
     #[test]

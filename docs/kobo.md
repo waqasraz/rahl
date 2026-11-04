@@ -133,6 +133,18 @@ What the Midād part of the tarball contains:
   times, and each start logs the kernel, power supplies, input devices and
   mounts. Expected on this CPU: render well under the 150 ms budget, panel
   refresh (GC16) 400–600 ms.
+- The reader keeps the frames of the current page and both neighbours, so
+  a turn either way, a turn back, and the page coming back after a menu or
+  sleep cost a copy and the panel refresh. The neighbours are made while
+  the reader is idle, in slices of at most 12 ms with the input read
+  between them: first their fonts, one a slice (a page drawn on a turn
+  loads only its own), then each frame a few glyphs at a time. A turn onto
+  a page still half made finishes it rather than starting again. Each
+  finished frame logs `prefetch page N Full: 95.0 ms of work in 12 slices,
+  …`; a turn's render time is followed by `(prefetched)` when its frame was
+  kept, `(prefetch finished)` when it finished a half-made one. The gray
+  levels come from a 256-entry table, built again only when the curve, the
+  ink or the 1-bit setting changes.
 - Hang watchdog, three layers. (1) The reader notes which blocking step it
   is in (device open, sysfs, font read from the card, file read, render,
   panel wait or update, log, state write, sync, external command, network).
