@@ -626,11 +626,12 @@ pub(crate) fn border(canvas: &mut Canvas, l: &Area) {
     let (m, band, rule, thin) = border_parts(l);
     let (x0, y0) = (l.x + m, l.y + m);
     let (w, h) = (l.w - 2.0 * m, l.h - 2.0 * m);
-    Path::rect(x0, y0, w, h).fill(canvas, BLACK, Mode::Over);
-    Path::rect(x0 + rule, y0 + rule, w - 2.0 * rule, h - 2.0 * rule).fill(canvas, LIGHT, Mode::Over);
+    // Screen-sized: filled directly, not through the rasterizer (see fill_rect).
+    vector::fill_rect(canvas, x0, y0, w, h, BLACK, Mode::Over);
+    vector::fill_rect(canvas, x0 + rule, y0 + rule, w - 2.0 * rule, h - 2.0 * rule, LIGHT, Mode::Over);
     let inner = rule + band;
-    Path::rect(x0 + inner, y0 + inner, w - 2.0 * inner, h - 2.0 * inner).fill(canvas, BLACK, Mode::Over);
-    Path::rect(x0 + inner + thin, y0 + inner + thin, w - 2.0 * (inner + thin), h - 2.0 * (inner + thin)).fill(canvas, 0, Mode::Over);
+    vector::fill_rect(canvas, x0 + inner, y0 + inner, w - 2.0 * inner, h - 2.0 * inner, BLACK, Mode::Over);
+    vector::fill_rect(canvas, x0 + inner + thin, y0 + inner + thin, w - 2.0 * (inner + thin), h - 2.0 * (inner + thin), 0, Mode::Over);
 
     // Star chain along the band's centre line, spaced to meet the corners.
     let mid = rule + band / 2.0;
