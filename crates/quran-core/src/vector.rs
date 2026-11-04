@@ -262,6 +262,41 @@ impl Path {
     }
 }
 
+/// Fill an axis-aligned rectangle like `Path::rect(..).fill(..)`, each pixel
+/// covered by the area it shares with the rectangle, without the
+/// rasterizer's buffer: that buffer is 4 bytes a pixel of the box, so a
+/// screen-sized rectangle asked the X4 for 1.4 MB in one piece.
+pub fn fill_rect(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, ink: u8, mode: Mode) {
+    // Either corner may come first, as with `Path::rect`.
+    let (x, x1) = (x.min(x + w), x.max(x + w));
+    let (y, y1) = (y.min(y + h), y.max(y + h));
+    if !(x1 > x && y1 > y) {
+        return;
+    }
+    let cols = floor_i32(x).max(0)..ceil_i32(x1).min(canvas.width as i32);
+    let rows = floor_i32(y).max(0)..ceil_i32(y1).min(canvas.height as i32);
+    let span = |p: i32, a: f32, b: f32| (b.min(p as f32 + 1.0) - a.max(p as f32)).max(0.0);
+    let k = ink as f32;
+    for py in rows {
+        let ay = span(py, y, y1);
+        let row = py as usize * canvas.width;
+        for px in cols.clone() {
+            let a = (ay * span(px, x, x1)).min(1.0);
+            if a <= 0.002 {
+                continue;
+            }
+            let i = row + px as usize;
+            let old = canvas.data[i] as f32;
+            let new = match mode {
+                Mode::Add => old + a * k,
+                Mode::Over => old * (1.0 - a) + a * k,
+                Mode::Erase => old * (1.0 - a),
+            };
+            canvas.data[i] = (new + 0.5).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
 /// A straight stroke from (`x0`, `y0`) to (`x1`, `y1`), `width` px wide,
 /// with flat ends.
 pub fn line(canvas: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: u8) {
@@ -312,6 +347,26 @@ pub fn star8_ring(canvas: &mut Canvas, cx: f32, cy: f32, r: f32, width: f32, rot
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_rect_matches_the_rasterizer() {
+        let rects = [(10.0, 10.0, 20.0, 30.0), (3.3, 7.6, 41.2, 0.7), (60.5, 2.25, 25.75, 90.1), (30.4, 40.8, -12.6, -9.3), (-5.5, 90.2, 20.0, 30.0)];
+        for (x, y, w, h) in rects {
+            for (ink, mode) in [(255, Mode::Over), (90, Mode::Add), (0, Mode::Erase)] {
+                let mut a = Canvas::new(100, 100);
+                let mut b = Canvas::new(100, 100);
+                a.data.iter_mut().enumerate().for_each(|(i, v)| *v = (i * 7 % 256) as u8);
+                b.data.copy_from_slice(&a.data);
+                Path::rect(x, y, w, h).fill(&mut a, ink, mode);
+                fill_rect(&mut b, x, y, w, h, ink, mode);
+                let worst = a.data.iter().zip(&b.data).map(|(p, q)| p.abs_diff(*q)).max().unwrap();
+                assert!(worst <= 1, "rect {x},{y},{w},{h}: off by {worst}");
+            }
+        }
+        let mut c = Canvas::new(10, 10);
+        fill_rect(&mut c, 2.0, 2.0, 0.0, 5.0, 255, Mode::Over);
+        assert!(c.data.iter().all(|&v| v == 0), "zero width draws nothing");
+    }
 
     #[test]
     fn filled_shapes_cover_their_area() {
