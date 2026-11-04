@@ -53,10 +53,10 @@ use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use quran_core::app::{Action, App, Caps, Event, Persisted, Screen, View, Zoom};
+use quran_core::app::{Action, App, Caps, Event, FrameKey, PageRender, Persisted, Screen};
 use quran_core::fontstore::{FontLoader, FontStore};
 use quran_core::hadith::{Card, Cards};
-use quran_core::output::{pack_1bpp, planes_by, raw_planes, to_1bit, GrayLevels, Planes, ToneBands, ToneCurve, ToneMethod};
+use quran_core::output::{finish_lut, pack_1bpp, pack_lut_rows, raw_planes, to_1bit, GrayLevels, Planes, PlanesJob, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig, TapGate};
 use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
@@ -216,6 +216,13 @@ struct SdLoader {
     paths: Vec<(u16, String)>,
 }
 
+impl SdLoader {
+    /// The pack has a font with this id.
+    fn has(&self, font_id: u16) -> bool {
+        self.paths.iter().any(|(id, _)| *id == font_id)
+    }
+}
+
 impl FontLoader for SdLoader {
     fn load(&mut self, font_id: u16) -> Option<Vec<u8>> {
         let path = self.paths.iter().find(|(id, _)| *id == font_id).map(|(_, p)| p.clone())?;
@@ -320,7 +327,7 @@ impl SleepCards {
 
 /// One rendered screen as the panel takes it (packed 1 bpp, before the
 /// turn onto the panel), portrait or sideways.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Debug)]
 enum Frame {
     /// Four tones: B/W base plus the two gray masks (overlay encoding).
     Gray(Planes),
@@ -337,20 +344,78 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FrameKey {
-    page: u16,
-    view: View,
-    /// Sideways off / left / right, and the third shown.
-    sideways: u8,
-    third: u8,
-    onebit: bool,
-    /// Frame style and ink weight, both baked into a rendered frame.
-    frame: u8,
-    ink: u8,
-    /// The magnified line, if one is.
-    zoom: Option<Zoom>,
+/// The fonts drawing page `p` needs, with whether each stays for good: the
+/// shared ones, the page's own and its companion (when the pack has one).
+fn page_fonts(p: u16) -> impl Iterator<Item = (u16, bool)> {
+    quran_pack::SHARED_FONTS.into_iter().map(|id| (id, true)).chain([(p, false), (quran_pack::companion_font_id(p), false)])
 }
+
+/// Coverage → a panel frame, a band of rows at a time.
+enum Convert {
+    Gray(PlanesJob),
+    /// 1 bpp through a coverage → luminance table; `row` = rows done.
+    Bw { lum: [u8; 256], bits: Vec<u8>, row: usize },
+}
+
+impl Convert {
+    /// Convert the next `rows` rows of `canvas` (the same canvas each
+    /// call). True once every row is done.
+    fn rows(&mut self, canvas: &Canvas, rows: usize) -> bool {
+        match self {
+            Convert::Gray(job) => job.rows(canvas, rows),
+            Convert::Bw { lum, bits, row } => {
+                let end = (*row + rows).min(canvas.height);
+                pack_lut_rows(canvas, lum, bits, *row..end);
+                *row = end;
+                end >= canvas.height
+            }
+        }
+    }
+
+    fn into_frame(self, width: usize, height: usize) -> Frame {
+        match self {
+            Convert::Gray(job) => Frame::Gray(job.into_planes()),
+            Convert::Bw { bits, .. } => Frame::Bw { width, height, bits },
+        }
+    }
+}
+
+/// A neighbour's frame the prefetch is making, a slice at a time: the
+/// screen drawn a few glyphs at a time, then converted a band of rows at a
+/// time. Its canvas is its own, so the foreground can draw in between.
+struct Job {
+    key: FrameKey,
+    stage: Stage,
+    /// When it began, the time spent on it and in how many slices (for the
+    /// log).
+    began: u32,
+    busy: u32,
+    slices: u32,
+}
+
+// One job at a time: its size does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Stage {
+    Draw(PageRender),
+    Convert { canvas: Canvas, to: Convert },
+}
+
+impl Job {
+    fn into_canvas(self) -> Canvas {
+        match self.stage {
+            Stage::Draw(r) => r.into_canvas(),
+            Stage::Convert { canvas, .. } => canvas,
+        }
+    }
+}
+
+/// Longest the prefetch holds the reader in one call (a slice), so the
+/// lock is free every so often even when nobody announced a wait; a caller
+/// that waits (`midad_prefetch_pause`) ends a slice after the glyph or
+/// band of rows it is on.
+const SLICE_MS: u32 = 30;
+/// Rows a conversion does between checks for a reason to stop.
+const BAND_ROWS: usize = 16;
 
 /// Capability bits passed to `midad_open`.
 pub const CAP_FRONTLIGHT: u32 = 1;
@@ -391,8 +456,17 @@ pub struct Reader {
     /// Neighbours whose render failed (a record outside a truncated
     /// pages.bin, a card read error): not retried until a turn moves on.
     failed: Vec<FrameKey>,
-    /// The page whose neighbour fonts the prefetch last loaded.
+    /// The neighbour frame the prefetch is making, a slice at a time.
+    job: Option<Job>,
+    /// A finished job's canvas, for the next one.
+    spare: Option<Canvas>,
+    /// The page whose neighbour fonts the prefetch is loading (one a
+    /// slice), and the fonts it has tried for it.
     fonts_for: Option<u16>,
+    fonts_tried: Vec<u16>,
+    /// The longest a prefetch slice runs (`SLICE_MS`; 0 in tests: one
+    /// step a call).
+    slice_ms: u32,
     cards: Option<SleepCards>,
     dirty: bool,
     /// Update channel identity: this device's id and the pack it reads.
@@ -511,8 +585,12 @@ impl Reader {
             width,
             height,
             frames: Vec::new(),
-            fonts_for: None,
             failed: Vec::new(),
+            job: None,
+            spare: None,
+            fonts_for: None,
+            fonts_tried: Vec::new(),
+            slice_ms: SLICE_MS,
             cards,
             dirty: false,
             device: String::from(midad_ota::DEVICE_X4PRO),
@@ -527,11 +605,6 @@ impl Reader {
         })
     }
 
-    fn key(app: &App) -> FrameKey {
-        let s = &app.state.settings;
-        FrameKey { page: app.page(), view: s.view, sideways: s.sideways as u8, third: s.third, onebit: s.onebit, frame: s.frame as u8, ink: s.ink as u8, zoom: app.zoom }
-    }
-
     /// The shared fonts and the page's own font: what one frame needs.
     fn ensure_page_font(&mut self, p: u16) {
         for id in quran_pack::SHARED_FONTS {
@@ -540,33 +613,27 @@ impl Reader {
         self.fonts.ensure_page(p, &mut self.loader);
     }
 
-    /// Keep the shared fonts, the page font and its neighbours resident
-    /// (the prefetch's set; the first frame after a boot skips the
-    /// neighbours so the page shows sooner).
-    fn ensure_fonts(&mut self, p: u16) {
-        self.ensure_page_font(p);
-        if p < PAGE_COUNT {
-            self.fonts.ensure_page(p + 1, &mut self.loader);
-        }
-        if p > 1 {
-            self.fonts.ensure_page(p - 1, &mut self.loader);
+    /// How coverage becomes a frame for `app`'s settings, `width`×`height`:
+    /// four tones, or 1 bpp (the 1-bit setting, or a panel without grays).
+    /// Bold's thicker glyphs came from the cache; the curve does the rest.
+    fn converter(&self, app: &App, width: usize, height: usize) -> Convert {
+        let ink = app.state.settings.ink;
+        if app.state.settings.onebit || !self.gray {
+            Convert::Bw { lum: finish_lut(&self.curve, ink, true, self.threshold), bits: alloc::vec![0; stride(width) * height], row: 0 }
+        } else {
+            Convert::Gray(PlanesJob::new(width, height, &self.curve.with_ink(ink), &self.bands, &self.levels, self.method))
         }
     }
 
     /// Coverage → panel planes for the current settings.
     fn finish(&mut self) -> Frame {
-        // Bold's thicker glyphs came from the cache; the curve does the rest.
-        let ink = self.app.state.settings.ink;
-        let curve = self.curve.with_ink(ink);
         if self.app.raw_tones() && self.gray {
-            Frame::Gray(raw_planes(&self.canvas))
-        } else if self.app.state.settings.onebit || !self.gray {
-            let lum = to_1bit(&self.canvas, &curve, self.threshold);
-            let (width, height) = (self.canvas.width, self.canvas.height);
-            Frame::Bw { width, height, bits: pack_1bpp(&lum, width, height) }
-        } else {
-            Frame::Gray(planes_by(&self.canvas, &curve, &self.bands, &self.levels, self.method))
+            return Frame::Gray(raw_planes(&self.canvas));
         }
+        let (width, height) = (self.canvas.width, self.canvas.height);
+        let mut to = self.converter(&self.app, width, height);
+        to.rows(&self.canvas, height);
+        to.into_frame(width, height)
     }
 
     /// Page `page`'s record from the card. A missing or empty record is
@@ -631,16 +698,23 @@ impl Reader {
     }
 
     /// The frame for the current screen, using the prefetched one when it
-    /// matches.
+    /// matches (and finishing it when the prefetch is half way through it).
     fn frame(&mut self) -> Result<Rc<Frame>, String> {
         let reading = self.app.screen == Screen::Reading;
-        let key = Self::key(&self.app);
+        let key = self.app.frame_key();
         if reading {
             self.trim_frames();
-            if let Some((_, f)) = self.frames.iter().find(|(k, _)| *k == key) {
-                return Ok(Rc::clone(f));
+            if let Some(f) = self.cached(key) {
+                return Ok(f);
             }
             self.ensure_page_font(self.app.page());
+            // Half drawn already: the rest of it costs less than all of it.
+            if self.job.as_ref().is_some_and(|j| j.key == key) {
+                self.job_step(&mut || false);
+                if let Some(f) = self.cached(key) {
+                    return Ok(f);
+                }
+            }
         } else {
             // Menus and lists draw with the shared fonts only.
             for id in quran_pack::SHARED_FONTS {
@@ -653,6 +727,21 @@ impl Reader {
             self.frames.push((key, Rc::clone(&frame)));
         }
         Ok(frame)
+    }
+
+    /// The cached frame for `key`, if there is one.
+    fn cached(&self, key: FrameKey) -> Option<Rc<Frame>> {
+        self.frames.iter().find(|(k, _)| *k == key).map(|(_, f)| Rc::clone(f))
+    }
+
+    /// Forget every cached frame and the prefetch's work (the panel shows
+    /// something else for a while: a sleep screen).
+    fn clear_frames(&mut self) {
+        self.frames.clear();
+        self.failed.clear();
+        self.job = None;
+        self.spare = None;
+        self.fonts_for = None;
     }
 
     /// The current page's record while the magnifier (or `ev`, a double
@@ -685,60 +774,199 @@ impl Reader {
     fn wanted_keys(&mut self) -> [FrameKey; 3] {
         let rec = self.zoom_record(None);
         let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
-        [Self::key(&self.app), Self::key(&self.turned(Event::Next, pd.as_ref())), Self::key(&self.turned(Event::Prev, pd.as_ref()))]
+        [self.app.frame_key(), self.turned(Event::Next, pd.as_ref()).frame_key(), self.turned(Event::Prev, pd.as_ref()).frame_key()]
     }
 
-    /// Drop every cached frame a turn from here cannot show.
+    /// Drop every cached frame a turn from here cannot show, and the
+    /// prefetch's work on one.
     fn trim_frames(&mut self) {
         let keep = self.wanted_keys();
         self.frames.retain(|(k, _)| keep.contains(k));
         self.failed.retain(|k| keep.contains(k));
+        if self.job.as_ref().is_some_and(|j| !keep.contains(&j.key)) {
+            self.spare = self.job.take().map(Job::into_canvas);
+        }
     }
 
-    /// Render what a forward turn from the current position would show.
-    /// Returns true when work was done.
+    /// One slice of idle work toward the frames a turn from here can need:
+    /// the neighbours' fonts first, then the next screen's frame (the
+    /// likelier turn), then the previous one's (with a line magnified: the
+    /// next and previous lines), each drawn a few glyphs and converted a
+    /// band of rows at a time. A slice ends after `slice_ms`, or as soon as
+    /// someone waits for the reader lock (`midad_prefetch_pause`): the
+    /// glyph or band it is on is the most a key press waits for. True when
+    /// work was done (call again), false when there is nothing left to do
+    /// or the prefetch is paused.
     fn prefetch(&mut self) -> bool {
         if self.app.screen != Screen::Reading || PREFETCH_WAITERS.load(Ordering::Acquire) > 0 {
             return false;
         }
+        let (t0, slice) = (millis(), self.slice_ms);
+        let mut stop = || PREFETCH_WAITERS.load(Ordering::Acquire) > 0 || millis().wrapping_sub(t0) >= slice;
         self.trim_frames();
-        let cur = Self::key(&self.app);
+        if self.neighbour_font() {
+            return true;
+        }
+        let mut worked = false;
+        loop {
+            if self.job.is_none() {
+                self.job = self.next_job();
+                if self.job.is_none() {
+                    return worked;
+                }
+            }
+            if let Some(job) = &mut self.job {
+                job.slices += 1;
+            }
+            worked = true;
+            if !self.job_step(&mut stop) || stop() {
+                return true;
+            }
+        }
+    }
+
+    /// Load one font a turn from here needs that is not in memory yet: the
+    /// shared ones (nothing has loaded them yet when the page came up from
+    /// the wake frame), then the current page's and its neighbours' (and
+    /// their companions). One per slice, as a card read (~0.2 s) cannot
+    /// stop half way. The ones in memory are touched first, so the load
+    /// never pushes another of them out. False once every one is loaded or
+    /// has been tried.
+    fn neighbour_font(&mut self) -> bool {
+        let p = self.app.page();
+        if self.fonts_for != Some(p) {
+            self.fonts_for = Some(p);
+            self.fonts_tried.clear();
+        }
+        // (font, pinned): the shared fonts stay for good.
+        let mut want: Vec<(u16, bool)> = quran_pack::SHARED_FONTS.iter().map(|&id| (id, true)).collect();
+        for q in [p, p + 1, p.wrapping_sub(1)] {
+            if (1..=PAGE_COUNT).contains(&q) {
+                want.extend([(q, false), (quran_pack::companion_font_id(q), false)]);
+            }
+        }
+        want.retain(|&(id, _)| self.loader.has(id));
+        for &(id, pinned) in &want {
+            if self.fonts.contains(id) {
+                self.fonts.ensure(id, pinned, &mut self.loader);
+            }
+        }
+        let Some((id, pinned)) = want.into_iter().find(|&(id, _)| !self.fonts.contains(id) && !self.fonts_tried.contains(&id)) else {
+            return false;
+        };
+        self.fonts_tried.push(id);
+        self.fonts.ensure(id, pinned, &mut self.loader);
+        true
+    }
+
+    /// The next neighbour frame to make: not the current screen, not cached,
+    /// not failed. Its page record is read here.
+    fn next_job(&mut self) -> Option<Job> {
+        let cur = self.app.frame_key();
         let rec = self.zoom_record(None);
         let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
-        // The next page first (the likelier turn), then the previous one;
-        // one page per call so the caller can interleave other work. (With
-        // a line magnified: the next and previous lines.)
         for ev in [Event::Next, Event::Prev] {
             let tmp = self.turned(ev, pd.as_ref());
-            let key = Self::key(&tmp);
+            let key = tmp.frame_key();
             if key == cur || tmp.screen != Screen::Reading || self.frames.iter().any(|(k, _)| *k == key) || self.failed.contains(&key) {
                 continue;
             }
-            // The current page's neighbours are exactly the fonts the two
-            // prefetches need; asking for the neighbour's neighbours would
-            // evict them again (three resident page fonts). Loading them
-            // (card reads, ~0.2 s a font) is a step of its own, so the
-            // caller's lock is free between it and the render.
-            let p = self.app.page();
-            if self.fonts_for != Some(p) {
-                self.ensure_fonts(p);
-                self.fonts_for = Some(p);
-                return true;
-            }
-            self.ensure_fonts(p); // resident by now: lookups only
-            match self.render_app(&tmp) {
-                Ok(frame) => {
-                    self.frames.push((key, Rc::new(frame)));
-                    return true;
+            match self.read_record(tmp.page()) {
+                Ok(record) => {
+                    let canvas = self.spare.take().unwrap_or_else(|| Canvas::new(self.width, self.height));
+                    return Some(Job { key, stage: Stage::Draw(PageRender::new(tmp, record, canvas)), began: millis(), busy: 0, slices: 0 });
                 }
                 Err(e) => {
-                    // Remember the failure so the caller's "until nothing is
-                    // left" loop ends instead of retrying this page forever.
+                    // Remembered, so the caller's "until nothing is left"
+                    // loop ends instead of retrying this page for ever.
                     log(&format!("prefetch error: {e}"));
                     self.failed.push(key);
                 }
             }
         }
+        None
+    }
+
+    /// Take the prefetch's job on until it is over or `stop` says to stop
+    /// (asked between glyphs, bands of rows and font loads). False when it
+    /// stopped half way; true when it is over: its frame cached, or failed
+    /// (logged, and not tried again until a turn moves on).
+    fn job_step(&mut self, stop: &mut dyn FnMut() -> bool) -> bool {
+        let Some(mut job) = self.job.take() else { return true };
+        let t0 = millis();
+        loop {
+            match job.stage {
+                Stage::Draw(mut r) => {
+                    // Every font the page needs, loaded: the foreground may
+                    // have pushed one out since the last slice, and a glyph
+                    // without its font would be left out of the frame.
+                    let p = r.app().page();
+                    let missing = page_fonts(p).find(|&(id, _)| self.loader.has(id) && !self.fonts.contains(id));
+                    if let Some((id, pinned)) = missing {
+                        if !self.fonts.ensure(id, pinned, &mut self.loader) {
+                            log(&format!("prefetch error: page {p}: font {id} would not load"));
+                            self.failed.push(job.key);
+                            self.spare = Some(r.into_canvas());
+                            return true;
+                        }
+                        job.stage = Stage::Draw(r);
+                        if stop() {
+                            return self.park(job, t0);
+                        }
+                        continue;
+                    }
+                    let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+                    let faces = self.fonts.faces();
+                    let drawn = r.step(&idx, &faces, &mut self.cache, stop);
+                    drop(faces);
+                    match drawn {
+                        Ok(true) => {
+                            let to = self.converter(r.app(), r.canvas().width, r.canvas().height);
+                            job.stage = Stage::Convert { canvas: r.into_canvas(), to };
+                        }
+                        Ok(false) => {
+                            job.stage = Stage::Draw(r);
+                            return self.park(job, t0);
+                        }
+                        Err(e) => {
+                            log(&format!("prefetch error: page {p}: {e:?}"));
+                            self.failed.push(job.key);
+                            self.spare = Some(r.into_canvas());
+                            return true;
+                        }
+                    }
+                }
+                Stage::Convert { canvas, mut to } => {
+                    if !to.rows(&canvas, BAND_ROWS) {
+                        job.stage = Stage::Convert { canvas, to };
+                        if stop() {
+                            return self.park(job, t0);
+                        }
+                        continue;
+                    }
+                    let (w, h) = (canvas.width, canvas.height);
+                    self.frames.push((job.key, Rc::new(to.into_frame(w, h))));
+                    self.spare = Some(canvas);
+                    log(&format!(
+                        "prefetch page {} {:?}: {} ms of work in {} slices, ready {} ms after it began (cache {} glyphs, {} KiB)",
+                        job.key.page,
+                        job.key.view,
+                        job.busy + millis().wrapping_sub(t0),
+                        job.slices,
+                        millis().wrapping_sub(job.began),
+                        self.cache.len(),
+                        self.cache.used_bytes() / 1024
+                    ));
+                    return true;
+                }
+            }
+        }
+    }
+
+    /// Keep a job that stopped half way, for the next slice; false.
+    fn park(&mut self, mut job: Job, t0: u32) -> bool {
+        job.busy += millis().wrapping_sub(t0);
+        self.job = Some(job);
         false
     }
 
@@ -1033,8 +1261,17 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
         return -1;
     }
     let t = millis();
-    let key = Reader::key(&reader.app);
-    let hit = reader.app.screen == Screen::Reading && reader.frames.iter().any(|(k, _)| *k == key);
+    let key = reader.app.frame_key();
+    let reading = reader.app.screen == Screen::Reading;
+    let hit = if !reading {
+        ""
+    } else if reader.frames.iter().any(|(k, _)| *k == key) {
+        " (prefetched)"
+    } else if reader.job.as_ref().is_some_and(|j| j.key == key) {
+        " (prefetch finished)"
+    } else {
+        ""
+    };
     match reader.frame() {
         Ok(frame) => {
             let t_render = millis().wrapping_sub(t);
@@ -1045,10 +1282,9 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
             };
             let kind = emit(&frame, rot, base, lsb, msb);
             log(&format!(
-                "page {} {:?} render {t_render} ms{} rotate {} ms {}",
+                "page {} {:?} render {t_render} ms{hit} rotate {} ms {}",
                 reader.app.page(),
                 reader.app.state.settings.view,
-                if hit { " (prefetched)" } else { "" },
                 millis().wrapping_sub(t).saturating_sub(t_render),
                 if kind == 1 { "bw" } else { "gray" }
             ));
@@ -1068,8 +1304,8 @@ pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u
 static PREFETCH_WAITERS: AtomicU32 = AtomicU32::new(0);
 
 /// 1 = a caller starts waiting for the lock (the prefetch stops after the
-/// step it is on); 0 = that caller has the lock now. Calls pair up. Safe
-/// to call without the reader lock.
+/// glyph or band of rows it is on); 0 = that caller has the lock now. Calls
+/// pair up. Safe to call without the reader lock.
 #[no_mangle]
 pub extern "C" fn midad_prefetch_pause(on: i32) {
     if on != 0 {
@@ -1079,21 +1315,17 @@ pub extern "C" fn midad_prefetch_pause(on: i32) {
     }
 }
 
-/// Idle work: render the next page into the prefetch slot. Returns 1 when
-/// something was done (call again later), 0 when there is nothing to do.
+/// Idle work, one slice of it (30 ms at most, less when a caller waits
+/// for the reader lock): the neighbouring screens' frames, so a turn either
+/// way is a copy. Returns 1 when something was done (call again, the lock
+/// let go in between), 0 when there is nothing to do or a caller waits.
 ///
 /// # Safety
 /// `r` must come from `midad_open`.
 #[no_mangle]
 pub unsafe extern "C" fn midad_prefetch(r: *mut Reader) -> i32 {
     let Some(reader) = r.as_mut() else { return 0 };
-    let t = millis();
-    if reader.prefetch() {
-        log(&format!("prefetch {} ms (cache {} glyphs, {} KiB)", millis().wrapping_sub(t), reader.cache.len(), reader.cache.used_bytes() / 1024));
-        1
-    } else {
-        0
-    }
+    reader.prefetch() as i32
 }
 
 /// Render the next sleep card like `midad_render`; -1 when there are none.
@@ -1106,8 +1338,7 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
     if base.is_null() || reader.cards.is_none() {
         return -1;
     }
-    reader.frames.clear();
-    reader.fonts_for = None; // card fonts may push the page fonts out
+    reader.clear_frames();
     match reader.card_frame() {
         Ok(frame) => emit(&frame, Rotation::from_code(rotation), base, lsb, msb),
         Err(e) => {
@@ -1117,14 +1348,14 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
     }
 }
 
-/// Drop the prefetched frame (after the panel showed something else).
+/// Drop the prefetched frames (after the panel showed something else).
 ///
 /// # Safety
 /// `r` must come from `midad_open`.
 #[no_mangle]
 pub unsafe extern "C" fn midad_invalidate(r: *mut Reader) {
     if let Some(reader) = r.as_mut() {
-        reader.frames.clear();
+        reader.clear_frames();
     }
 }
 
@@ -1155,11 +1386,12 @@ pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     if reader.app.screen != Screen::Reading {
         return 0;
     }
-    let k = Reader::key(&reader.app);
+    let k = reader.app.frame_key();
     let s = &reader.app.state.settings;
     let mut h = fnv64(FNV_OFFSET, &k.page.to_le_bytes());
     let zoom = k.zoom.map(|z| [1, z.line, z.forward as u8]).unwrap_or([0; 3]);
-    let looks = [k.view as u8, k.sideways, k.third, k.onebit as u8, k.frame, k.ink, s.mode as u8, s.reflow_em_px, reader.app.is_bookmarked() as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2]];
+    let sideways = k.sideways.map(|left| 1 + left as u8).unwrap_or(0);
+    let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2]];
     h = fnv64(h, &looks);
     h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
     h = fnv64(h, &reader.pack_hash.to_le_bytes());
@@ -1321,6 +1553,7 @@ pub unsafe extern "C" fn midad_message(base: *mut u8, rotation: i32, l1: *const 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quran_core::app::View;
 
     #[test]
     fn a_turn_with_nowhere_to_land_keeps_its_third() {
@@ -1362,6 +1595,40 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/pack/pack.idx").exists()
     }
 
+    /// Tests that open a reader share the host's state file and the
+    /// prefetch's waiter count: one at a time.
+    static READER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A reader on page 1 of the test pack (pages 1-3), its saved state
+    /// from an earlier run forgotten; `None` without the pack.
+    fn open_reader() -> Option<(std::sync::MutexGuard<'static, ()>, *mut Reader)> {
+        if !pack_present() {
+            eprintln!("out/pack missing: skipping");
+            return None;
+        }
+        let guard = READER.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_host/state.txt"));
+        let r = midad_open(CAP_FRONTLIGHT | CAP_GRAY);
+        assert!(!r.is_null(), "{}", unsafe { CStr::from_ptr(midad_error()).to_string_lossy() });
+        Some((guard, r))
+    }
+
+    /// Panel buffers for `midad_render` (rotation 1).
+    fn buffers() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let n = 100 * 480;
+        (vec![0u8; n], vec![0u8; n], vec![0u8; n])
+    }
+
+    /// The frame `key` as the foreground renders it from scratch.
+    unsafe fn rendered(r: *mut Reader, app: &App) -> Rc<Frame> {
+        let saved = core::mem::replace(&mut (*r).app, app.clone());
+        (*r).clear_frames();
+        let f = (*r).frame().unwrap();
+        (*r).app = saved;
+        (*r).clear_frames();
+        f
+    }
+
     #[test]
     fn events_map() {
         assert_eq!(event_from(EV_TAP, 10, 20), Some(Event::Tap { x: 10, y: 20 }));
@@ -1399,17 +1666,10 @@ mod tests {
 
     #[test]
     fn reader_renders_and_turns() {
-        if !pack_present() {
-            eprintln!("out/pack missing: skipping");
-            return;
-        }
         // Start from the first page every run: the saved page of an earlier
         // run can be the last one in the small test pack.
-        let _ = std::fs::remove_file(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_host/state.txt"));
-        let r = midad_open(CAP_FRONTLIGHT | CAP_GRAY);
-        assert!(!r.is_null(), "{}", unsafe { CStr::from_ptr(midad_error()).to_string_lossy() });
-        let n = 100 * 480;
-        let (mut base, mut lsb, mut msb) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        let (mut base, mut lsb, mut msb) = buffers();
         unsafe {
             let kind = midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1);
             assert_eq!(kind, 0, "a page has gray pixels");
@@ -1425,17 +1685,19 @@ mod tests {
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert_eq!(midad_event(r, EV_BACK, 0, 0), RESULT_REDRAW | RESULT_FULL);
             // Half-page view: the neighbours differ in view, not only page;
-            // the prefetch must still settle (the neighbour fonts as a step
-            // of their own, two renders, then nothing).
+            // the prefetch must still settle. With slices that only a waiter
+            // ends: the neighbour fonts one a call, then both frames.
             (*r).app.state.settings.view = View::TopHalf;
-            (*r).frames.clear();
+            (*r).clear_frames();
+            (*r).slice_ms = u32::MAX;
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             let mut rounds = 0;
             while midad_prefetch(r) == 1 {
                 rounds += 1;
-                assert!(rounds <= 3, "prefetch does not settle in the half-page view");
+                assert!(rounds <= 4, "prefetch does not settle in the half-page view");
             }
-            assert_eq!((rounds, (*r).frames.len()), (3, 3));
+            assert_eq!((*r).frames.len(), 3);
+            assert!((*r).job.is_none() && (*r).spare.is_some());
             // Paused (input waiting for the lock): nothing until every
             // waiter has the lock.
             (*r).frames.clear();
@@ -1451,7 +1713,117 @@ mod tests {
             (*r).app.state.settings.ink = quran_core::output::Ink::Bold;
             assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert!((*r).frames.len() <= before + 1);
-            assert!((*r).frames.iter().all(|(k, _)| k.ink == quran_core::output::Ink::Bold as u8 || k.page != (*r).app.page() || k.view != View::TopHalf));
+            assert!((*r).frames.iter().all(|(k, _)| k.ink == quran_core::output::Ink::Bold || k.page != (*r).app.page() || k.view != View::TopHalf));
+            midad_close(r);
+        }
+    }
+
+    #[test]
+    fn prefetched_in_slices_the_frames_are_the_rendered_ones() {
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        let (mut base, mut lsb, mut msb) = buffers();
+        unsafe {
+            // Page 2, so both neighbours are in the test pack.
+            assert_eq!(midad_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
+            assert_eq!(midad_page(r), 2);
+            for look in 0..3 {
+                match look {
+                    1 => (*r).app.state.settings.ink = quran_core::output::Ink::Bold,
+                    2 => (*r).app.state.settings.onebit = true,
+                    _ => {}
+                }
+                (*r).clear_frames();
+                assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                // One step a call (a glyph, a stage, a band of rows, a
+                // font), and between calls the foreground at work: a menu
+                // drawn on the shared canvas, the page back from the cache.
+                (*r).slice_ms = 0;
+                let mut calls = 0;
+                while midad_prefetch(r) == 1 {
+                    calls += 1;
+                    assert!(calls < 20_000, "the prefetch never settles");
+                    if calls % 7 == 0 {
+                        assert_ne!(midad_event(r, EV_MENU, 0, 0), 0);
+                        assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                        assert_ne!(midad_event(r, EV_BACK, 0, 0), 0);
+                        assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                    }
+                }
+                assert!(calls > 60, "{calls} calls: not one step a call");
+                assert_eq!((*r).frames.len(), 3);
+                for ev in [Event::Next, Event::Prev] {
+                    let app = (*r).turned(ev, None);
+                    let pre = (*r).cached(app.frame_key()).expect("prefetched");
+                    assert_eq!(*rendered(r, &app), *pre, "{ev:?} (look {look}) differs from its render");
+                    // Rendering cleared the frames; make them again.
+                    while midad_prefetch(r) == 1 {}
+                }
+            }
+            midad_close(r);
+        }
+    }
+
+    #[test]
+    fn after_a_wake_frame_boot_the_prefetch_loads_every_font_it_needs() {
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        unsafe {
+            // The page came back from the wake frame: nothing rendered yet,
+            // not even the shared fonts loaded.
+            assert!(!(*r).fonts.contains(quran_pack::FONT_ID_HAFS));
+            (*r).slice_ms = 0;
+            let mut calls = 0;
+            while midad_prefetch(r) == 1 {
+                calls += 1;
+                assert!(calls < 20_000, "the prefetch never settles");
+            }
+            assert!(quran_pack::SHARED_FONTS.iter().all(|&id| !(*r).loader.has(id) || (*r).fonts.contains(id)));
+            let next = (*r).turned(Event::Next, None);
+            let pre = (*r).cached(next.frame_key()).expect("prefetched");
+            assert_eq!(*rendered(r, &next), *pre, "the prefetched page lacks what the shared fonts draw");
+            midad_close(r);
+        }
+    }
+
+    #[test]
+    fn a_turn_onto_a_half_made_frame_finishes_it() {
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        let (mut base, mut lsb, mut msb) = buffers();
+        unsafe {
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            let next = (*r).turned(Event::Next, None);
+            let want = rendered(r, &next);
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            // Part of the way: past the fonts, a few dozen steps into page 2.
+            (*r).slice_ms = 0;
+            let mut calls = 0;
+            while (*r).job.as_ref().map(|j| j.slices).unwrap_or(0) < 30 {
+                assert_eq!(midad_prefetch(r), 1);
+                calls += 1;
+                assert!(calls < 1000);
+            }
+            assert!((*r).job.as_ref().is_some_and(|j| j.key == next.frame_key()));
+            assert!((*r).cached(next.frame_key()).is_none());
+            assert_eq!(midad_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!((*r).job.is_none(), "the turn finished the half-made frame");
+            assert_eq!(*(*r).cached(next.frame_key()).expect("kept"), *want);
+            midad_close(r);
+        }
+    }
+
+    #[test]
+    fn a_bookmark_shows_on_a_page_already_drawn() {
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        let (mut base, mut lsb, mut msb) = buffers();
+        unsafe {
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            let before = base.clone();
+            assert_ne!(midad_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert_ne!(base, before, "the ribbon is missing: the cached frame came back");
+            assert_ne!(midad_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
+            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert_eq!(base, before);
             midad_close(r);
         }
     }

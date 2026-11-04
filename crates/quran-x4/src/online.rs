@@ -453,9 +453,9 @@ pub unsafe extern "C" fn midad_sleep_screen(r: *mut Reader, base: *mut u8, lsb: 
         return -1;
     }
     if reader.app.sleep_progress() {
+        reader.clear_frames();
         if let Ok(idx) = quran_pack::PackIndex::parse(&reader.idx_bytes) {
             let t = millis();
-            reader.frames.clear();
             let mut c = Canvas::new(reader.width, reader.height);
             if reader.app.draw_sleep_progress(&idx, &mut c) {
                 let frame = if reader.gray { Frame::Gray(quran_core::progress::face::planes(&c)) } else { bw_frame(&c) };
@@ -466,7 +466,7 @@ pub unsafe extern "C" fn midad_sleep_screen(r: *mut Reader, base: *mut u8, lsb: 
     }
     if reader.app.sleep_clock() {
         if let (Some(a), Some(now)) = (clock::assets::embedded(), reader.app.now) {
-            reader.frames.clear();
+            reader.clear_frames();
             let l = reader.app.clock_layout();
             let face = reader.app.clock_face(now, reader.app.battery);
             let mut c = Canvas::new(reader.width, reader.height);

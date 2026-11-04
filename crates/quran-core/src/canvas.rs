@@ -20,6 +20,15 @@ impl Canvas {
         self.data.iter_mut().for_each(|p| *p = 0);
     }
 
+    /// Make the canvas `width`×`height` (what it holds is left as it was,
+    /// so clear it before drawing). Portrait and sideways screens have the
+    /// same number of pixels: turning between them costs no allocation.
+    pub fn resize(&mut self, width: usize, height: usize) {
+        self.width = width;
+        self.height = height;
+        self.data.resize(width * height, 0);
+    }
+
     #[inline]
     pub fn get(&self, x: usize, y: usize) -> u8 {
         self.data[y * self.width + x]
