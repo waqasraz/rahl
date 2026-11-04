@@ -36,8 +36,10 @@ PATTERNS = {
     "latency_kobo": re.compile(r"^latency: ([\d.]+) ms from the input to the panel update \(events ([\d.]+), render ([\d.]+), blit ([\d.]+), refresh ([\d.]+)\)"),
     "stall": re.compile(r"^stall: (.*) took (\d+) ms"),
     "slow": re.compile(r"^watchdog: slow: (.*)"),
-    "render_x4": re.compile(r"^page (\d+) \S+ render (\d+) ms( \(prefetched\))?"),
-    "render_kobo": re.compile(r"^page (\d+) \S+ render ([\d.]+) ms( \(prefetched\))? blit"),
+    # "(prefetched)": the frame was kept; "(prefetch finished)": the turn
+    # finished one the prefetch had half made.
+    "render_x4": re.compile(r"^page (\d+) \S+ render (\d+) ms(?: \((prefetched|prefetch finished)\))?"),
+    "render_kobo": re.compile(r"^page (\d+) \S+ render ([\d.]+) ms(?: \((prefetched|prefetch finished)\))? blit"),
     "refresh": re.compile(r"^refresh (full|fast)( gray)? (\d+) ms \(render (\d+) ms\)"),
     "vitals": re.compile(r"^vitals \((\w+)\): (.*)"),
     "battery": re.compile(r"battery (\d+)% (\d+) mV"),
@@ -129,7 +131,7 @@ def main():
         elif (m := P["slow"].match(msg)):
             stalls.append((line, m.group(1), None))
         if (m := P["render_x4"].match(msg)) or (m := P["render_kobo"].match(msg)):
-            renders.append((float(m.group(2)), bool(m.group(3))))
+            renders.append((float(m.group(2)), m.group(3) or ""))
         if (m := P["vitals"].match(msg)):
             b = P["battery"].search(m.group(2))
             h = P["heap"].search(m.group(2))
@@ -178,9 +180,13 @@ def main():
             for j in range(max(0, i - args.context), i):
                 print("      | %s" % lines[j][2])
     if renders:
-        pre = sum(1 for _, p in renders if p)
-        cold = [t for t, p in renders if not p]
-        print("  renders: %d, %d of them prefetched (%.0f%%)%s" % (len(renders), pre, 100 * pre / len(renders), (", cold render median %s, worst %s" % (fmt_ms(statistics.median(cold)), fmt_ms(max(cold)))) if cold else ""))
+        pre = sum(1 for _, k in renders if k == "prefetched")
+        done = [t for t, k in renders if k == "prefetch finished"]
+        cold = [t for t, k in renders if not k]
+        print("  renders: %d, %d of them prefetched (%.0f%%)%s%s" % (
+            len(renders), pre, 100 * pre / len(renders),
+            (", %d finished a half-made prefetch (median %s)" % (len(done), fmt_ms(statistics.median(done)))) if done else "",
+            (", cold render median %s, worst %s" % (fmt_ms(statistics.median(cold)), fmt_ms(max(cold)))) if cold else ""))
 
     section("Stalls and slow steps: %d" % len(stalls))
     by_step = {}

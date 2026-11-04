@@ -147,11 +147,12 @@ static void releasePrefetch() {
   if (prefetchTask) xTaskNotifyGive(prefetchTask);
 }
 // The loop's side: when the prefetch holds the lock, it is asked to stop
-// after the step it is on (fonts or one render), so a key press waits for
-// that step rather than for the rest of the prefetch. The pause counts
-// waiters and lasts until this one has the lock; on release the prefetch
-// is woken to finish (unless input holds it until the redraw). The
-// prefetch task takes the lock directly (it must not pause itself).
+// after the step it is on (a glyph, a band of rows, or a font read), so a
+// key press waits milliseconds rather than for the rest of the page. The
+// pause counts waiters and lasts until this one has the lock; on release
+// the prefetch is woken to go on where it stopped (unless input holds it
+// until the redraw). The prefetch task takes the lock directly (it must
+// not pause itself).
 struct Locked {
   bool waited = false;
   Locked() {
@@ -437,8 +438,12 @@ static void redraw(bool full, bool keepPrefetch) {
        static_cast<unsigned long>(millis() - t), static_cast<unsigned long>(tRender));
 }
 
-// Core-pinned worker: on each notification, render until the library has
-// nothing left to prefetch, one page per lock hold so key presses get in.
+// Core-pinned worker: on each notification, prefetch until the library has
+// nothing left to do, one slice per lock hold. A slice draws or converts
+// part of a neighbouring page and ends after 30 ms, or after the glyph it
+// is on as soon as anyone waits for the lock (midad_prefetch_pause), so a
+// key press gets in even when its frame is cached; a page half drawn is
+// picked up where it stopped, or finished by the render that needs it.
 static void prefetchTaskFn(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);

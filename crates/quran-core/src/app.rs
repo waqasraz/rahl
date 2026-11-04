@@ -9,11 +9,13 @@
 mod keyboard;
 pub mod net;
 mod progress;
+mod reading;
 mod screens;
 
 pub use keyboard::{Keyboard, Purpose as KeyboardPurpose};
 pub use net::{parse_networks, Network, Reply, Request, UpdateInfo, WifiConfig};
 pub use progress::MIN_READ_S;
+pub use reading::PageRender;
 pub use screens::{Confirm, UPKEEP_EVERY_S, UPKEEP_RETRY_S, ZONE_AUTO};
 use screens::Origin;
 
@@ -404,6 +406,28 @@ pub enum Screen {
 pub struct Zoom {
     pub line: u8,
     pub forward: bool,
+}
+
+/// Everything the reading screen's frame depends on besides the pack and
+/// the device: two apps with the same key draw the same reading frame, so
+/// a frontend can keep frames under it (and must not reuse one across a
+/// change of key: a new ink weight, the bookmark ribbon, a magnified line).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameKey {
+    pub page: u16,
+    pub view: View,
+    /// `Some(left)` while sideways (see [`App::sideways`]), with the third
+    /// shown.
+    pub sideways: Option<bool>,
+    pub third: u8,
+    /// 1-bit rather than gray: the frontends keep frames converted.
+    pub onebit: bool,
+    /// The frame in effect and the ink weight.
+    pub frame: Frame,
+    pub ink: Ink,
+    /// The magnified line, if one is.
+    pub zoom: Option<Zoom>,
+    pub bookmarked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -807,6 +831,22 @@ impl App {
 
     pub fn is_bookmarked(&self) -> bool {
         self.state.bookmarks.binary_search(&self.state.page).is_ok()
+    }
+
+    /// The key of the reading screen this app draws (see [`FrameKey`]).
+    pub fn frame_key(&self) -> FrameKey {
+        let s = &self.state.settings;
+        FrameKey {
+            page: self.state.page,
+            view: s.view,
+            sideways: self.sideways(),
+            third: s.third,
+            onebit: s.onebit,
+            frame: self.frame(),
+            ink: s.ink,
+            zoom: self.zoom,
+            bookmarked: self.is_bookmarked(),
+        }
     }
 
     /// Put the reader on `page`, by a turn or a jump: note it for the
@@ -1471,59 +1511,8 @@ impl App {
         }
         match &self.screen {
             Screen::Reading => {
-                let cfg = self.layout_config();
-                let frame = self.frame();
-                frame.draw(
-                    canvas,
-                    cfg.inset_left as i32,
-                    cfg.inset_top as i32,
-                    cfg.width - cfg.inset_left - cfg.inset_right,
-                    cfg.height - cfg.inset_top - cfg.inset_bottom,
-                );
-                if let Some(pd) = page {
-                    let mut layout = layout_page(pd, fonts, &cfg)?;
-                    let card = self.zoom_line(pd).and_then(|l| layout.magnify(pd, fonts, &cfg, l));
-                    if let Some(c) = card {
-                        canvas.stroke_rounded_rect(c.x, c.y, c.w, c.h, 10, 2, 255);
-                    }
-                    layout.draw_cached(fonts, canvas, cache);
-                    self.draw_running_header(idx, pd, fonts, canvas, cache, &cfg);
-                }
-                if self.is_bookmarked() {
-                    // Small ribbon at the top-left corner.
-                    let x = cfg.inset_left as i32 + self.base().margin_left as i32 / 2;
-                    let y = cfg.inset_top as i32;
-                    canvas.fill_rect(x, y, 10, 22, 255);
-                    canvas.fill_rect(x + 3, y + 14, 4, 6, 0);
-                }
-                // Page number: centred in the footer band, or in a cartouche
-                // cut into the bottom ornament band when the page is framed.
-                let visible = cfg.width - cfg.inset_left - cfg.inset_right;
-                if let Some((gap, band)) = frame.band(visible) {
-                    let (cw, ch) = (band * 3, band + 6);
-                    let cx = (cfg.inset_left + visible / 2) as i32;
-                    let cy = (cfg.height - cfg.inset_bottom) as i32 - gap - band / 2;
-                    canvas.fill_rect(cx - cw / 2, cy - ch / 2, cw, ch, 0);
-                    canvas.stroke_rounded_rect(cx - cw / 2, cy - ch / 2, cw, ch, ch / 2, 2, 255);
-                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cx as f32, cy as f32 + 6.0, 16.0, 1);
-                } else {
-                    let footer_mid = (cfg.height - cfg.margin_bottom) as f32 - cfg.footer_h as f32 / 2.0;
-                    let cx = (cfg.inset_left + visible / 2) as f32;
-                    self.draw_number(fonts, canvas, cache, self.state.page as u32, cx, footer_mid + 6.0, 16.0, 1);
-                    if self.sideways().is_some() {
-                        // Which third of the page this is: three marks after
-                        // the number, the current one filled.
-                        let third = self.state.settings.third.min(2) as i32;
-                        for i in 0..3 {
-                            let (x, y) = (cx as i32 + 30 + i * 13, footer_mid as i32 - 4);
-                            if i == third {
-                                canvas.fill_rect(x, y, 8, 8, 255);
-                            } else {
-                                canvas.stroke_rect(x, y, 8, 8, 1, 255);
-                            }
-                        }
-                    }
-                }
+                // All of it at once, on the canvas cleared above.
+                self.draw_reading(&mut reading::Drawing::cleared(), idx, page, fonts, canvas, cache, &mut || false)?;
             }
             Screen::Menu { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
