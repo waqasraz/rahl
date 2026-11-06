@@ -496,7 +496,9 @@ fn ornament(fonts: &dyn FontSource, c: char) -> Option<(u16, ttf_parser::Rect)> 
 
 /// Replace the ayah-end glyph `g` (drawn at `x`, `y`) with a ring over its
 /// ink box and the ayah number inside, in Arabic-Indic digits from the HAFS
-/// font. Returns false (nothing pushed) when a font is missing.
+/// font. The ring takes `ink` (the chrome gray); the digits are black like
+/// the text, so they read as clearly and do not fade in with the gray pass.
+/// Returns false (nothing pushed) when a font is missing.
 #[allow(clippy::too_many_arguments)]
 fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec, x: f32, y: f32, scale: f32, line: u8, ink: u8) -> bool {
     let bb = fonts.face(g.font_id).and_then(|f| f.glyph_bounding_box(GlyphId(g.glyph_id)));
@@ -551,7 +553,7 @@ fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec,
     let base = cy + (d_bot + d_top) / 2.0 * ds;
     let mut pen = 0.0f32;
     for &(gid, adv) in &digits {
-        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink, word_start: false });
+        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink: 255, word_start: false });
         pen += adv;
     }
     true

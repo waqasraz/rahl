@@ -42,6 +42,17 @@ pub enum View {
     BottomHalf,
 }
 
+/// What the running header's progress bar measures, between the juz and
+/// the surah name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderProgress {
+    /// Pages left until the next surah begins.
+    Surah,
+    /// Pages left until the next juz begins.
+    Juz,
+    Off,
+}
+
 /// Reading with the device on its side: a third of the page (five lines) a
 /// screen, the text as wide as the long side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +100,8 @@ pub struct Settings {
     pub reflow_em_px: u8,
     /// Decorative page frame like a printed mushaf's.
     pub frame: Frame,
+    /// The running header's progress bar.
+    pub header_progress: HeaderProgress,
     /// Stroke weight on the panel.
     pub ink: Ink,
     pub sleep_screen: SleepScreen,
@@ -117,6 +130,7 @@ impl Default for Settings {
             reflow_em_px: 34,
             // A bare page, as quran-ios shows its 1441 pages.
             frame: Frame::Off,
+            header_progress: HeaderProgress::Surah,
             ink: Ink::Dark,
             sleep_screen: SleepScreen::Hadith,
             clock_24h: false,
@@ -218,6 +232,7 @@ impl Persisted {
         let _ = writeln!(out, "warmth={}", s.warmth);
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
+        let _ = writeln!(out, "header_progress={}", match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" });
         let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
         let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress" });
         let _ = writeln!(out, "clock_24h={}", s.clock_24h as u8);
@@ -277,6 +292,7 @@ impl Persisted {
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
                 "frame" => p.settings.frame = match v { "ornate" => Frame::Ornate, "plain" => Frame::Plain, _ => Frame::Off },
+                "header_progress" => p.settings.header_progress = match v { "juz" => HeaderProgress::Juz, "off" => HeaderProgress::Off, _ => HeaderProgress::Surah },
                 "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
                 "sleep_screen" => {
                     p.settings.sleep_screen = match v {
@@ -425,6 +441,7 @@ pub struct FrameKey {
     /// The frame in effect and the ink weight.
     pub frame: Frame,
     pub ink: Ink,
+    pub header_progress: HeaderProgress,
     /// The magnified line, if one is.
     pub zoom: Option<Zoom>,
     pub bookmarked: bool,
@@ -501,11 +518,12 @@ enum SettingId {
     FrontLight,
     Warmth,
     Frame,
+    HeaderProgress,
     Ink,
     GrayTest,
 }
 
-const SETTINGS_ALL: [(SettingId, &str); 11] = [
+const SETTINGS_ALL: [(SettingId, &str); 12] = [
     (SettingId::Sideways, "Sideways"),
     (SettingId::View, "View"),
     (SettingId::Mode, "Mode"),
@@ -515,6 +533,7 @@ const SETTINGS_ALL: [(SettingId, &str); 11] = [
     (SettingId::FrontLight, "Front light"),
     (SettingId::Warmth, "Warmth"),
     (SettingId::Frame, "Page border"),
+    (SettingId::HeaderProgress, "Progress bar"),
     (SettingId::Ink, "Ink weight"),
     (SettingId::GrayTest, "Gray test"),
 ];
@@ -844,6 +863,7 @@ impl App {
             onebit: s.onebit,
             frame: self.frame(),
             ink: s.ink,
+            header_progress: s.header_progress,
             zoom: self.zoom,
             bookmarked: self.is_bookmarked(),
         }
@@ -1424,6 +1444,7 @@ impl App {
             SettingId::FrontLight => s.brightness = (s.brightness / 10 * 10 + 10) % 110,
             SettingId::Warmth => s.warmth = (s.warmth / 10 * 10 + 10) % 110,
             SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
+            SettingId::HeaderProgress => s.header_progress = match s.header_progress { HeaderProgress::Surah => HeaderProgress::Juz, HeaderProgress::Juz => HeaderProgress::Off, HeaderProgress::Off => HeaderProgress::Surah },
             SettingId::Ink => s.ink = match s.ink { Ink::Normal => Ink::Dark, Ink::Dark => Ink::Bold, Ink::Bold => Ink::Normal },
         }
         Action::Save
@@ -1639,6 +1660,7 @@ impl App {
                         SettingId::FrontLight => &bright,
                         SettingId::Warmth => &warm,
                         SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
+                        SettingId::HeaderProgress => match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" },
                         SettingId::Ink => match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" },
                         SettingId::GrayTest => "measure the panel's grays",
                     }
@@ -1740,6 +1762,15 @@ impl App {
                 pen -= adv as i32 + 10;
             }
             crate::uifont::draw_text(canvas, &s.name, pen - name_w, ty, zoom, 255);
+            let mid = band_top + band_h / 2 - 2;
+            let span = match self.state.settings.header_progress {
+                HeaderProgress::Surah => span_pages(idx.surah(surah).ok().map(|x| x.first_page), if surah < idx.surah_count() { idx.surah(surah + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page),
+                HeaderProgress::Juz => span_pages(idx.juz(juz).ok().map(|x| x.first_page), if juz < idx.juz_count() { idx.juz(juz + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page),
+                HeaderProgress::Off => None,
+            };
+            if let Some(span) = span {
+                draw_header_progress(canvas, span, self.state.settings.header_progress == HeaderProgress::Juz, left + juz_w, pen - name_w, mid);
+            }
         }
     }
 
@@ -1770,6 +1801,55 @@ impl App {
             pen += adv;
         }
     }
+}
+
+/// How far the reader is through a surah or juz that starts on page
+/// `first`, the next one starting on `next` (one past the last page for the
+/// last): (pages turned since `first`, its pages in all, pages to turn until
+/// `next`). None when the next one begins on this page (nothing left to
+/// count).
+fn span_pages(first: Option<u16>, next: Option<u16>, page: u16) -> Option<(u16, u16, u16)> {
+    let (first, next) = (first?, next?);
+    if first == 0 || page < first || next <= page {
+        return None;
+    }
+    Some((page - first, (next - first).max(1), next - page))
+}
+
+/// The running header's progress bar (a [`span_pages`] result), centred in
+/// the empty stretch between the juz (ending at `x0`) and the surah name
+/// (starting at `x1`), on the header's midline `mid`: a short hairline with
+/// the part read drawn thicker, and "N pages left" until the next one. The
+/// bar sits on the side of what it measures (`at_juz`: the juz's, else the
+/// surah name's) and fills from that side. Drawn in black (a gray would
+/// fade in a moment after every turn); the label is dropped when the
+/// stretch is too narrow, and everything when even the bar does not fit.
+fn draw_header_progress(canvas: &mut Canvas, (done, total, left): (u16, u16, u16), at_juz: bool, x0: i32, x1: i32, mid: i32) {
+    const PAD: i32 = 18; // clear of the juz and the name
+    const BAR_MIN: i32 = 28;
+    const BAR_MAX: i32 = 64;
+    const GAP: i32 = 7;
+    const SIZE: f32 = 11.0; // label box height, px
+    let room = x1 - x0 - 2 * PAD;
+    if room < BAR_MIN {
+        return;
+    }
+    let mut label = String::new();
+    let _ = write!(label, "{left} {} left", if left == 1 { "page" } else { "pages" });
+    let label_w = crate::raster::ceil_i32(crate::uifont::text_width_px(&label, SIZE));
+    let show_label = room >= BAR_MIN + GAP + label_w;
+    let bar_w = if show_label { (room - GAP - label_w).min(BAR_MAX) } else { room.min(BAR_MAX) };
+    let w = bar_w + if show_label { GAP + label_w } else { 0 };
+    let gx = x0 + PAD + (room - w) / 2;
+    let (bx, lx) = if at_juz { (gx, gx + bar_w + GAP) } else { (gx + w - bar_w, gx) };
+    if show_label {
+        crate::uifont::draw_text_px(canvas, &label, lx as f32, mid as f32 - SIZE / 2.0 - 1.0, SIZE, 255);
+    }
+    // Track: 1 px; the part read (this page included, so a first page
+    // already shows a mark): 3 px.
+    canvas.fill_rect(bx, mid, bar_w, 1, 255);
+    let read = ((done + 1) as i32 * bar_w / total as i32).clamp(3, bar_w);
+    canvas.fill_rect(if at_juz { bx } else { bx + bar_w - read }, mid - 1, read, 3, 255);
 }
 
 /// The surah being read on `page`: the last one that starts on or before it.
@@ -2073,6 +2153,29 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_progress_counts_pages_to_the_next_start() {
+        // A span on pages 50..=76, the next starting on 77.
+        assert_eq!(span_pages(Some(50), Some(77), 50), Some((0, 27, 27)));
+        assert_eq!(span_pages(Some(50), Some(77), 76), Some((26, 27, 1)));
+        // The next one begins on this page, or the page is outside: nothing.
+        assert_eq!(span_pages(Some(50), Some(77), 77), None);
+        assert_eq!(span_pages(Some(50), Some(50), 50), None);
+        assert_eq!(span_pages(Some(50), Some(77), 49), None);
+        assert_eq!(span_pages(None, Some(77), 60), None);
+    }
+
+    #[test]
+    fn header_progress_setting_persists() {
+        for hp in [HeaderProgress::Surah, HeaderProgress::Juz, HeaderProgress::Off] {
+            let mut p = Persisted::default();
+            p.settings.header_progress = hp;
+            assert_eq!(Persisted::from_text(&p.to_text()).settings.header_progress, hp);
+        }
+        // Older state files have no key: the default is the surah.
+        assert_eq!(Persisted::from_text("page=3\n").settings.header_progress, HeaderProgress::Surah);
+    }
 
     #[test]
     fn settings_taps_and_back_preserve_navigation() {
