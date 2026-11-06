@@ -1391,7 +1391,7 @@ pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     let mut h = fnv64(FNV_OFFSET, &k.page.to_le_bytes());
     let zoom = k.zoom.map(|z| [1, z.line, z.forward as u8]).unwrap_or([0; 3]);
     let sideways = k.sideways.map(|left| 1 + left as u8).unwrap_or(0);
-    let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2]];
+    let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2], k.header_progress as u8];
     h = fnv64(h, &looks);
     h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
     h = fnv64(h, &reader.pack_hash.to_le_bytes());
