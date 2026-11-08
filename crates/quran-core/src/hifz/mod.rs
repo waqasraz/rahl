@@ -155,10 +155,12 @@ pub struct Part {
 }
 
 impl Part {
+    /// What the part is known by.
     pub fn key(&self) -> PartKey {
         PartKey { surah: self.surah, from: self.from }
     }
 
+    /// Ayat in the part.
     pub fn ayat(&self) -> u16 {
         self.to - self.from + 1
     }
@@ -220,6 +222,7 @@ impl Catalog {
         Self::build(|g| idx.ayah_idx(g).map(|a| a.page).unwrap_or(0))
     }
 
+    /// The part `key` names, if the catalog has it.
     pub fn find(&self, key: PartKey) -> Option<&Part> {
         self.parts.binary_search_by_key(&key, Part::key).ok().map(|i| &self.parts[i])
     }
@@ -230,6 +233,7 @@ impl Catalog {
         self.parts.get(i.checked_sub(1)?).filter(|p| p.surah == s && a <= p.to)
     }
 
+    /// Surah `s`'s parts, in order.
     pub fn of_surah(&self, s: u8) -> impl Iterator<Item = &Part> + '_ {
         self.parts.iter().filter(move |p| p.surah == s)
     }
@@ -256,6 +260,7 @@ pub enum Stage {
 }
 
 impl Stage {
+    /// The stage as the state file writes it.
     fn key(self) -> &'static str {
         match self {
             Stage::New => "new",
@@ -265,6 +270,7 @@ impl Stage {
         }
     }
 
+    /// A stage from the state file.
     fn parse(s: &str) -> Option<Stage> {
         Some(match s {
             "new" => Stage::New,
@@ -309,6 +315,7 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// A fresh record for part `p`: new, nothing learned.
     fn new(p: &Part) -> Self {
         Entry { key: p.key(), to: p.to, learned: p.from - 1, ..Entry::default() }
     }
@@ -350,6 +357,8 @@ impl Entry {
         })
     }
 
+    /// Keep `words` as words to watch: each once, most recent last, at most
+    /// [`WEAK_KEPT`].
     fn note_weak(&mut self, words: &[WordRef]) {
         for w in words {
             self.weak.retain(|x| x != w);
@@ -545,6 +554,7 @@ impl Hifz {
         self.entries.binary_search_by_key(&key, |e| e.key).ok().map(|i| &self.entries[i])
     }
 
+    /// `p`'s record, made (in key order) when it has none.
     fn entry_mut(&mut self, p: &Part) -> &mut Entry {
         let i = match self.entries.binary_search_by_key(&p.key(), |e| e.key) {
             Ok(i) => i,
@@ -649,6 +659,8 @@ impl Hifz {
     }
 
     /// A review of the part `key` (the learner's own, with the text hidden).
+    /// Without the clock the ladder still moves, and the last dated review
+    /// stays: the part keeps its spacing for when the clock is set.
     pub fn review(&mut self, key: PartKey, grade: Grade, today: Option<Day>) {
         self.worked(today);
         let Ok(i) = self.entries.binary_search_by_key(&key, |e| e.key) else { return };
@@ -661,16 +673,18 @@ impl Hifz {
             Grade::Shaky => e.level,
             Grade::Forgot => 0,
         };
-        e.last = today;
+        e.last = today.or(e.last);
     }
 
     /// `key` was recited in a prayer today: it counts as fresh, without
-    /// moving up the ladder (nobody checked it).
+    /// moving up the ladder (nobody checked it). Without the clock nothing
+    /// changes but the record of work.
     pub fn prayed(&mut self, key: PartKey, today: Option<Day>) {
         self.worked(today);
         if let Ok(i) = self.entries.binary_search_by_key(&key, |e| e.key) {
-            if self.entries[i].stage.reviewed() {
-                self.entries[i].last = today;
+            let e = &mut self.entries[i];
+            if e.stage.reviewed() {
+                e.last = today.or(e.last);
             }
         }
     }
@@ -690,7 +704,7 @@ impl Hifz {
             e.learned = p.to;
             e.stamped = today.or(e.stamped);
             e.level = e.level.max(1);
-            e.last = today;
+            e.last = today.or(e.last);
         } else if e.stage.reviewed() {
             self.review(p.key(), grade, today);
         }
@@ -724,10 +738,13 @@ impl Hifz {
         }
     }
 
-    /// Forget `key`'s record (a mistake, or starting over).
+    /// Forget `key`'s record (a mistake, or starting over), and the lesson
+    /// when it is in that part: a lesson on another page of the same long
+    /// surah stays.
     pub fn reset(&mut self, key: PartKey) {
+        let to = self.record(key).map_or(key.from, |e| e.to);
         self.entries.retain(|e| e.key != key);
-        if self.lesson.is_some_and(|l| l.surah == key.surah) {
+        if self.lesson.is_some_and(|l| l.surah == key.surah && l.from <= to && l.to >= key.from) {
             self.lesson = None;
         }
     }
@@ -1117,6 +1134,40 @@ mod tests {
         let q = part(&c, 100);
         h.review(q.key(), Grade::Good, Some(D));
         assert_eq!(h.entry_of(&q).stage, Stage::New);
+    }
+
+    #[test]
+    fn work_without_the_clock_keeps_the_last_review_date() {
+        let c = cat();
+        let mut h = Hifz::default();
+        let p = part(&c, 112);
+        h.mark_ready(&p, Some(D));
+        h.review(p.key(), Grade::Good, None);
+        assert_eq!((h.entry_of(&p).level, h.entry_of(&p).last), (1, Some(D)));
+        h.prayed(p.key(), None);
+        h.listened(&p, &[], true, None);
+        h.listened(&p, &[WordRef { ayah: 1, word: 1 }], false, None);
+        let e = h.entry_of(&p);
+        assert_eq!((e.stage, e.last, e.stamped), (Stage::Memorized, Some(D), None));
+        // Its spacing holds: a day into its two-day interval it is fresh,
+        // not "never reviewed" (faded and first on the plan).
+        assert_eq!((e.interval(), e.shade(Some(D + 1)), e.due(D + 1)), (2, Some(Shade::Fresh), false));
+    }
+
+    #[test]
+    fn starting_a_page_over_keeps_a_lesson_on_another_page() {
+        let c = cat();
+        let mut h = Hifz { first: 1, last: 114, downward: false, ..Hifz::default() };
+        let p3 = *c.containing(2, 10).unwrap();
+        let later = *c.containing(2, 200).unwrap();
+        h.mark_ready(&p3, Some(D));
+        h.set_lesson(&c, 2, later.from, later.from + 2, Some(D));
+        h.reset(p3.key());
+        assert!(h.record(p3.key()).is_none());
+        assert_eq!(h.lesson.map(|l| l.from), Some(later.from));
+        // Starting the lesson's own part over takes the lesson with it.
+        h.reset(later.key());
+        assert!(h.lesson.is_none());
     }
 
     #[test]

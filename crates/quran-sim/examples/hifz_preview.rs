@@ -49,11 +49,14 @@ fn learner(cat: &Catalog, quran: bool) -> Hifz {
     h
 }
 
+/// Write a luminance frame as a PNG and say where.
 fn save(path: &PathBuf, w: usize, h: usize, lum: Vec<u8>) {
     image::GrayImage::from_raw(w as u32, h as u32, lum).unwrap().save(path).unwrap();
     println!("{}", path.display());
 }
 
+/// Render the sleep screen for each learner and panel into the directory
+/// given (out/hifz by default).
 fn main() {
     let out = PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| "out/hifz".into()));
     let pack = PathBuf::from(std::env::args().nth(2).unwrap_or_else(|| "out/pack_all".into()));
