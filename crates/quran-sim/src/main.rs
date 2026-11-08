@@ -568,14 +568,16 @@ fn main() -> Result<()> {
             ("gray_test", Screen::GrayTest),
             ("hifz", Screen::Hifz { cursor: 0 }),
             ("hifz_map", Screen::HifzMap),
-            ("hifz_surahs", Screen::HifzSurahs { cursor: 0 }),
-            ("hifz_item", Screen::HifzItem { surah: 112, cursor: 0 }),
+            ("hifz_surahs", Screen::HifzSurahs { cursor: 0, juz: 0 }),
+            ("hifz_item", Screen::HifzItem { surah: 112, from: 1, cursor: 0 }),
             ("hifz_lesson", Screen::HifzLesson { surah: 104, from: 1, to: 3, cursor: 0 }),
             ("hifz_goal", Screen::HifzGoal { cursor: 0 }),
-            ("hifz_celebrate", Screen::HifzCelebrate { surah: 105 }),
+            ("hifz_known", Screen::HifzKnown { cursor: 0, picked: (1 << 29) | (1 << 28) }),
+            ("hifz_celebrate", Screen::HifzCelebrate { surah: 105, from: 1 }),
         ];
         sim.app.now = Some(now_unix());
-        sim.app.state.hifz = demo_hifz(sim.app.today().unwrap_or(20_400));
+        let catalog = quran_core::hifz::Catalog::from_pack(&PackIndex::parse(&sim.idx_bytes)?);
+        sim.app.state.hifz = demo_hifz(&catalog, sim.app.today().unwrap_or(20_400));
         for (name, screen) in screens {
             sim.app.screen = screen;
             let (lum, ms) = sim.render()?;
@@ -890,18 +892,24 @@ fn main() -> Result<()> {
 /// A learner part way up Juz Amma, for the demo screens: An-Nas to Al-Fil
 /// memorized at different freshness, Al-Humazah ready to be heard, a lesson
 /// in Al-Asr, a goal and two rewards.
-fn demo_hifz(today: i32) -> quran_core::hifz::Hifz {
-    use quran_core::hifz::{ayah_count, Entry, Hifz, Reward, Stage, WordRef};
+pub fn demo_hifz(cat: &quran_core::hifz::Catalog, today: i32) -> quran_core::hifz::Hifz {
+    use quran_core::hifz::{Grade, Hifz, Reward, WordRef};
     let mut h = Hifz { goal: Some((today - 40, today + 140)), name: "Yusuf".into(), ..Hifz::default() };
-    // (surah, level, days since the last review)
+    let part = |s: u8| *cat.containing(s, 1).expect("surah in the catalog");
+    // (surah, rung, days since the last review)
     for (s, level, ago) in [(114, 5, 3), (113, 5, 20), (112, 5, 40), (111, 4, 9), (110, 4, 2), (109, 3, 7), (108, 3, 1), (107, 2, 5), (106, 1, 1), (105, 0, 0)] {
+        let p = part(s);
+        h.listened(&p, &[], true, Some(today - ago - 1));
         let weak = if s == 107 { vec![WordRef { ayah: 3, word: 2 }, WordRef { ayah: 6, word: 1 }] } else { Vec::new() };
-        h.entries.push(Entry { surah: s, stage: Stage::Memorized, learned: ayah_count(s), level, last: Some(today - ago), stamped: Some(today - 60 + s as i32 - 100), weak });
+        h.listened(&p, &weak, false, None);
+        for _ in 1..level {
+            h.review(p.key(), Grade::Good, Some(today - ago));
+        }
     }
-    h.entries.push(Entry { surah: 104, stage: Stage::Ready, learned: 9, level: 0, last: Some(today - 1), ..Entry::default() });
-    h.entries.push(Entry { surah: 103, stage: Stage::Learning, learned: 2, ..Entry::default() });
-    h.entries.sort_by_key(|e| e.surah);
-    h.set_lesson(103, 3, 3, Some(today));
+    h.mark_ready(&part(104), Some(today - 1));
+    h.set_lesson(cat, 103, 1, 2, Some(today - 2));
+    h.lesson_learned(cat, Some(today - 2));
+    h.set_lesson(cat, 103, 3, 3, Some(today));
     h.days = vec![today - 6, today - 5, today - 3, today - 1, today];
     h.rewards.push(Reward { at: 12, text: "Bike ride with Baba".into() });
     h.rewards.push(Reward { at: 20, text: "Trip to the lake".into() });

@@ -1,27 +1,40 @@
-//! Memorization (hifz): which surahs of a set (Juz Amma by default) are
-//! being learned, are ready, or are memorized; when each was last reviewed;
-//! the words a listener caught; and from that, what to do today.
+//! Memorization (hifz): which parts of the Quran are being learned, are
+//! ready, or are memorized; when each was last reviewed; the words a
+//! listener caught; and from that, what to do today.
 //!
-//! The day's work follows the madrasa's three parts:
+//! **Parts.** The unit of review is a [`Part`]: a whole surah when it is
+//! three pages long or less (every surah of Juz Amma and Juz Tabarak),
+//! else one page's ayat of it, as students learn the long surahs page by page (Al-Baqarah is 48
+//! parts). The [`Catalog`] holds every part of the Quran, cut by the
+//! pack's pages; a record is keyed by its part's surah and first ayah, so
+//! it stays meaningful whatever the layout.
+//!
+//! **The set** is the surahs being memorized and the order they are
+//! learned in ([`SETS`]): Juz Amma from An-Nas back, as most children
+//! begin, or the whole Quran from Al-Baqarah on, and so on. Parts outside
+//! it that are memorized (a juz known from before) are reviewed all the
+//! same.
+//!
+//! **The day's work** follows the madrasa's three parts:
 //!
 //! - **sabaq**, the new lesson: ayat of the surah being learned, usually
 //!   set in class ([`Lesson`]);
-//! - **sabqi**, the recent surahs: memorized lately, still fragile
+//! - **sabqi**, the recent parts: memorized lately, still fragile
 //!   (level ≤ [`RECENT_LEVEL`]), reviewed often;
-//! - **manzil**, the older surahs, on a rotation: each comes back when its
+//! - **manzil**, the older parts, on a rotation: each comes back when its
 //!   interval has passed, most overdue first, as many as the day's review
-//!   budget holds.
+//!   budget (in pages) holds.
 //!
 //! Review spacing is a Leitner ladder ([`INTERVALS`]): a clean recitation
-//! moves a surah one rung up (reviewed less often), a shaky one keeps it
+//! moves a part one rung up (reviewed less often), a shaky one keeps it
 //! where it is, a forgotten one sends it back to the bottom. How long it
 //! has gone unreviewed against its interval gives its [`Shade`], the four
-//! tones the progress map draws it in: a surah left alone fades.
+//! tones the progress map draws it in: a part left alone fades.
 //!
-//! A surah becomes **Ready** when the learner has practised all of it, and
+//! A part becomes **Ready** when the learner has practised all of it, and
 //! **Memorized** only when a listener (a parent, the teacher) hears it and
-//! stamps it: the learner's own say-so is practice, the stamp is the real
-//! thing.
+//! stamps it, or when it is entered as known from before
+//! ([`Hifz::add_known`]).
 //!
 //! Days are local calendar days ([`Day`], as in [`crate::progress`]); with
 //! the clock not set, grades still move the ladder but nothing is dated.
@@ -29,6 +42,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+
+use quran_pack::{PackIndex, SURAH_AYAHS};
 
 pub use crate::progress::Day;
 
@@ -38,34 +53,205 @@ pub const INTERVALS: [i32; 7] = [1, 2, 4, 7, 14, 30, 60];
 pub const MAX_LEVEL: u8 = (INTERVALS.len() - 1) as u8;
 /// Rungs up to this one count as recent (sabqi) rather than old (manzil).
 pub const RECENT_LEVEL: u8 = 2;
-/// Words kept per surah from listening sessions (most recent last).
+/// Words kept per part from listening sessions (most recent last).
 pub const WEAK_KEPT: usize = 24;
 /// Days with hifz work kept: the week shown and slack.
 pub const DAYS_KEPT: i32 = 35;
 /// Rewards kept.
 pub const REWARDS_KEPT: usize = 8;
-/// More mistakes than this send the surah back to the bottom rung.
+/// More mistakes than this send the part back to the bottom rung.
 pub const SHAKY_MISTAKES: usize = 2;
+/// A surah longer than this many pages is learned and reviewed page by
+/// page (its length, not the pages it touches: a short surah from the foot
+/// of one page to the head of the next stays whole).
+pub const WHOLE_PAGES: f32 = 3.0;
+/// Review a day offered, in quarter pages.
+pub const BUDGETS: [u16; 9] = [2, 4, 6, 8, 12, 20, 40, 80, 160];
+/// The review a day to begin with: two pages (about 50 ayat of Juz Amma).
+pub const DEFAULT_BUDGET: u16 = 8;
 
-/// Juz Amma: the default set, An-Naba (78) to An-Nas (114).
+/// Juz Amma: An-Naba (78) to An-Nas (114).
 pub const JUZ_AMMA: (u8, u8) = (78, 114);
+
+/// The sets to choose from: surahs `first..=last`, learned from the last
+/// back (`downward`) or from the first on, and what to call it.
+pub const SETS: [(u8, u8, bool, &str); 5] = [
+    (78, 114, true, "Juz Amma, from An-Nas"),
+    (78, 114, false, "Juz Amma, from An-Naba"),
+    (67, 114, true, "Juz 29-30, from An-Nas"),
+    (1, 114, false, "The Quran, from Al-Baqarah"),
+    (1, 114, true, "The Quran, from An-Nas"),
+];
+
+/// Where each juz begins (surah, ayah), Hafs.
+pub const JUZ_STARTS: [(u8, u16); 30] = [
+    (1, 1),
+    (2, 142),
+    (2, 253),
+    (3, 93),
+    (4, 24),
+    (4, 148),
+    (5, 82),
+    (6, 111),
+    (7, 88),
+    (8, 41),
+    (9, 93),
+    (11, 6),
+    (12, 53),
+    (15, 1),
+    (17, 1),
+    (18, 75),
+    (21, 1),
+    (23, 1),
+    (25, 21),
+    (27, 56),
+    (29, 46),
+    (33, 31),
+    (36, 28),
+    (39, 32),
+    (41, 47),
+    (46, 1),
+    (51, 31),
+    (58, 1),
+    (67, 1),
+    (78, 1),
+];
 
 /// Ayat in surah `s` (1..=114; 0 outside).
 pub fn ayah_count(s: u8) -> u16 {
-    s.checked_sub(1).and_then(|i| quran_pack::SURAH_AYAHS.get(i as usize)).copied().unwrap_or(0)
+    s.checked_sub(1).and_then(|i| SURAH_AYAHS.get(i as usize)).copied().unwrap_or(0)
 }
 
-/// Where a surah stands.
+/// Global 0-based index of ayah `a` of surah `s`.
+pub fn global(s: u8, a: u16) -> u16 {
+    SURAH_AYAHS[..(s.clamp(1, 114) - 1) as usize].iter().sum::<u16>() + a.max(1) - 1
+}
+
+/// The juz (1..=30) ayah `a` of surah `s` is in.
+pub fn juz_of(s: u8, a: u16) -> u8 {
+    JUZ_STARTS.iter().rposition(|&(js, ja)| (js, ja) <= (s, a)).map_or(1, |i| i as u8 + 1)
+}
+
+/// What a part is known by: its surah and first ayah.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct PartKey {
+    pub surah: u8,
+    pub from: u16,
+}
+
+/// A part of the Quran reviewed as one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub surah: u8,
+    /// Its ayat, `from..=to`.
+    pub from: u16,
+    pub to: u16,
+    /// Its first page (0 when the pack does not say).
+    pub page: u16,
+    pub juz: u8,
+    /// Its length in pages: a page part is about 1, a short surah its share
+    /// of the pages it is on.
+    pub size: f32,
+}
+
+impl Part {
+    pub fn key(&self) -> PartKey {
+        PartKey { surah: self.surah, from: self.from }
+    }
+
+    pub fn ayat(&self) -> u16 {
+        self.to - self.from + 1
+    }
+
+    /// The whole surah.
+    pub fn whole(&self) -> bool {
+        self.from == 1 && self.to == ayah_count(self.surah)
+    }
+}
+
+/// Every part of the Quran, in mushaf order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Catalog {
+    pub parts: Vec<Part>,
+}
+
+impl Catalog {
+    /// Cut the Quran into parts by `page_of` (the page of a global ayah
+    /// index; 0 when unknown, which keeps every surah whole).
+    pub fn build(page_of: impl Fn(u16) -> u16) -> Catalog {
+        let pages: Vec<u16> = (0..6236u16).map(&page_of).collect();
+        let mut per_page = alloc::vec![0u16; 606];
+        for &p in &pages {
+            if let Some(n) = per_page.get_mut(p as usize) {
+                *n += 1;
+            }
+        }
+        let share = |g: u16| -> f32 {
+            let p = pages[g as usize];
+            match per_page.get(p as usize) {
+                Some(&n) if p > 0 && n > 0 => 1.0 / n as f32,
+                // Unknown pages: about 15 ayat a page.
+                _ => 1.0 / 15.0,
+            }
+        };
+        let mut parts = Vec::new();
+        let mut g0 = 0u16;
+        for s in 1..=114u8 {
+            let n = ayah_count(s);
+            let first = pages[g0 as usize];
+            let length: f32 = (1..=n).map(|a| share(g0 + a - 1)).sum();
+            let split = first > 0 && length > WHOLE_PAGES;
+            let mut from = 1u16;
+            for a in 1..=n {
+                let end = a == n || (split && pages[(g0 + a) as usize] != pages[(g0 + a - 1) as usize]);
+                if end {
+                    let size = (from..=a).map(|x| share(g0 + x - 1)).sum();
+                    parts.push(Part { surah: s, from, to: a, page: pages[(g0 + from - 1) as usize], juz: juz_of(s, from), size });
+                    from = a + 1;
+                }
+            }
+            g0 += n;
+        }
+        Catalog { parts }
+    }
+
+    /// The pack's pages cut the parts.
+    pub fn from_pack(idx: &PackIndex<'_>) -> Catalog {
+        Self::build(|g| idx.ayah_idx(g).map(|a| a.page).unwrap_or(0))
+    }
+
+    pub fn find(&self, key: PartKey) -> Option<&Part> {
+        self.parts.binary_search_by_key(&key, Part::key).ok().map(|i| &self.parts[i])
+    }
+
+    /// The part holding ayah `a` of surah `s`.
+    pub fn containing(&self, s: u8, a: u16) -> Option<&Part> {
+        let i = self.parts.partition_point(|p| (p.surah, p.from) <= (s, a));
+        self.parts.get(i.checked_sub(1)?).filter(|p| p.surah == s && a <= p.to)
+    }
+
+    pub fn of_surah(&self, s: u8) -> impl Iterator<Item = &Part> + '_ {
+        self.parts.iter().filter(move |p| p.surah == s)
+    }
+
+    /// The size in pages of a record's part (its ayat at about 15 a page
+    /// when the catalog does not have it).
+    fn size(&self, key: PartKey, to: u16) -> f32 {
+        self.find(key).map_or((to - key.from + 1) as f32 / 15.0, |p| p.size)
+    }
+}
+
+/// Where a part stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Stage {
     /// Not started.
     #[default]
     New,
-    /// Being learned: [`Entry::learned`] ayat so far.
+    /// Being learned: up to ayah [`Entry::learned`] so far.
     Learning,
     /// Practised in full by the learner, waiting for a listener's stamp.
     Ready,
-    /// Heard and stamped by a listener.
+    /// Heard and stamped by a listener, or known from before.
     Memorized,
 }
 
@@ -103,12 +289,14 @@ pub struct WordRef {
     pub word: u16,
 }
 
-/// One surah's record.
+/// One part's record.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Entry {
-    pub surah: u8,
+    pub key: PartKey,
+    /// The part's last ayah.
+    pub to: u16,
     pub stage: Stage,
-    /// Ayat learned so far (the whole surah once Ready).
+    /// The last ayah of the part learned so far (`to` once Ready).
     pub learned: u16,
     /// Rung of the review ladder, 0..=[`MAX_LEVEL`].
     pub level: u8,
@@ -121,8 +309,8 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn new(surah: u8) -> Self {
-        Entry { surah, ..Entry::default() }
+    fn new(p: &Part) -> Self {
+        Entry { key: p.key(), to: p.to, learned: p.from - 1, ..Entry::default() }
     }
 
     /// Days between reviews on its rung.
@@ -174,16 +362,16 @@ impl Entry {
     }
 }
 
-/// How fresh a surah in the rotation is: the map's four tones.
+/// How fresh a part in the rotation is: the map's four tones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Shade {
     /// Reviewed within half its interval: black.
     Fresh,
     /// Within its interval: dark gray.
     Good,
-    /// Up to twice its interval: light gray.
+    /// Up to twice its interval: an outline.
     Due,
-    /// Longer: only its outline is left.
+    /// Longer: a thin outline.
     Faded,
 }
 
@@ -219,7 +407,7 @@ pub struct Lesson {
     pub set: Option<Day>,
 }
 
-/// A reward for memorizing `at` surahs of the set, set by a parent.
+/// A reward for memorizing `at` parts of the set, set by a parent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reward {
     pub at: u16,
@@ -227,21 +415,23 @@ pub struct Reward {
 }
 
 /// What to do today.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Plan {
     /// Sabaq: the lesson, while not yet learned.
     pub lesson: Option<Lesson>,
-    /// Sabqi: recent surahs due today.
-    pub recent: Vec<u8>,
-    /// Manzil: older surahs due today, within the budget.
-    pub old: Vec<u8>,
-    /// Surahs reviewed today already.
-    pub done: Vec<u8>,
+    /// Sabqi: recent parts due today.
+    pub recent: Vec<PartKey>,
+    /// Manzil: older parts due today, within the budget.
+    pub old: Vec<PartKey>,
+    /// Parts reviewed today already.
+    pub done: Vec<PartKey>,
+    /// Pages of review on the plan.
+    pub pages: f32,
 }
 
 impl Plan {
     /// Every review on the plan, recent first.
-    pub fn reviews(&self) -> impl Iterator<Item = u8> + '_ {
+    pub fn reviews(&self) -> impl Iterator<Item = PartKey> + '_ {
         self.recent.iter().chain(self.old.iter()).copied()
     }
 
@@ -249,32 +439,38 @@ impl Plan {
     pub fn complete(&self) -> bool {
         self.lesson.is_none() && self.recent.is_empty() && self.old.is_empty()
     }
-
-    /// Ayat still to review today.
-    pub fn ayat(&self) -> u32 {
-        self.reviews().map(|s| ayah_count(s) as u32).sum()
-    }
 }
 
-/// How the goal stands on a day.
+/// How the goal stands on a day, in pages of the set.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GoalStatus {
-    /// Ayat of the set memorized (stamped), and in the whole set.
-    pub done: u32,
-    pub total: u32,
-    /// Ayat that should be memorized by today to finish on time.
-    pub expected: u32,
+    /// Pages of the set memorized, and in the whole set.
+    pub done: f32,
+    pub total: f32,
+    /// Pages that should be memorized by today to finish on time.
+    pub expected: f32,
     /// Days to the goal (negative once it has passed).
     pub days_left: i32,
-    /// Ayat a week needed from today to finish on time.
+    /// Pages a week needed from today to finish on time.
     pub per_week: f32,
 }
 
 impl GoalStatus {
-    /// Ayat ahead of the even pace (negative: behind).
-    pub fn ahead(&self) -> i32 {
-        self.done as i32 - self.expected as i32
+    /// Pages ahead of the even pace (negative: behind).
+    pub fn ahead(&self) -> f32 {
+        self.done - self.expected
     }
+}
+
+/// How much of the set is memorized.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tally {
+    /// Parts memorized, and in the set.
+    pub parts: u16,
+    pub of: u16,
+    /// Pages memorized, ayat memorized.
+    pub pages: f32,
+    pub ayat: u32,
 }
 
 /// Everything about memorization that survives a restart.
@@ -286,10 +482,10 @@ pub struct Hifz {
     /// Learned from the last surah back (An-Nas first), as most children
     /// learn Juz Amma; else from the first.
     pub downward: bool,
-    /// Surahs with any record, by number.
+    /// Parts with any record, by key.
     pub entries: Vec<Entry>,
     pub lesson: Option<Lesson>,
-    /// Ayat of review a day (sabqi and manzil together).
+    /// Review a day (sabqi and manzil together), in quarter pages.
     pub budget: u16,
     /// The goal: the whole set memorized between these days.
     pub goal: Option<(Day, Day)>,
@@ -310,7 +506,7 @@ impl Default for Hifz {
             downward: true,
             entries: Vec::new(),
             lesson: None,
-            budget: 40,
+            budget: DEFAULT_BUDGET,
             goal: None,
             days: Vec::new(),
             week_target: 5,
@@ -322,54 +518,75 @@ impl Default for Hifz {
 
 impl Hifz {
     /// The set's surahs in learning order.
-    pub fn order(&self) -> impl Iterator<Item = u8> + '_ {
+    pub fn surahs(&self) -> impl Iterator<Item = u8> + '_ {
         let (a, b) = (self.first, self.last.max(self.first));
         let down = self.downward;
         (0..=(b - a)).map(move |i| if down { b - i } else { a + i })
     }
 
-    /// Surah `s`'s record (a fresh one when it has none).
-    pub fn entry(&self, s: u8) -> Entry {
-        self.entries.iter().find(|e| e.surah == s).cloned().unwrap_or_else(|| Entry::new(s))
+    /// The set's parts in learning order: surah by surah in the set's
+    /// order, each surah's pages from its start.
+    pub fn order<'a>(&self, cat: &'a Catalog) -> Vec<&'a Part> {
+        self.surahs().flat_map(|s| cat.of_surah(s)).collect()
     }
 
-    fn entry_mut(&mut self, s: u8) -> &mut Entry {
-        let i = match self.entries.binary_search_by_key(&s, |e| e.surah) {
+    /// Which of [`SETS`] this is, if one.
+    pub fn set_index(&self) -> Option<usize> {
+        SETS.iter().position(|&(a, b, d, _)| (a, b, d) == (self.first, self.last, self.downward))
+    }
+
+    /// `p`'s record (a fresh one when it has none).
+    pub fn entry_of(&self, p: &Part) -> Entry {
+        self.record(p.key()).cloned().unwrap_or_else(|| Entry::new(p))
+    }
+
+    /// The record for `key`, if there is one.
+    pub fn record(&self, key: PartKey) -> Option<&Entry> {
+        self.entries.binary_search_by_key(&key, |e| e.key).ok().map(|i| &self.entries[i])
+    }
+
+    fn entry_mut(&mut self, p: &Part) -> &mut Entry {
+        let i = match self.entries.binary_search_by_key(&p.key(), |e| e.key) {
             Ok(i) => i,
             Err(i) => {
-                self.entries.insert(i, Entry::new(s));
+                self.entries.insert(i, Entry::new(p));
                 i
             }
         };
         &mut self.entries[i]
     }
 
-    /// Surahs of the set memorized, and their ayat.
-    pub fn memorized(&self) -> (u16, u32) {
-        self.order().filter(|&s| self.entry(s).stage == Stage::Memorized).fold((0, 0), |(n, a), s| (n + 1, a + ayah_count(s) as u32))
-    }
-
-    /// Surahs in the set.
-    pub fn surah_count(&self) -> u16 {
-        (self.last.max(self.first) - self.first) as u16 + 1
-    }
-
-    /// The next surah to learn: the lesson's, else the first in order not
-    /// yet started.
-    pub fn next_new(&self) -> Option<u8> {
-        if let Some(l) = self.lesson {
-            return Some(l.surah);
+    /// How much of the set is memorized.
+    pub fn tally(&self, cat: &Catalog) -> Tally {
+        let order = self.order(cat);
+        let mut t = Tally { parts: 0, of: order.len() as u16, pages: 0.0, ayat: 0 };
+        for p in order {
+            if self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized) {
+                t.parts += 1;
+                t.pages += p.size;
+                t.ayat += p.ayat() as u32;
+            }
         }
-        self.order().find(|&s| self.entry(s).stage == Stage::New || self.entry(s).stage == Stage::Learning)
+        t
+    }
+
+    /// The set's parts are all whole surahs (so "surahs" names them).
+    pub fn by_surah(&self, cat: &Catalog) -> bool {
+        self.order(cat).iter().all(|p| p.whole())
+    }
+
+    /// The next part to learn: the lesson's, else the first in order not
+    /// yet learned.
+    pub fn next_new<'a>(&self, cat: &'a Catalog) -> Option<&'a Part> {
+        if let Some(l) = self.lesson {
+            return cat.containing(l.surah, l.from);
+        }
+        self.order(cat).into_iter().find(|p| !self.record(p.key()).is_some_and(|e| e.stage.reviewed()))
     }
 
     /// Note `today` as a day with work (a lesson practised, part of a
     /// surah recited) without grading anything.
     pub fn worked(&mut self, today: Option<Day>) {
-        self.note_day(today);
-    }
-
-    fn note_day(&mut self, today: Option<Day>) {
         let Some(d) = today else { return };
         if let Err(i) = self.days.binary_search(&d) {
             self.days.insert(i, d);
@@ -378,9 +595,9 @@ impl Hifz {
         self.days.retain(|&x| x >= keep_from);
     }
 
-    /// Set the lesson (from class): ayat `from..=to` of surah `s`, which
-    /// becomes the surah being learned.
-    pub fn set_lesson(&mut self, s: u8, from: u16, to: u16, today: Option<Day>) {
+    /// Set the lesson (from class): ayat `from..=to` of surah `s`, whose
+    /// parts become the ones being learned.
+    pub fn set_lesson(&mut self, cat: &Catalog, s: u8, from: u16, to: u16, today: Option<Day>) {
         let n = ayah_count(s);
         if n == 0 {
             return;
@@ -388,51 +605,54 @@ impl Hifz {
         let from = from.clamp(1, n);
         let to = to.clamp(from, n);
         self.lesson = Some(Lesson { surah: s, from, to, set: today });
-        let e = self.entry_mut(s);
-        if e.stage == Stage::New {
-            e.stage = Stage::Learning;
+        for p in cat.of_surah(s).filter(|p| p.to >= from && p.from <= to) {
+            let e = self.entry_mut(p);
+            if e.stage == Stage::New {
+                e.stage = Stage::Learning;
+            }
         }
     }
 
     /// The learner has the lesson by heart: its ayat count as learned, and
-    /// a surah learned to its end becomes Ready.
-    pub fn lesson_learned(&mut self, today: Option<Day>) {
+    /// each part learned to its end becomes Ready.
+    pub fn lesson_learned(&mut self, cat: &Catalog, today: Option<Day>) {
         let Some(l) = self.lesson.take() else { return };
-        self.note_day(today);
-        let n = ayah_count(l.surah);
-        let e = self.entry_mut(l.surah);
-        if e.stage == Stage::New {
-            e.stage = Stage::Learning;
-        }
-        e.learned = e.learned.max(l.to).min(n);
-        if e.learned >= n && e.stage == Stage::Learning {
-            e.stage = Stage::Ready;
-            e.level = 0;
-            e.last = today;
+        self.worked(today);
+        for p in cat.of_surah(l.surah).filter(|p| p.to >= l.from && p.from <= l.to) {
+            let e = self.entry_mut(p);
+            if e.stage == Stage::New {
+                e.stage = Stage::Learning;
+            }
+            e.learned = e.learned.max(l.to.min(p.to));
+            if e.learned >= p.to && e.stage == Stage::Learning {
+                e.stage = Stage::Ready;
+                e.level = 0;
+                e.last = today;
+            }
         }
     }
 
-    /// The learner practised the whole of `s` and says it is ready to be
+    /// The learner practised the whole of `p` and says it is ready to be
     /// heard.
-    pub fn mark_ready(&mut self, s: u8, today: Option<Day>) {
-        self.note_day(today);
-        if self.lesson.map(|l| l.surah) == Some(s) {
+    pub fn mark_ready(&mut self, p: &Part, today: Option<Day>) {
+        self.worked(today);
+        if self.lesson.is_some_and(|l| l.surah == p.surah && l.from >= p.from && l.to <= p.to) {
             self.lesson = None;
         }
-        let n = ayah_count(s);
-        let e = self.entry_mut(s);
+        let e = self.entry_mut(p);
         if matches!(e.stage, Stage::New | Stage::Learning) {
             e.stage = Stage::Ready;
-            e.learned = n;
+            e.learned = p.to;
             e.level = 0;
             e.last = today;
         }
     }
 
-    /// A review of `s` (the learner's own, with the text hidden).
-    pub fn review(&mut self, s: u8, grade: Grade, today: Option<Day>) {
-        self.note_day(today);
-        let e = self.entry_mut(s);
+    /// A review of the part `key` (the learner's own, with the text hidden).
+    pub fn review(&mut self, key: PartKey, grade: Grade, today: Option<Day>) {
+        self.worked(today);
+        let Ok(i) = self.entries.binary_search_by_key(&key, |e| e.key) else { return };
+        let e = &mut self.entries[i];
         if !e.stage.reviewed() {
             return;
         }
@@ -444,84 +664,109 @@ impl Hifz {
         e.last = today;
     }
 
-    /// `s` was recited in a prayer today: it counts as fresh, without
+    /// `key` was recited in a prayer today: it counts as fresh, without
     /// moving up the ladder (nobody checked it).
-    pub fn prayed(&mut self, s: u8, today: Option<Day>) {
-        self.note_day(today);
-        let e = self.entry_mut(s);
-        if e.stage.reviewed() {
-            e.last = today;
+    pub fn prayed(&mut self, key: PartKey, today: Option<Day>) {
+        self.worked(today);
+        if let Ok(i) = self.entries.binary_search_by_key(&key, |e| e.key) {
+            if self.entries[i].stage.reviewed() {
+                self.entries[i].last = today;
+            }
         }
     }
 
-    /// A listener heard `s` and caught `mistakes`; `stamp` makes a Ready
-    /// surah Memorized. The mistakes grade it as a review too.
-    pub fn listened(&mut self, s: u8, mistakes: &[WordRef], stamp: bool, today: Option<Day>) {
-        self.note_day(today);
-        let lesson_surah = self.lesson.map(|l| l.surah);
-        let n = ayah_count(s);
+    /// A listener heard `p` and caught `mistakes`; `stamp` makes it
+    /// Memorized. The mistakes grade it as a review too.
+    pub fn listened(&mut self, p: &Part, mistakes: &[WordRef], stamp: bool, today: Option<Day>) {
+        self.worked(today);
         let grade = Grade::from_mistakes(mistakes.len());
-        let e = self.entry_mut(s);
+        if stamp && self.lesson.is_some_and(|l| l.surah == p.surah && l.from >= p.from && l.to <= p.to) {
+            self.lesson = None;
+        }
+        let e = self.entry_mut(p);
         e.note_weak(mistakes);
         if stamp {
             e.stage = Stage::Memorized;
-            e.learned = n;
+            e.learned = p.to;
             e.stamped = today.or(e.stamped);
-            if lesson_surah == Some(s) {
-                self.lesson = None;
-            }
-            let e = self.entry_mut(s);
             e.level = e.level.max(1);
             e.last = today;
         } else if e.stage.reviewed() {
-            self.review(s, grade, today);
+            self.review(p.key(), grade, today);
         }
     }
 
-    /// Forget `s`'s record (a mistake in the list, or starting over).
-    pub fn reset(&mut self, s: u8) {
-        self.entries.retain(|e| e.surah != s);
-        if self.lesson.map(|l| l.surah) == Some(s) {
+    /// Parts memorized before (whole juz a learner already knows): they go
+    /// into the rotation memorized, their first reviews spread over the
+    /// coming days rather than all due at once. The rung is the shortest
+    /// whose interval holds them at the review budget, so a day's share of
+    /// them fits it.
+    pub fn add_known(&mut self, parts: &[&Part], today: Option<Day>) {
+        let fresh: Vec<&Part> = parts.iter().copied().filter(|p| !self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized)).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let pages: f32 = fresh.iter().map(|p| p.size).sum();
+        let per_day = (self.budget as f32 / 4.0).max(0.5);
+        let days = libm::ceilf(pages / per_day) as i32;
+        // Never a recent rung: what is known from before is manzil.
+        let level = (INTERVALS.iter().position(|&d| d >= days).unwrap_or(MAX_LEVEL as usize) as u8).clamp(RECENT_LEVEL + 1, MAX_LEVEL);
+        let interval = INTERVALS[level as usize];
+        let n = fresh.len() as i32;
+        for (i, p) in fresh.into_iter().enumerate() {
+            // The i-th comes due on day 1 + i * (interval - 1) / n.
+            let due_in = 1 + (i as i32 * (interval - 1)) / n.max(1);
+            let e = self.entry_mut(p);
+            e.stage = Stage::Memorized;
+            e.learned = p.to;
+            e.level = level;
+            e.last = today.map(|t| t + due_in - interval);
+        }
+    }
+
+    /// Forget `key`'s record (a mistake, or starting over).
+    pub fn reset(&mut self, key: PartKey) {
+        self.entries.retain(|e| e.key != key);
+        if self.lesson.is_some_and(|l| l.surah == key.surah) {
             self.lesson = None;
         }
     }
 
     /// What to do on `today`.
-    pub fn plan(&self, today: Option<Day>) -> Plan {
+    pub fn plan(&self, cat: &Catalog, today: Option<Day>) -> Plan {
         let mut p = Plan { lesson: self.lesson, ..Plan::default() };
         let Some(t) = today else {
             return p;
         };
+        // Every part in the rotation, the set's or not.
         let mut due: Vec<(f32, &Entry)> = Vec::new();
-        for s in self.order() {
-            let e = self.entries.iter().find(|e| e.surah == s);
-            let Some(e) = e else { continue };
+        for e in &self.entries {
             if e.stage.reviewed() && e.last == Some(t) {
-                p.done.push(s);
+                p.done.push(e.key);
             } else if e.due(t) {
                 due.push((e.overdue(t), e));
             }
         }
-        // Most overdue first; ties in learning order (stable sort).
+        // Most overdue first; ties in mushaf order (stable sort).
         due.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
-        let mut budget = self.budget as i32;
+        let mut budget = self.budget as f32 / 4.0;
         for (_, e) in due.iter().filter(|(_, e)| e.level <= RECENT_LEVEL).take(2) {
-            p.recent.push(e.surah);
-            budget -= ayah_count(e.surah) as i32;
+            p.recent.push(e.key);
+            let size = cat.size(e.key, e.to);
+            budget -= size;
+            p.pages += size;
         }
-        for (_, e) in due.iter().filter(|(_, e)| e.level > RECENT_LEVEL || !p.recent.contains(&e.surah)) {
-            if p.recent.contains(&e.surah) {
-                continue;
-            }
-            let n = ayah_count(e.surah) as i32;
-            // The first old surah always fits: a long surah must come up
-            // some day even when it is longer than the budget.
-            if budget - n < 0 && !p.old.is_empty() {
+        for (_, e) in due.iter().filter(|(_, e)| !p.recent.contains(&e.key)) {
+            let size = cat.size(e.key, e.to);
+            // The first old part always fits: a long one must come up some
+            // day even when it is longer than the budget.
+            if budget - size < -0.01 && !p.old.is_empty() {
                 break;
             }
-            p.old.push(e.surah);
-            budget -= n;
-            if budget <= 0 {
+            p.old.push(e.key);
+            budget -= size;
+            p.pages += size;
+            if budget <= 0.01 {
                 break;
             }
         }
@@ -537,34 +782,29 @@ impl Hifz {
         w
     }
 
-    /// Some hifz work was done on `day`.
-    pub fn worked_on(&self, day: Day) -> bool {
-        self.days.binary_search(&day).is_ok()
-    }
-
     /// How the goal stands on `today`.
-    pub fn goal_status(&self, today: Day) -> Option<GoalStatus> {
+    pub fn goal_status(&self, cat: &Catalog, today: Day) -> Option<GoalStatus> {
         let (start, end) = self.goal?;
-        let total: u32 = self.order().map(|s| ayah_count(s) as u32).sum();
-        let done = self.memorized().1;
+        let total: f32 = self.order(cat).iter().map(|p| p.size).sum();
+        let done = self.tally(cat).pages;
         let span = (end - start).max(1);
         let gone = (today - start).clamp(0, span);
-        let expected = (total as i64 * gone as i64 / span as i64) as u32;
+        let expected = total * gone as f32 / span as f32;
         let days_left = end - today;
-        let left = total.saturating_sub(done);
-        let per_week = if days_left > 0 { left as f32 * 7.0 / days_left as f32 } else { left as f32 };
+        let left = (total - done).max(0.0);
+        let per_week = if days_left > 0 { left * 7.0 / days_left as f32 } else { left };
         Some(GoalStatus { done, total, expected, days_left, per_week })
     }
 
-    /// The next reward not yet earned, and surahs still to go for it.
-    pub fn next_reward(&self) -> Option<(&Reward, u16)> {
-        let have = self.memorized().0;
+    /// The next reward not yet earned, and parts still to go for it.
+    pub fn next_reward(&self, cat: &Catalog) -> Option<(&Reward, u16)> {
+        let have = self.tally(cat).parts;
         self.rewards.iter().filter(|r| r.at > have).min_by_key(|r| r.at).map(|r| (r, r.at - have))
     }
 
-    /// Rewards earned: the highest one reached, if any.
-    pub fn last_reward(&self) -> Option<&Reward> {
-        let have = self.memorized().0;
+    /// The highest reward reached, if any.
+    pub fn last_reward(&self, cat: &Catalog) -> Option<&Reward> {
+        let have = self.tally(cat).parts;
         self.rewards.iter().filter(|r| r.at <= have).max_by_key(|r| r.at)
     }
 
@@ -572,7 +812,7 @@ impl Hifz {
     pub fn write(&self, out: &mut String) {
         let opt = |v: Option<i32>| v.map_or(String::from("-"), |v| alloc::format!("{v}"));
         let _ = writeln!(out, "hifz_set={},{},{}", self.first, self.last, if self.downward { "down" } else { "up" });
-        let _ = writeln!(out, "hifz_budget={}", self.budget);
+        let _ = writeln!(out, "hifz_review={}", self.budget);
         let _ = writeln!(out, "hifz_week={}", self.week_target);
         match self.goal {
             Some((a, b)) => {
@@ -596,7 +836,8 @@ impl Hifz {
         }
         let _ = writeln!(out);
         for e in &self.entries {
-            let _ = write!(out, "hifz_surah={},{},{},{},{},{},", e.surah, e.stage.key(), e.learned, e.level, opt(e.last), opt(e.stamped));
+            let k = e.key;
+            let _ = write!(out, "hifz_part={},{},{},{},{},{},{},{},", k.surah, k.from, e.to, e.stage.key(), e.learned, e.level, opt(e.last), opt(e.stamped));
             for (i, w) in e.weak.iter().enumerate() {
                 let _ = write!(out, "{}{}:{}", if i > 0 { " " } else { "" }, w.ayah, w.word);
             }
@@ -625,7 +866,9 @@ impl Hifz {
                     }
                 }
             }
-            "hifz_budget" => self.budget = v.parse::<u16>().map(|b| b.clamp(5, 300)).unwrap_or(40),
+            "hifz_review" => self.budget = v.parse::<u16>().map(|b| b.clamp(1, 400)).unwrap_or(DEFAULT_BUDGET),
+            // The first build counted the review in ayat: back to the default.
+            "hifz_budget" => {}
             "hifz_week" => self.week_target = v.parse::<u8>().map(|w| w.clamp(1, 7)).unwrap_or(5),
             "hifz_goal" => {
                 let f: Vec<Day> = v.split(',').filter_map(day).collect();
@@ -653,33 +896,22 @@ impl Hifz {
                     self.days.drain(..n - DAYS_KEPT as usize);
                 }
             }
+            "hifz_part" => {
+                let f: Vec<&str> = v.splitn(9, ',').collect();
+                if let [s, from, to, stage, learned, level, last, stamped, weak] = f[..] {
+                    let parsed = (s.trim().parse::<u8>(), from.trim().parse::<u16>(), to.trim().parse::<u16>(), Stage::parse(stage.trim()));
+                    if let (Ok(s), Ok(from), Ok(to), Some(stage)) = parsed {
+                        self.take_entry(s, from, to, stage, [learned, level, last, stamped, weak]);
+                    }
+                }
+            }
+            // The first build's records: a whole surah each.
             "hifz_surah" => {
                 let f: Vec<&str> = v.splitn(7, ',').collect();
                 if let [s, stage, learned, level, last, stamped, weak] = f[..] {
-                    let (Ok(s), Some(stage)) = (s.trim().parse::<u8>(), Stage::parse(stage.trim())) else { return true };
-                    let n = ayah_count(s);
-                    if n == 0 {
-                        return true;
+                    if let (Ok(s), Some(stage)) = (s.trim().parse::<u8>(), Stage::parse(stage.trim())) {
+                        self.take_entry(s, 1, ayah_count(s), stage, [learned, level, last, stamped, weak]);
                     }
-                    let weak = weak
-                        .split_whitespace()
-                        .filter_map(|w| {
-                            let (a, b) = w.split_once(':')?;
-                            let r = WordRef { ayah: a.parse().ok()?, word: b.parse().ok()? };
-                            (r.ayah >= 1 && r.ayah <= n).then_some(r)
-                        })
-                        .take(WEAK_KEPT)
-                        .collect();
-                    let e = Entry {
-                        surah: s,
-                        stage,
-                        learned: learned.trim().parse::<u16>().unwrap_or(0).min(n),
-                        level: level.trim().parse::<u8>().unwrap_or(0).min(MAX_LEVEL),
-                        last: day(last),
-                        stamped: day(stamped),
-                        weak,
-                    };
-                    *self.entry_mut(s) = e;
                 }
             }
             "hifz_reward" => {
@@ -696,6 +928,40 @@ impl Hifz {
         }
         true
     }
+
+    /// One record from the state file (`rest`: learned, level, last,
+    /// stamped, weak words), checked against the surah.
+    fn take_entry(&mut self, s: u8, from: u16, to: u16, stage: Stage, rest: [&str; 5]) {
+        let [learned, level, last, stamped, weak] = rest;
+        let n = ayah_count(s);
+        if n == 0 || from == 0 || from > to || to > n {
+            return;
+        }
+        let day = |x: &str| x.trim().parse::<Day>().ok();
+        let weak = weak
+            .split_whitespace()
+            .filter_map(|w| {
+                let (a, b) = w.split_once(':')?;
+                let r = WordRef { ayah: a.parse().ok()?, word: b.parse().ok()? };
+                (r.ayah >= 1 && r.ayah <= n).then_some(r)
+            })
+            .take(WEAK_KEPT)
+            .collect();
+        let e = Entry {
+            key: PartKey { surah: s, from },
+            to,
+            stage,
+            learned: learned.trim().parse::<u16>().unwrap_or(from - 1).clamp(from - 1, to),
+            level: level.trim().parse::<u8>().unwrap_or(0).min(MAX_LEVEL),
+            last: day(last),
+            stamped: day(stamped),
+            weak,
+        };
+        match self.entries.binary_search_by_key(&e.key, |x| x.key) {
+            Ok(i) => self.entries[i] = e,
+            Err(i) => self.entries.insert(i, e),
+        }
+    }
 }
 
 /// `s` on one line of the state file: line breaks become spaces.
@@ -710,6 +976,18 @@ mod tests {
 
     const D: Day = 20_400;
 
+    /// The Madinah mushaf's pages roughly: Juz Amma's 564 ayat on the last
+    /// 23 pages, the rest spread over pages 2 to 581, so Juz Amma's surahs
+    /// stay whole and Al-Baqarah splits.
+    fn cat() -> Catalog {
+        let juz_amma = global(78, 1);
+        Catalog::build(|g| if g >= juz_amma { 582 + ((g - juz_amma) as u32 * 23 / 564) as u16 } else { 2 + (g as u32 * 580 / juz_amma as u32) as u16 })
+    }
+
+    fn part(c: &Catalog, s: u8) -> Part {
+        *c.containing(s, 1).unwrap()
+    }
+
     fn read(text: &str) -> Hifz {
         let mut h = Hifz::default();
         for line in text.lines() {
@@ -721,74 +999,124 @@ mod tests {
     }
 
     #[test]
-    fn ayah_counts_add_up_to_the_quran() {
+    fn ayat_and_juz_add_up() {
         assert_eq!((1..=114).map(|s| ayah_count(s) as u32).sum::<u32>(), 6236);
-        let juz_amma: u32 = (78..=114).map(|s| ayah_count(s) as u32).sum();
-        assert_eq!(juz_amma, 564);
-        assert_eq!((ayah_count(1), ayah_count(2), ayah_count(114), ayah_count(0), ayah_count(115)), (7, 286, 6, 0, 0));
+        assert_eq!((78..=114).map(|s| ayah_count(s) as u32).sum::<u32>(), 564);
+        assert_eq!((global(1, 1), global(2, 1), global(114, 6)), (0, 7, 6235));
+        assert_eq!((juz_of(1, 1), juz_of(2, 141), juz_of(2, 142), juz_of(78, 1), juz_of(114, 6)), (1, 1, 2, 30, 30));
     }
 
     #[test]
-    fn order_runs_from_an_nas_back_by_default() {
+    fn long_surahs_are_cut_by_page_and_short_ones_kept_whole() {
+        let c = cat();
+        let baqarah: Vec<&Part> = c.of_surah(2).collect();
+        assert!(baqarah.len() > 20, "{}", baqarah.len());
+        assert_eq!((baqarah[0].from, baqarah.last().unwrap().to), (1, 286));
+        assert!(baqarah.windows(2).all(|w| w[0].to + 1 == w[1].from && w[1].page == w[0].page + 1));
+        for s in 78..=114 {
+            assert!(c.of_surah(s).count() == 1 && part(&c, s).whole(), "surah {s}");
+        }
+        let pages: f32 = c.parts.iter().map(|p| p.size).sum();
+        assert!((pages - 603.0).abs() < 1.5, "{pages}");
+        assert_eq!(c.containing(2, 50).map(|p| p.surah), Some(2));
+        assert!(c.containing(2, 287).is_none());
+        // Without pages every surah is one part.
+        assert_eq!(Catalog::build(|_| 0).parts.len(), 114);
+    }
+
+    #[test]
+    fn order_follows_the_set() {
+        let c = cat();
         let h = Hifz::default();
-        let o: Vec<u8> = h.order().collect();
-        assert_eq!((o[0], o[1], *o.last().unwrap(), o.len()), (114, 113, 78, 37));
-        assert_eq!(h.next_new(), Some(114));
-        let up = Hifz { downward: false, ..Hifz::default() };
-        assert_eq!(up.next_new(), Some(78));
+        let o = h.order(&c);
+        assert_eq!((o[0].surah, o[1].surah, o.last().unwrap().surah, o.len()), (114, 113, 78, 37));
+        assert!(h.by_surah(&c));
+        assert_eq!(h.next_new(&c).map(|p| p.surah), Some(114));
+        let b = Hifz { first: 1, last: 114, downward: false, ..Hifz::default() };
+        let o = b.order(&c);
+        assert_eq!((o[0].surah, o[1].surah, o[1].from), (1, 2, 1));
+        assert!(!b.by_surah(&c));
+        assert_eq!(b.set_index(), Some(3));
+        // From An-Nas back over the whole Quran: Al-Baqarah's pages still
+        // run from its start.
+        let d = Hifz { first: 1, last: 114, downward: true, ..Hifz::default() };
+        let o = d.order(&c);
+        let bq: Vec<u16> = o.iter().filter(|p| p.surah == 2).map(|p| p.from).collect();
+        assert!(bq.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]
-    fn a_lesson_learned_to_the_end_makes_the_surah_ready() {
+    fn a_lesson_learned_to_the_end_makes_the_part_ready() {
+        let c = cat();
         let mut h = Hifz::default();
-        h.set_lesson(113, 1, 3, Some(D));
-        assert_eq!(h.entry(113).stage, Stage::Learning);
-        assert_eq!(h.next_new(), Some(113));
-        h.lesson_learned(Some(D));
-        assert_eq!((h.entry(113).stage, h.entry(113).learned), (Stage::Learning, 3));
-        h.set_lesson(113, 4, 5, Some(D + 1));
-        h.lesson_learned(Some(D + 1));
-        assert_eq!(h.entry(113).stage, Stage::Ready);
-        assert_eq!(h.entry(113).last, Some(D + 1));
+        h.set_lesson(&c, 113, 1, 3, Some(D));
+        let p = part(&c, 113);
+        assert_eq!(h.entry_of(&p).stage, Stage::Learning);
+        assert_eq!(h.next_new(&c).map(|p| p.surah), Some(113));
+        h.lesson_learned(&c, Some(D));
+        assert_eq!((h.entry_of(&p).stage, h.entry_of(&p).learned), (Stage::Learning, 3));
+        h.set_lesson(&c, 113, 4, 5, Some(D + 1));
+        h.lesson_learned(&c, Some(D + 1));
+        assert_eq!((h.entry_of(&p).stage, h.entry_of(&p).last), (Stage::Ready, Some(D + 1)));
         assert!(h.lesson.is_none());
         assert_eq!(h.days, vec![D, D + 1]);
     }
 
     #[test]
-    fn only_a_stamp_makes_a_surah_memorized() {
+    fn a_lesson_over_a_page_boundary_learns_both_pages() {
+        let c = cat();
+        let mut h = Hifz { first: 1, last: 114, downward: false, ..Hifz::default() };
+        let p1 = *c.containing(2, 1).unwrap();
+        let p2 = *c.containing(2, p1.to + 1).unwrap();
+        h.set_lesson(&c, 2, 1, p1.to + 2, Some(D));
+        h.lesson_learned(&c, Some(D));
+        assert_eq!(h.entry_of(&p1).stage, Stage::Ready);
+        assert_eq!((h.entry_of(&p2).stage, h.entry_of(&p2).learned), (Stage::Learning, p1.to + 2));
+        // Al-Fatiha comes first in this set, not yet learned.
+        h.mark_ready(&part(&c, 1), Some(D));
+        assert_eq!(h.next_new(&c).map(|p| p.key()), Some(p2.key()));
+    }
+
+    #[test]
+    fn only_a_stamp_makes_a_part_memorized() {
+        let c = cat();
         let mut h = Hifz::default();
-        h.mark_ready(114, Some(D));
-        assert_eq!(h.entry(114).stage, Stage::Ready);
-        assert_eq!(h.memorized(), (0, 0));
-        h.listened(114, &[WordRef { ayah: 4, word: 1 }], true, Some(D + 1));
-        let e = h.entry(114);
+        let p = part(&c, 114);
+        h.mark_ready(&p, Some(D));
+        assert_eq!(h.entry_of(&p).stage, Stage::Ready);
+        assert_eq!(h.tally(&c).parts, 0);
+        h.listened(&p, &[WordRef { ayah: 4, word: 1 }], true, Some(D + 1));
+        let e = h.entry_of(&p);
         assert_eq!((e.stage, e.stamped, e.level), (Stage::Memorized, Some(D + 1), 1));
         assert_eq!(e.weak, vec![WordRef { ayah: 4, word: 1 }]);
-        assert_eq!(h.memorized(), (1, 6));
+        assert_eq!((h.tally(&c).parts, h.tally(&c).ayat), (1, 6));
     }
 
     #[test]
     fn grades_move_the_ladder() {
+        let c = cat();
         let mut h = Hifz::default();
-        h.mark_ready(112, Some(D));
-        h.review(112, Grade::Good, Some(D + 1));
-        h.review(112, Grade::Good, Some(D + 3));
-        assert_eq!(h.entry(112).level, 2);
-        h.review(112, Grade::Shaky, Some(D + 7));
-        assert_eq!(h.entry(112).level, 2);
-        h.review(112, Grade::Forgot, Some(D + 8));
-        assert_eq!(h.entry(112).level, 0);
+        let p = part(&c, 112);
+        let k = p.key();
+        h.mark_ready(&p, Some(D));
+        h.review(k, Grade::Good, Some(D + 1));
+        h.review(k, Grade::Good, Some(D + 3));
+        assert_eq!(h.entry_of(&p).level, 2);
+        h.review(k, Grade::Shaky, Some(D + 7));
+        assert_eq!(h.entry_of(&p).level, 2);
+        h.review(k, Grade::Forgot, Some(D + 8));
+        assert_eq!(h.entry_of(&p).level, 0);
         for i in 0..20 {
-            h.review(112, Grade::Good, Some(D + 10 + i));
+            h.review(k, Grade::Good, Some(D + 10 + i));
         }
-        assert_eq!(h.entry(112).level, MAX_LEVEL);
-        // Praying with it refreshes without a step up.
-        h.review(112, Grade::Forgot, Some(D + 40));
-        h.prayed(112, Some(D + 45));
-        assert_eq!((h.entry(112).level, h.entry(112).last), (0, Some(D + 45)));
-        // A surah not yet practised in full is not reviewed.
-        h.review(100, Grade::Good, Some(D));
-        assert_eq!(h.entry(100).stage, Stage::New);
+        assert_eq!(h.entry_of(&p).level, MAX_LEVEL);
+        h.review(k, Grade::Forgot, Some(D + 40));
+        h.prayed(k, Some(D + 45));
+        assert_eq!((h.entry_of(&p).level, h.entry_of(&p).last), (0, Some(D + 45)));
+        // A part not yet practised in full is not reviewed.
+        let q = part(&c, 100);
+        h.review(q.key(), Grade::Good, Some(D));
+        assert_eq!(h.entry_of(&q).stage, Stage::New);
     }
 
     #[test]
@@ -796,23 +1124,21 @@ mod tests {
         assert_eq!(Grade::from_mistakes(0), Grade::Good);
         assert_eq!(Grade::from_mistakes(2), Grade::Shaky);
         assert_eq!(Grade::from_mistakes(3), Grade::Forgot);
+        let c = cat();
         let mut h = Hifz::default();
-        h.mark_ready(110, Some(D));
-        h.listened(110, &[], true, Some(D));
-        h.listened(110, &[WordRef { ayah: 1, word: 0 }; 3], false, Some(D + 2));
-        // The same word three times is one weak word, and three mistakes
-        // send the surah to the bottom.
-        assert_eq!(h.entry(110).weak.len(), 1);
-        assert_eq!(h.entry(110).level, 0);
-        assert_eq!(h.entry(110).stage, Stage::Memorized);
+        let p = part(&c, 110);
+        h.mark_ready(&p, Some(D));
+        h.listened(&p, &[], true, Some(D));
+        h.listened(&p, &[WordRef { ayah: 1, word: 1 }; 3], false, Some(D + 2));
+        assert_eq!(h.entry_of(&p).weak.len(), 1);
+        assert_eq!((h.entry_of(&p).level, h.entry_of(&p).stage), (0, Stage::Memorized));
     }
 
     #[test]
-    fn a_surah_left_alone_fades() {
-        let mut e = Entry { surah: 114, stage: Stage::Memorized, level: 3, last: Some(D), ..Entry::default() };
+    fn a_part_left_alone_fades() {
+        let mut e = Entry { key: PartKey { surah: 114, from: 1 }, to: 6, stage: Stage::Memorized, level: 3, last: Some(D), ..Entry::default() };
         assert_eq!(e.interval(), 7);
         assert_eq!(e.shade(Some(D + 3)), Some(Shade::Fresh));
-        assert_eq!(e.shade(Some(D + 6)), Some(Shade::Good));
         assert_eq!(e.shade(Some(D + 7)), Some(Shade::Good));
         assert!(e.due(D + 7));
         assert_eq!(e.shade(Some(D + 14)), Some(Shade::Due));
@@ -822,93 +1148,184 @@ mod tests {
         assert_eq!(e.shade(Some(D)), None);
     }
 
+    fn memorized(h: &mut Hifz, c: &Catalog, s: u8, level: u8, ago: i32) {
+        let p = part(c, s);
+        h.mark_ready(&p, None);
+        let e = h.entry_mut(&p);
+        e.stage = Stage::Memorized;
+        e.level = level;
+        e.last = Some(D - ago);
+    }
+
     #[test]
-    fn the_plan_puts_recent_surahs_first_and_keeps_to_the_budget() {
-        let mut h = Hifz { budget: 20, ..Hifz::default() };
-        // Old, solid surahs, all overdue by different amounts.
-        for (s, level, ago) in [(114, 5, 40), (113, 5, 31), (112, 5, 60), (111, 5, 35), (110, 5, 30)] {
-            h.entries.push(Entry { surah: s, stage: Stage::Memorized, learned: ayah_count(s), level, last: Some(D - ago), ..Entry::default() });
+    fn the_plan_puts_recent_parts_first_and_keeps_to_the_budget() {
+        let c = cat();
+        // One page a day.
+        let mut h = Hifz { budget: 4, ..Hifz::default() };
+        for (s, ago) in [(114, 40), (113, 31), (112, 60), (111, 35), (110, 30)] {
+            memorized(&mut h, &c, s, 5, ago);
         }
-        // A recent one, due, and one reviewed today.
-        h.entries.push(Entry { surah: 109, stage: Stage::Memorized, level: 1, last: Some(D - 2), ..Entry::default() });
-        h.entries.push(Entry { surah: 108, stage: Stage::Ready, level: 0, last: Some(D), ..Entry::default() });
-        h.entries.sort_by_key(|e| e.surah);
-        h.set_lesson(107, 1, 3, Some(D));
-        let p = h.plan(Some(D));
+        memorized(&mut h, &c, 109, 1, 2);
+        let p108 = part(&c, 108);
+        h.mark_ready(&p108, Some(D));
+        h.set_lesson(&c, 107, 1, 3, Some(D));
+        let p = h.plan(&c, Some(D));
+        let key = |s: u8| part(&c, s).key();
         assert_eq!(p.lesson.map(|l| l.surah), Some(107));
-        assert_eq!(p.recent, vec![109]);
-        assert_eq!(p.done, vec![108]);
-        // 109 (6 ayat) leaves 14: 112 (4, twice overdue) and 114 (6) fit,
-        // 111 (5) would pass the budget.
-        assert_eq!(p.old, vec![112, 114]);
+        assert_eq!(p.recent, vec![key(109)]);
+        assert_eq!(p.done, vec![key(108)]);
+        // Most overdue first (112, twice its interval), as far as a page
+        // goes: the short surahs are a fraction of a page each.
+        assert_eq!(p.old.first(), Some(&key(112)));
+        assert!(p.pages <= 1.3, "{}", p.pages);
         assert!(!p.complete());
-        assert_eq!(p.ayat(), 16);
-        // Without the clock: only the lesson.
-        let p = h.plan(None);
+        let p = h.plan(&c, None);
         assert!(p.recent.is_empty() && p.old.is_empty() && p.lesson.is_some());
     }
 
     #[test]
-    fn a_long_surah_still_comes_up() {
-        let mut h = Hifz { budget: 10, ..Hifz::default() };
-        h.entries.push(Entry { surah: 78, stage: Stage::Memorized, level: 4, last: Some(D - 30), ..Entry::default() });
-        assert_eq!(h.plan(Some(D)).old, vec![78]);
+    fn a_long_part_still_comes_up() {
+        let c = cat();
+        let mut h = Hifz { budget: 2, first: 1, last: 114, downward: false, ..Hifz::default() };
+        let bq = *c.containing(2, 1).unwrap();
+        h.add_known(&[&bq], Some(D - 100));
+        assert_eq!(h.entry_of(&bq).interval(), 7, "known parts are manzil");
+        assert_eq!(h.plan(&c, Some(D)).old, vec![bq.key()]);
+    }
+
+    #[test]
+    fn known_juz_come_due_spread_out() {
+        let c = cat();
+        // Two pages a day; Juz 29 and 30 known from before.
+        let mut h = Hifz { budget: 8, ..Hifz::default() };
+        let known: Vec<&Part> = c.parts.iter().filter(|p| p.juz >= 29).collect();
+        let pages: f32 = known.iter().map(|p| p.size).sum();
+        h.add_known(&known, Some(D));
+        let e = h.entry_of(known[0]);
+        assert_eq!(e.stage, Stage::Memorized);
+        // The shortest rung that holds them at 2 pages a day; nothing due
+        // today.
+        let level = e.level as usize;
+        assert!(e.interval() as f32 >= pages / 2.0 && INTERVALS[level - 1] as f32 * 2.0 < pages, "{pages} pages, {} days", e.interval());
+        assert!(h.plan(&c, Some(D)).reviews().next().is_none());
+        // Each day after brings about a day's share, never a flood.
+        for d in 1..=e.interval() {
+            let p = h.plan(&c, Some(D + d));
+            assert!(p.pages <= 3.5, "day {d}: {} pages", p.pages);
+            for k in p.reviews().collect::<Vec<_>>() {
+                h.review(k, Grade::Good, Some(D + d));
+            }
+        }
+        // By then nearly every known part has come up once (the budget may
+        // leave the last day's share for the next).
+        let reviewed = h.entries.iter().filter(|e| e.last.is_some_and(|l| l > D)).count();
+        assert!(reviewed * 10 >= known.len() * 9, "{reviewed} of {}", known.len());
+        // Known parts count for the set.
+        assert_eq!(h.tally(&c).parts, 37);
     }
 
     #[test]
     fn the_week_shows_days_with_work() {
+        let c = cat();
         let mut h = Hifz::default();
-        h.mark_ready(114, Some(D - 6));
-        h.review(114, Grade::Good, Some(D - 2));
-        h.prayed(114, Some(D));
+        let p = part(&c, 114);
+        h.mark_ready(&p, Some(D - 6));
+        h.review(p.key(), Grade::Good, Some(D - 2));
+        h.prayed(p.key(), Some(D));
         assert_eq!(h.week(D), [true, false, false, false, true, false, true]);
-        h.note_day(Some(D + DAYS_KEPT));
+        h.worked(Some(D + DAYS_KEPT));
         assert!(h.days.iter().all(|&d| d > D));
     }
 
     #[test]
-    fn goal_status_measures_the_even_pace() {
+    fn goal_status_measures_the_even_pace_in_pages() {
+        let c = cat();
         let mut h = Hifz { goal: Some((D, D + 100)), ..Hifz::default() };
         for s in [114, 113, 112] {
-            h.entries.push(Entry { surah: s, stage: Stage::Memorized, ..Entry::default() });
+            memorized(&mut h, &c, s, 1, 0);
         }
-        h.entries.sort_by_key(|e| e.surah);
-        let g = h.goal_status(D + 10).unwrap();
-        assert_eq!((g.done, g.total, g.expected, g.days_left), (15, 564, 56, 90));
-        assert!(g.ahead() < 0);
-        assert!((g.per_week - 549.0 * 7.0 / 90.0).abs() < 0.01);
-        assert!(Hifz::default().goal_status(D).is_none());
+        let g = h.goal_status(&c, D + 10).unwrap();
+        assert!((g.total - 23.0).abs() < 0.6, "{}", g.total);
+        assert!(g.done > 0.2 && g.done < 1.0, "{}", g.done);
+        assert!((g.expected - g.total / 10.0).abs() < 0.01);
+        assert_eq!(g.days_left, 90);
+        assert!(g.ahead() < 0.0);
+        assert!(Hifz::default().goal_status(&c, D).is_none());
     }
 
     #[test]
-    fn rewards_count_memorized_surahs() {
+    fn rewards_count_memorized_parts() {
+        let c = cat();
         let mut h = Hifz::default();
         h.rewards.push(Reward { at: 3, text: "Ice cream".into() });
         h.rewards.push(Reward { at: 1, text: "Park".into() });
-        assert_eq!(h.next_reward().map(|(r, n)| (r.text.as_str(), n)), Some(("Park", 1)));
-        h.entries.push(Entry { surah: 114, stage: Stage::Memorized, ..Entry::default() });
-        assert_eq!(h.next_reward().map(|(r, n)| (r.text.as_str(), n)), Some(("Ice cream", 2)));
-        assert_eq!(h.last_reward().map(|r| r.text.as_str()), Some("Park"));
+        assert_eq!(h.next_reward(&c).map(|(r, n)| (r.text.as_str(), n)), Some(("Park", 1)));
+        memorized(&mut h, &c, 114, 1, 0);
+        assert_eq!(h.next_reward(&c).map(|(r, n)| (r.text.as_str(), n)), Some(("Ice cream", 2)));
+        assert_eq!(h.last_reward(&c).map(|r| r.text.as_str()), Some("Park"));
     }
 
     #[test]
     fn state_lines_round_trip() {
-        let mut h = Hifz { goal: Some((D, D + 200)), budget: 30, week_target: 4, name: "Yusuf".into(), ..Hifz::default() };
-        h.mark_ready(114, Some(D));
-        h.listened(114, &[WordRef { ayah: 2, word: 0 }, WordRef { ayah: 5, word: 3 }], true, Some(D + 1));
-        h.mark_ready(113, None);
-        h.set_lesson(112, 1, 2, Some(D + 2));
+        let c = cat();
+        let mut h = Hifz { goal: Some((D, D + 200)), budget: 12, week_target: 4, name: "Yusuf".into(), ..Hifz::default() };
+        let p = part(&c, 114);
+        h.mark_ready(&p, Some(D));
+        h.listened(&p, &[WordRef { ayah: 2, word: 1 }, WordRef { ayah: 5, word: 3 }], true, Some(D + 1));
+        h.mark_ready(&part(&c, 113), None);
+        h.set_lesson(&c, 112, 1, 2, Some(D + 2));
+        let bq = *c.containing(2, 30).unwrap();
+        h.add_known(&[&bq], Some(D));
         h.rewards.push(Reward { at: 5, text: "Bike ride, with Baba".into() });
         let mut out = String::new();
         h.write(&mut out);
-        let back = read(&out);
-        assert_eq!(back, h);
-        // Unknown keys are not taken; bad values keep the defaults.
+        assert_eq!(read(&out), h);
         let mut d = Hifz::default();
         assert!(!d.read_key("page", "3"));
-        assert!(d.read_key("hifz_surah", "200,memorized,1,1,-,-,"));
+        assert!(d.read_key("hifz_part", "200,1,3,memorized,1,1,-,-,"));
+        assert!(d.read_key("hifz_part", "2,5,1,memorized,1,1,-,-,"));
         assert!(d.read_key("hifz_lesson", "114,3,99,-"));
         assert!(d.read_key("hifz_set", "90,80,down"));
         assert_eq!(d, Hifz::default());
+    }
+
+    #[test]
+    fn the_first_builds_lines_still_read() {
+        let h = read("hifz_set=78,114,down\nhifz_budget=40\nhifz_surah=114,memorized,6,5,20390,20380,1:2 3:1\nhifz_surah=105,ready,5,0,20398,-,\n");
+        let c = cat();
+        let e = h.entry_of(&part(&c, 114));
+        assert_eq!((e.stage, e.level, e.to, e.weak.len()), (Stage::Memorized, 5, 6, 2));
+        assert_eq!(h.entry_of(&part(&c, 105)).stage, Stage::Ready);
+        assert_eq!(h.budget, DEFAULT_BUDGET);
+    }
+}
+
+/// The catalog cut by the real pack's pages, when it is built here
+/// (`out/pack_all`; skipped where it is not, as on CI).
+#[cfg(test)]
+mod real_pack {
+    extern crate std;
+
+    use super::*;
+
+    #[test]
+    fn the_madinah_pages_cut_the_parts_as_students_learn_them() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../out/pack_all/pack.idx");
+        let Ok(bytes) = std::fs::read(path) else { return };
+        let idx = PackIndex::parse(&bytes).unwrap();
+        let c = Catalog::from_pack(&idx);
+        // Every surah of Juz Amma and Juz Tabarak is whole.
+        for s in 67..=114 {
+            assert_eq!(c.of_surah(s).count(), 1, "surah {s}");
+        }
+        // Al-Baqarah is learned page by page: pages 2 to 49.
+        let bq: Vec<&Part> = c.of_surah(2).collect();
+        assert_eq!((bq.len(), bq[0].page, bq.last().unwrap().page), (48, 2, 49));
+        // Al-Fatiha whole on page 1; about 604 pages in all.
+        assert_eq!((c.of_surah(1).count(), c.parts[0].page), (1, 1));
+        let pages: f32 = c.parts.iter().map(|p| p.size).sum();
+        assert!((pages - 604.0).abs() < 0.5, "{pages}");
+        let juz30: f32 = c.parts.iter().filter(|p| p.juz == 30).map(|p| p.size).sum();
+        assert!((juz30 - 23.0).abs() < 1.0, "{juz30}");
     }
 }

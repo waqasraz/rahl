@@ -163,15 +163,30 @@ sideways) and the Kobo.
 ## Memorize
 
 Menu → Memorize helps a learner keep up hifz (`quran_core::hifz`, the
-screens in `quran_core::app::hifz`). It follows a set of surahs, Juz Amma
-by default, learned from An-Nas back to An-Naba (Goal & pace → Learning
-order turns it round). Each day's work follows the madrasa's three parts:
-the new lesson from class (sabaq: Lesson from class sets the surah and
-ayat), the recent surahs (sabqi) and the older ones on a rotation (manzil),
-as many as the day's review budget holds, most overdue first. Reviews are
-spaced on a ladder of 1, 2, 4, 7, 14, 30 and 60 days: a clean recitation
-moves a surah up, a slip or two keeps it where it is, needing help sends
-it back down.
+screens in `quran_core::app::hifz`). Goal & pace → Memorizing picks the
+set and its order: Juz Amma from An-Nas back (the default, as most
+children begin) or from An-Naba on, Juz 29-30, or the whole Quran from
+Al-Baqarah on or from An-Nas back.
+
+The unit of review is a part: a whole surah when it is three pages long
+or less (every surah of Juz Amma and Juz Tabarak), else one page of it,
+as the long surahs are learned page by page (Al-Baqarah is its 48 pages,
+cut by the pack's own pages). The review a day is counted in pages.
+
+Each day's work follows the madrasa's three parts: the new lesson from
+class (sabaq: Lesson from class sets the surah and ayat), the recent parts
+(sabqi) and the older ones on a rotation (manzil), as many as the day's
+review holds, most overdue first. Reviews are spaced on a ladder of 1, 2,
+4, 7, 14, 30 and 60 days: a clean recitation moves a part up, a slip or two
+keeps it where it is, needing help sends it back down.
+
+Goal & pace → Already memorized enters what a learner knows from before:
+the set's surahs to tick for Juz Amma or Juz 29-30, the 30 juz for a
+whole-Quran set. They join the rotation as memorized, on the shortest
+rung (a week at least) whose interval holds them at the day's review, and
+their first reviews are spread over it, so a learner who knows ten juz is
+not handed ten juz on the first day. Memorized parts outside the set are
+reviewed all the same.
 
 - Practice runs on the page itself. Recite from memory hides the surah's
   words (a line where each was, the ayah rings left as anchors, the rest
@@ -184,9 +199,11 @@ it back down.
   Only a stamp makes a surah memorized; the learner's own "I know it" makes
   it ready to be heard. Caught words are kept per surah as words to watch.
 - I prayed with it today keeps a surah fresh without moving it up.
-- The mountain shows the set as stones climbed from An-Nas, each in the
-  gray its freshness has: black just reviewed, then dark gray, then an
-  outline as it fades. Chosen as the sleep screen (Goal & pace, or Clock &
+- The mountain shows the set as stones climbed in learning order, each in
+  the gray its freshness has: black just reviewed, then dark gray, then an
+  outline as it fades. A set of more than 64 parts (the whole Quran) is
+  drawn as its juz, each filling as its pages are memorized; a tap on one
+  lists its pages. Chosen as the sleep screen (Goal & pace, or Clock &
   sleep) it shows today's plan, a small mountain, the week (days with work
   against a target of days a week, so a missed day does not break
   anything) and the next reward.
