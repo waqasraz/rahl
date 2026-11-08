@@ -1,15 +1,19 @@
 //! Memorize: the screens over [`crate::hifz`].
 //!
 //! - **Memorize** (`Screen::Hifz`): today's plan (the lesson, the reviews
-//!   due) and the ways in: the mountain, the list of surahs, the lesson
+//!   due) and the ways in: the mountain, the list of parts, the lesson
 //!   from class, the goal.
-//! - **The mountain** (`Screen::HifzMap`): the set as a path climbed from
-//!   its first surah in learning order (An-Nas) to its last (An-Naba),
-//!   each surah a stone in the gray its freshness has ([`Shade`]).
-//! - **A surah** (`Screen::HifzItem`): practise it, have it heard, say it
-//!   was prayed with, start over.
+//! - **The mountain** (`Screen::HifzMap`): the set as a path climbed in
+//!   learning order, each part a stone in the gray its freshness has
+//!   ([`Shade`]); a set too big for that (the whole Quran) is drawn as its
+//!   juz, each filling as its pages are memorized.
+//! - **A part** (`Screen::HifzItem`): practise it, have it heard, say it
+//!   was prayed with, start over. A part is a short surah, or a page of a
+//!   long one ([`crate::hifz::Part`]).
+//! - **Already memorized** (`Screen::HifzKnown`): the juz a learner knows
+//!   from before, added to the reviews spread over the coming weeks.
 //! - **Sessions** run on the reading screen itself, so the page is drawn,
-//!   turned and cached as ever: [`Session`] hides the surah's words (all of
+//!   turned and cached as ever: [`Session`] hides the part's words (all of
 //!   them, or all but each ayah's first) and each tap shows the next ayah
 //!   to check; or a listener follows the full text and taps the words that
 //!   slip. A band at the top says where the session is and ends it.
@@ -28,7 +32,7 @@ use super::{Action, App, Confirm, Event, MenuId, Screen, Ui, UI_ZOOM};
 use crate::cache::GlyphCache;
 use crate::canvas::Canvas;
 use crate::fonts::FontSource;
-use crate::hifz::{ayah_count, Grade, Shade, Stage, WordRef};
+use crate::hifz::{ayah_count, Catalog, Entry, Grade, Hifz, Part, PartKey, Shade, Stage, WordRef, BUDGETS, SETS};
 use crate::layout::{LayoutConfig, PageLayout};
 use crate::time;
 use crate::uifont;
@@ -37,6 +41,8 @@ use crate::uifont;
 const FAINT: u8 = 60;
 /// Ink of the line marking a hidden word's place.
 const HIDDEN_LINE: u8 = 110;
+/// A set of more parts than this is drawn as its juz on the mountain.
+const MAP_PARTS: usize = 64;
 
 /// What a session over the reading screen is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -57,7 +63,7 @@ pub enum SessionKind {
 pub struct Session {
     pub surah: u8,
     pub kind: SessionKind,
-    /// The part: ayat `from..=to` of the surah.
+    /// The ayat: `from..=to` of the surah (a part, or a lesson).
     pub from: u16,
     pub to: u16,
     /// Ayat from `from` shown in full so far (Hidden, FirstWords).
@@ -73,14 +79,14 @@ impl Session {
         self.to - self.from + 1
     }
 
-    /// Ayah `a` (of the surah) is in the part.
+    /// Ayah `a` (of the surah) is in the session's ayat.
     fn covers(&self, a: u16) -> bool {
         (self.from..=self.to).contains(&a)
     }
 
-    /// The part is the whole surah.
-    fn whole(&self) -> bool {
-        self.from == 1 && self.to == ayah_count(self.surah)
+    /// The session is over exactly part `p`.
+    fn is_part(&self, p: &Part) -> bool {
+        p.surah == self.surah && p.from == self.from && p.to == self.to
     }
 
     /// What the reading frame depends on.
@@ -156,11 +162,28 @@ fn is_marker(font_id: u16) -> bool {
     font_id == FONT_ID_ORNAMENTS || font_id == FONT_ID_HAFS
 }
 
+/// The screen is one of Memorize's (so its events and drawing are here).
+fn is_hifz(screen: &Screen) -> bool {
+    matches!(
+        screen,
+        Screen::Hifz { .. }
+            | Screen::HifzMap
+            | Screen::HifzSurahs { .. }
+            | Screen::HifzItem { .. }
+            | Screen::HifzLesson { .. }
+            | Screen::HifzGoal { .. }
+            | Screen::HifzKnown { .. }
+            | Screen::HifzGrade { .. }
+            | Screen::HifzStamp { .. }
+            | Screen::HifzCelebrate { .. }
+    )
+}
+
 /// The rows of the Memorize screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HomeRow {
     Lesson,
-    Review(u8),
+    Review(PartKey),
     /// Nothing due: the day's work is done.
     Done,
     Map,
@@ -169,7 +192,7 @@ enum HomeRow {
     Goal,
 }
 
-/// The rows of a surah's screen.
+/// The rows of a part's screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ItemRow {
     ReadLesson,
@@ -186,11 +209,38 @@ enum ItemRow {
 }
 
 /// The rows of the goal screen.
-const GOAL_ROWS: [&str; 5] = ["Finish by", "Review a day", "Days a week", "Learning order", "Sleep screen"];
+const GOAL_ROWS: [&str; 6] = ["Memorizing", "Finish by", "Review a day", "Days a week", "Already memorized", "Sleep screen"];
 /// Months to the goal offered, in turn (0: no goal).
-const GOAL_MONTHS: [i32; 9] = [0, 1, 2, 3, 4, 6, 9, 12, 18];
-/// Review budgets offered, in ayat a day.
-const BUDGETS: [u16; 7] = [15, 20, 30, 40, 60, 80, 120];
+const GOAL_MONTHS: [i32; 10] = [0, 1, 2, 3, 4, 6, 9, 12, 18, 24];
+
+/// What a row screen's event came to.
+enum Picked {
+    Row(u8),
+    Back,
+    Moved(Action),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StampRow {
+    Stamp,
+    NotYet,
+    Discard,
+}
+
+/// A row of "Already memorized": a surah of a set of short surahs, or a
+/// juz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    Surah(u8),
+    Juz(u8),
+}
+
+/// A stone of the mountain: a part, or a whole juz of a big set.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stone {
+    Part(Part),
+    Juz(u8),
+}
 
 impl App {
     // ------------------------------------------------------------ helpers
@@ -203,6 +253,22 @@ impl App {
 
     fn surah_name(idx: &PackIndex<'_>, s: u8) -> String {
         idx.surah(s as u16).map(|r| r.name).unwrap_or_else(|_| format!("Surah {s}"))
+    }
+
+    /// A part as the screens name it: "Al-Fil", or "Al-Baqarah 6-16".
+    fn part_name(idx: &PackIndex<'_>, p: &Part) -> String {
+        if p.whole() {
+            Self::surah_name(idx, p.surah)
+        } else {
+            format!("{} {}-{}", Self::surah_name(idx, p.surah), p.from, p.to)
+        }
+    }
+
+    fn key_name(idx: &PackIndex<'_>, cat: &Catalog, k: PartKey) -> String {
+        match cat.find(k) {
+            Some(p) => Self::part_name(idx, p),
+            None => format!("{} {}", Self::surah_name(idx, k.surah), k.from),
+        }
     }
 
     /// The session's key for the reading frame.
@@ -308,11 +374,7 @@ impl App {
         let status = match s.kind {
             SessionKind::Read => format!("{name}, {}", ayah_range(s.from, s.to)),
             SessionKind::Hidden | SessionKind::FirstWords => format!("{name}: {} of {}", s.shown, s.total()),
-            SessionKind::Listen => match s.marks.len() {
-                0 => format!("{name}: no slips"),
-                1 => format!("{name}: 1 slip"),
-                n => format!("{name}: {n} slips"),
-            },
+            SessionKind::Listen => format!("{name}: {}", slips(s.marks.len())),
         };
         let hint = match s.kind {
             SessionKind::Read => "read it, then stop",
@@ -428,10 +490,10 @@ impl App {
     }
 
     /// The band, or the last tap: grade a recitation, stamp a listening,
-    /// or (reading, or nothing shown yet) just go back to the surah.
+    /// or (reading, or nothing shown yet) just go back to the part.
     fn finish_session(&mut self) -> Action {
         let Some(s) = &self.session else { return Action::None };
-        let surah = s.surah;
+        let (surah, from) = (s.surah, s.from);
         match s.kind {
             SessionKind::Hidden | SessionKind::FirstWords if s.shown > 0 => {
                 self.screen = Screen::HifzGrade { cursor: 0 };
@@ -441,7 +503,7 @@ impl App {
                 self.screen = Screen::HifzStamp { cursor: 0 };
                 Action::Redraw { full: true }
             }
-            _ => self.end_session(Screen::HifzItem { surah, cursor: 0 }),
+            _ => self.end_session(Screen::HifzItem { surah, from, cursor: 0 }),
         }
     }
 
@@ -449,71 +511,89 @@ impl App {
 
     /// Events on the Memorize screens; `None` for every other screen.
     pub(super) fn handle_hifz(&mut self, ev: Event, idx: &PackIndex<'_>) -> Option<Action> {
+        if !is_hifz(&self.screen) {
+            return None;
+        }
+        let cat = Catalog::from_pack(idx);
         let screen = self.screen.clone();
         Some(match screen {
             Screen::Hifz { cursor } => {
-                let rows = self.home_rows();
-                let picked = self.rows_event(ev, cursor, rows.len() as u8, |c| Screen::Hifz { cursor: c });
-                match picked {
-                    Picked::Row(r) => self.home_activate(idx, rows[r as usize]),
+                let rows = self.home_rows(&cat);
+                match self.rows_event(ev, cursor, rows.len() as u8, |c| Screen::Hifz { cursor: c }) {
+                    Picked::Row(r) => self.home_activate(idx, &cat, rows[r as usize]),
                     Picked::Back => self.back_to_menu(MenuId::Hifz),
                     Picked::Moved(a) => a,
                 }
             }
             Screen::HifzMap => match ev {
-                Event::Tap { x, y } => match self.map_tile_at(x, y) {
-                    Some(s) => {
-                        self.screen = Screen::HifzItem { surah: s, cursor: 0 };
+                Event::Tap { x, y } => match self.stone_at(&cat, x, y) {
+                    Some(Stone::Part(p)) => {
+                        self.screen = Screen::HifzItem { surah: p.surah, from: p.from, cursor: 0 };
                         Action::Redraw { full: true }
                     }
-                    None => self.back_home(HomeRow::Map),
+                    Some(Stone::Juz(j)) => {
+                        let at = self.list_parts(&cat, j).iter().position(|p| !self.state.hifz.record(p.key()).is_some_and(|e| e.stage.reviewed())).unwrap_or(0);
+                        self.screen = Screen::HifzSurahs { cursor: at as u16, juz: j };
+                        Action::Redraw { full: true }
+                    }
+                    None => self.back_home(&cat, HomeRow::Map),
                 },
                 Event::Bookmark => Action::None,
-                _ => self.back_home(HomeRow::Map),
+                _ => self.back_home(&cat, HomeRow::Map),
             },
-            Screen::HifzSurahs { cursor } => {
-                let order: Vec<u8> = self.state.hifz.order().collect();
-                let n = order.len() as u16;
+            Screen::HifzSurahs { cursor, juz } => {
+                let parts = self.list_parts(&cat, juz);
+                let n = parts.len() as u16;
                 let a = self.handle_list(
                     ev,
                     cursor,
                     n,
                     |app, i| {
-                        app.screen = Screen::HifzItem { surah: order[i as usize], cursor: 0 };
+                        let p = parts[i as usize];
+                        app.screen = Screen::HifzItem { surah: p.surah, from: p.from, cursor: 0 };
                         Action::Redraw { full: false }
                     },
-                    |c| Screen::HifzSurahs { cursor: c },
+                    |c| Screen::HifzSurahs { cursor: c, juz },
                 );
                 if self.screen == Screen::Reading && a == (Action::Redraw { full: true }) {
-                    // Back from the list goes to Memorize, not the page.
-                    return Some(self.back_home(HomeRow::Surahs));
+                    // Back from the list goes to Memorize (or the mountain
+                    // it was opened from), not the page.
+                    if juz != 0 {
+                        self.screen = Screen::HifzMap;
+                        return Some(Action::Redraw { full: true });
+                    }
+                    return Some(self.back_home(&cat, HomeRow::Surahs));
                 }
                 a
             }
-            Screen::HifzItem { surah, cursor } => {
-                let rows = self.item_rows(surah);
-                match self.rows_event(ev, cursor, rows.len() as u8, |c| Screen::HifzItem { surah, cursor: c }) {
-                    Picked::Row(r) => self.item_activate(idx, surah, rows[r as usize].0),
-                    Picked::Back => self.back_home(HomeRow::Surahs),
+            Screen::HifzItem { surah, from, cursor } => {
+                let Some(p) = cat.containing(surah, from).copied() else {
+                    return Some(self.back_home(&cat, HomeRow::Surahs));
+                };
+                let rows = self.item_rows(&p);
+                match self.rows_event(ev, cursor, rows.len() as u8, |c| Screen::HifzItem { surah, from, cursor: c }) {
+                    Picked::Row(r) => self.item_activate(idx, &cat, &p, rows[r as usize].0),
+                    Picked::Back => self.back_home(&cat, HomeRow::Surahs),
                     Picked::Moved(a) => a,
                 }
             }
-            Screen::HifzLesson { surah, from, to, cursor } => self.handle_lesson(ev, surah, from, to, cursor),
+            Screen::HifzLesson { surah, from, to, cursor } => self.handle_lesson(ev, &cat, surah, from, to, cursor),
             Screen::HifzGoal { cursor } => match self.rows_event(ev, cursor, GOAL_ROWS.len() as u8, |c| Screen::HifzGoal { cursor: c }) {
-                Picked::Row(r) => self.goal_step(r, true),
-                Picked::Back => self.back_home(HomeRow::Goal),
+                Picked::Row(r) => self.goal_step(&cat, r),
+                Picked::Back => self.back_home(&cat, HomeRow::Goal),
                 Picked::Moved(a) => a,
             },
+            Screen::HifzKnown { cursor, picked } => self.handle_known(ev, &cat, cursor, picked),
             Screen::HifzGrade { cursor } => match self.rows_event(ev, cursor, 4, |c| Screen::HifzGrade { cursor: c }) {
-                Picked::Row(r) => self.grade(r),
-                Picked::Back => self.grade(3),
+                Picked::Row(r) => self.grade(&cat, r),
+                Picked::Back => self.grade(&cat, 3),
                 Picked::Moved(a) => a,
             },
             Screen::HifzStamp { cursor } => {
-                let rows = self.stamp_rows();
+                let rows = self.stamp_rows(&cat);
                 match self.rows_event(ev, cursor, rows.len() as u8, |c| Screen::HifzStamp { cursor: c }) {
-                    Picked::Row(r) => self.stamp(rows[r as usize].0),
-                    Picked::Back => self.stamp(StampRow::Discard),
+                    Picked::Row(r) => self.stamp(&cat, rows[r as usize].0),
+                    Picked::Back => self.stamp(&cat, StampRow::Discard),
                     Picked::Moved(a) => a,
                 }
             }
@@ -529,8 +609,8 @@ impl App {
     }
 
     /// Back to Memorize with the cursor on `row`.
-    fn back_home(&mut self, row: HomeRow) -> Action {
-        let cursor = self.home_rows().iter().position(|r| *r == row).unwrap_or(0) as u8;
+    fn back_home(&mut self, cat: &Catalog, row: HomeRow) -> Action {
+        let cursor = self.home_rows(cat).iter().position(|r| *r == row).unwrap_or(0) as u8;
         self.screen = Screen::Hifz { cursor };
         Action::Redraw { full: true }
     }
@@ -565,14 +645,20 @@ impl App {
         }
     }
 
-    fn home_rows(&self) -> Vec<HomeRow> {
-        let plan = self.state.hifz.plan(self.today());
+    /// The parts a list shows: the set's in learning order, or juz `juz`'s
+    /// (0: the whole set).
+    fn list_parts(&self, cat: &Catalog, juz: u8) -> Vec<Part> {
+        self.state.hifz.order(cat).into_iter().filter(|p| juz == 0 || p.juz == juz).copied().collect()
+    }
+
+    fn home_rows(&self, cat: &Catalog) -> Vec<HomeRow> {
+        let plan = self.state.hifz.plan(cat, self.today());
         let mut rows = Vec::new();
         if plan.lesson.is_some() {
             rows.push(HomeRow::Lesson);
         }
-        for s in plan.reviews().take(4 - rows.len()) {
-            rows.push(HomeRow::Review(s));
+        for k in plan.reviews().take(4 - rows.len()) {
+            rows.push(HomeRow::Review(k));
         }
         if rows.is_empty() {
             rows.push(HomeRow::Done);
@@ -581,35 +667,46 @@ impl App {
         rows
     }
 
-    fn home_activate(&mut self, idx: &PackIndex<'_>, row: HomeRow) -> Action {
+    /// The lesson to offer next: the next part's ayat from where it was
+    /// left, three at a time.
+    fn next_lesson(&self, cat: &Catalog) -> (u8, u16, u16) {
         let h = &self.state.hifz;
+        match h.next_new(cat) {
+            Some(p) => {
+                let from = (h.entry_of(p).learned + 1).clamp(p.from, p.to);
+                (p.surah, from, (from + 2).min(p.to))
+            }
+            None => (h.last, 1, ayah_count(h.last).min(3)),
+        }
+    }
+
+    fn home_activate(&mut self, idx: &PackIndex<'_>, cat: &Catalog, row: HomeRow) -> Action {
         match row {
-            HomeRow::Lesson => match h.lesson {
-                Some(l) => {
-                    self.screen = Screen::HifzItem { surah: l.surah, cursor: 0 };
+            HomeRow::Lesson => match self.state.hifz.lesson.and_then(|l| cat.containing(l.surah, l.from)) {
+                Some(p) => {
+                    self.screen = Screen::HifzItem { surah: p.surah, from: p.from, cursor: 0 };
                     Action::Redraw { full: false }
                 }
                 None => Action::None,
             },
-            HomeRow::Review(s) => self.start_session(idx, s, SessionKind::Hidden, 1, ayah_count(s)),
+            HomeRow::Review(k) => match cat.find(k) {
+                Some(p) => self.start_session(idx, p.surah, SessionKind::Hidden, p.from, p.to),
+                None => Action::None,
+            },
             HomeRow::Done | HomeRow::Map => {
                 self.screen = Screen::HifzMap;
                 Action::Redraw { full: true }
             }
             HomeRow::Surahs => {
-                let at = h.next_new().and_then(|s| h.order().position(|x| x == s)).unwrap_or(0);
-                self.screen = Screen::HifzSurahs { cursor: at as u16 };
+                let h = &self.state.hifz;
+                let at = h.next_new(cat).and_then(|n| h.order(cat).iter().position(|p| p.key() == n.key())).unwrap_or(0);
+                self.screen = Screen::HifzSurahs { cursor: at as u16, juz: 0 };
                 Action::Redraw { full: false }
             }
             HomeRow::SetLesson => {
-                let (surah, from, to) = match h.lesson {
+                let (surah, from, to) = match self.state.hifz.lesson {
                     Some(l) => (l.surah, l.from, l.to),
-                    None => {
-                        let s = h.next_new().unwrap_or(h.last);
-                        let e = h.entry(s);
-                        let from = (e.learned + 1).min(ayah_count(s));
-                        (s, from, (from + 2).min(ayah_count(s)))
-                    }
+                    None => self.next_lesson(cat),
                 };
                 self.screen = Screen::HifzLesson { surah, from, to, cursor: 0 };
                 Action::Redraw { full: false }
@@ -621,11 +718,12 @@ impl App {
         }
     }
 
-    fn item_rows(&self, s: u8) -> Vec<(ItemRow, &'static str)> {
+    fn item_rows(&self, p: &Part) -> Vec<(ItemRow, &'static str)> {
         let h = &self.state.hifz;
-        let stage = h.entry(s).stage;
+        let stage = h.entry_of(p).stage;
+        let lesson_here = h.lesson.is_some_and(|l| l.surah == p.surah && l.to >= p.from && l.from <= p.to);
         let mut rows = Vec::new();
-        if h.lesson.map(|l| l.surah) == Some(s) {
+        if lesson_here {
             rows.push((ItemRow::ReadLesson, "Read the lesson"));
             rows.push((ItemRow::TestLesson, "Test yourself"));
             rows.push((ItemRow::KnowLesson, "I know the lesson"));
@@ -639,7 +737,7 @@ impl App {
             rows.push((ItemRow::Prayed, "I prayed with it today"));
         }
         rows.push((ItemRow::Listen, "Listen & stamp"));
-        if !stage.reviewed() && h.lesson.map(|l| l.surah) != Some(s) {
+        if !stage.reviewed() && !lesson_here {
             rows.push((ItemRow::StartLearning, "Start learning it"));
             rows.push((ItemRow::KnowIt, "I know it already"));
         }
@@ -649,49 +747,48 @@ impl App {
         rows
     }
 
-    fn item_activate(&mut self, idx: &PackIndex<'_>, s: u8, row: ItemRow) -> Action {
+    fn item_activate(&mut self, idx: &PackIndex<'_>, cat: &Catalog, p: &Part, row: ItemRow) -> Action {
         let today = self.today();
-        let n = ayah_count(s);
-        let lesson = self.state.hifz.lesson.filter(|l| l.surah == s);
+        let lesson = self.state.hifz.lesson.filter(|l| l.surah == p.surah);
         match row {
             ItemRow::ReadLesson => match lesson {
-                Some(l) => self.start_session(idx, s, SessionKind::Read, l.from, l.to),
+                Some(l) => self.start_session(idx, p.surah, SessionKind::Read, l.from, l.to),
                 None => Action::None,
             },
             ItemRow::TestLesson => match lesson {
-                Some(l) => self.start_session(idx, s, SessionKind::Hidden, l.from, l.to),
+                Some(l) => self.start_session(idx, p.surah, SessionKind::Hidden, l.from, l.to),
                 None => Action::None,
             },
             ItemRow::KnowLesson => {
-                self.state.hifz.lesson_learned(today);
+                self.state.hifz.lesson_learned(cat, today);
                 self.screen = Screen::Hifz { cursor: 0 };
                 Action::Save
             }
-            ItemRow::Recite => self.start_session(idx, s, SessionKind::Hidden, 1, n),
-            ItemRow::FirstWords => self.start_session(idx, s, SessionKind::FirstWords, 1, n),
-            ItemRow::Read => self.start_session(idx, s, SessionKind::Read, 1, n),
+            ItemRow::Recite => self.start_session(idx, p.surah, SessionKind::Hidden, p.from, p.to),
+            ItemRow::FirstWords => self.start_session(idx, p.surah, SessionKind::FirstWords, p.from, p.to),
+            ItemRow::Read => self.start_session(idx, p.surah, SessionKind::Read, p.from, p.to),
             ItemRow::Prayed => {
-                self.state.hifz.prayed(s, today);
+                self.state.hifz.prayed(p.key(), today);
                 self.screen = Screen::Hifz { cursor: 0 };
                 Action::Save
             }
-            ItemRow::Listen => self.start_session(idx, s, SessionKind::Listen, 1, n),
+            ItemRow::Listen => self.start_session(idx, p.surah, SessionKind::Listen, p.from, p.to),
             ItemRow::StartLearning => {
-                let from = (self.state.hifz.entry(s).learned + 1).min(n);
-                self.screen = Screen::HifzLesson { surah: s, from, to: (from + 2).min(n), cursor: 0 };
+                let from = (self.state.hifz.entry_of(p).learned + 1).clamp(p.from, p.to);
+                self.screen = Screen::HifzLesson { surah: p.surah, from, to: (from + 2).min(p.to), cursor: 0 };
                 Action::Redraw { full: false }
             }
             ItemRow::KnowIt => {
-                self.state.hifz.mark_ready(s, today);
-                self.screen = Screen::HifzItem { surah: s, cursor: 0 };
+                self.state.hifz.mark_ready(p, today);
+                self.screen = Screen::HifzItem { surah: p.surah, from: p.from, cursor: 0 };
                 Action::Save
             }
             ItemRow::Reset => {
                 self.screen = Screen::Confirm {
-                    title: format!("Start {} over?", Self::surah_name(idx, s)),
+                    title: format!("Start {} over?", Self::part_name(idx, p)),
                     lines: alloc::vec![String::from("Its record goes: memorized or not, reviews, and the words to watch.")],
-                    action: Confirm::HifzReset(s),
-                    back: alloc::boxed::Box::new(Screen::HifzItem { surah: s, cursor: 0 }),
+                    action: Confirm::HifzReset(p.surah, p.from),
+                    back: alloc::boxed::Box::new(Screen::HifzItem { surah: p.surah, from: p.from, cursor: 0 }),
                 };
                 Action::Redraw { full: false }
             }
@@ -699,28 +796,31 @@ impl App {
     }
 
     /// The confirmed "Start over".
-    pub(super) fn confirm_hifz_reset(&mut self, s: u8) -> Action {
-        self.state.hifz.reset(s);
-        self.screen = Screen::HifzItem { surah: s, cursor: 0 };
+    pub(super) fn confirm_hifz_reset(&mut self, surah: u8, from: u16) -> Action {
+        self.state.hifz.reset(PartKey { surah, from });
+        self.screen = Screen::HifzItem { surah, from, cursor: 0 };
         Action::Save
     }
 
-    fn handle_lesson(&mut self, ev: Event, surah: u8, from: u16, to: u16, cursor: u8) -> Action {
+    #[allow(clippy::too_many_arguments)]
+    fn handle_lesson(&mut self, ev: Event, cat: &Catalog, surah: u8, from: u16, to: u16, cursor: u8) -> Action {
         const N: u8 = 5;
         let mk = |surah, from, to, cursor| Screen::HifzLesson { surah, from, to, cursor };
         // Steps: rows 0-2 change a value (Next/Prev, or a tap on the row's
         // left half for less, right half for more).
         let step = |app: &mut App, row: u8, more: bool| -> Action {
-            let order: Vec<u8> = app.state.hifz.order().collect();
+            let order: Vec<u8> = app.state.hifz.surahs().collect();
             let (mut s, mut f, mut t) = (surah, from, to);
             match row {
                 0 => {
                     let i = order.iter().position(|&x| x == s).unwrap_or(0);
                     let len = order.len();
                     s = order[if more { (i + 1) % len } else { (i + len - 1) % len }];
-                    let learned = app.state.hifz.entry(s).learned;
-                    f = (learned + 1).min(ayah_count(s));
-                    t = (f + 2).min(ayah_count(s));
+                    // Where the surah was left: its first part not learned.
+                    let h = &app.state.hifz;
+                    let p = cat.of_surah(s).find(|p| !h.entry_of(p).stage.reviewed()).or_else(|| cat.of_surah(s).next());
+                    f = p.map_or(1, |p| (h.entry_of(p).learned + 1).clamp(p.from, p.to));
+                    t = p.map_or(ayah_count(s), |p| (f + 2).min(p.to));
                 }
                 1 => {
                     f = if more { (f + 1).min(ayah_count(s)) } else { f.saturating_sub(1).max(1) };
@@ -751,33 +851,33 @@ impl App {
             Event::Tap { x, y } => {
                 let row = self.row_at(y);
                 if row == u16::MAX {
-                    return self.back_home(HomeRow::SetLesson);
+                    return self.back_home(cat, HomeRow::SetLesson);
                 }
                 if row < 3 {
                     let mid = self.ui_cfg().width as u16 / 2;
                     return step(self, row as u8, x >= mid);
                 }
                 match row {
-                    3 => self.lesson_pick(true, surah, from, to),
-                    4 => self.lesson_pick(false, surah, from, to),
+                    3 => self.lesson_pick(cat, true, surah, from, to),
+                    4 => self.lesson_pick(cat, false, surah, from, to),
                     _ => Action::None,
                 }
             }
             Event::Select => match cursor {
-                3 => self.lesson_pick(true, surah, from, to),
-                4 => self.lesson_pick(false, surah, from, to),
+                3 => self.lesson_pick(cat, true, surah, from, to),
+                4 => self.lesson_pick(cat, false, surah, from, to),
                 r => step(self, r, true),
             },
-            Event::Back | Event::Menu | Event::Swipe { .. } => self.back_home(HomeRow::SetLesson),
+            Event::Back | Event::Menu | Event::Swipe { .. } => self.back_home(cat, HomeRow::SetLesson),
             _ => Action::None,
         }
     }
 
     /// Set the lesson (`set`) or clear it, then back to Memorize.
-    fn lesson_pick(&mut self, set: bool, surah: u8, from: u16, to: u16) -> Action {
+    fn lesson_pick(&mut self, cat: &Catalog, set: bool, surah: u8, from: u16, to: u16) -> Action {
         if set {
             let today = self.today();
-            self.state.hifz.set_lesson(surah, from, to, today);
+            self.state.hifz.set_lesson(cat, surah, from, to, today);
         } else {
             self.state.hifz.lesson = None;
         }
@@ -785,17 +885,25 @@ impl App {
         Action::Save
     }
 
-    /// Move goal row `r` on to its next value.
-    fn goal_step(&mut self, r: u8, more: bool) -> Action {
+    /// Move goal row `r` on to its next value (or open the screen it leads
+    /// to).
+    fn goal_step(&mut self, cat: &Catalog, r: u8) -> Action {
         let today = self.today();
         let h = &mut self.state.hifz;
         match r {
             0 => {
+                let i = h.set_index().map_or(0, |i| (i + 1) % SETS.len());
+                let (a, b, down, _) = SETS[i];
+                h.first = a;
+                h.last = b;
+                h.downward = down;
+            }
+            1 => {
                 let Some(t) = today else {
                     self.screen = Screen::Notice {
                         title: String::from("Set the clock first"),
                         lines: alloc::vec![String::from("A goal needs the date: join Wi-Fi in Wi-Fi & updates and the clock sets itself.")],
-                        back: alloc::boxed::Box::new(Screen::HifzGoal { cursor: 0 }),
+                        back: alloc::boxed::Box::new(Screen::HifzGoal { cursor: 1 }),
                     };
                     return Action::Redraw { full: false };
                 };
@@ -804,21 +912,77 @@ impl App {
                 let next = GOAL_MONTHS[(i + 1) % GOAL_MONTHS.len()];
                 h.goal = (next > 0).then(|| (t, t + (next as f32 * 30.44) as i32));
             }
-            1 => {
+            2 => {
                 let i = BUDGETS.iter().position(|&b| b >= h.budget).unwrap_or(0);
-                h.budget = BUDGETS[if more { (i + 1) % BUDGETS.len() } else { (i + BUDGETS.len() - 1) % BUDGETS.len() }];
+                h.budget = BUDGETS[(i + 1) % BUDGETS.len()];
             }
-            2 => h.week_target = if more { h.week_target % 7 + 1 } else { (h.week_target + 5) % 7 + 1 },
-            3 => h.downward = !h.downward,
-            4 => self.state.settings.sleep_screen = self.next_sleep_screen(),
+            3 => h.week_target = h.week_target % 7 + 1,
+            4 => {
+                let _ = cat;
+                self.screen = Screen::HifzKnown { cursor: 0, picked: 0 };
+                return Action::Redraw { full: false };
+            }
+            5 => self.state.settings.sleep_screen = self.next_sleep_screen(),
             _ => return Action::None,
         }
         self.screen = Screen::HifzGoal { cursor: r };
         Action::Save
     }
 
+    /// The rows "Already memorized" offers: the set's surahs in learning
+    /// order when they are all whole, else the 30 juz.
+    fn known_rows(&self, cat: &Catalog) -> Vec<Known> {
+        let h = &self.state.hifz;
+        if h.by_surah(cat) {
+            h.surahs().map(Known::Surah).collect()
+        } else {
+            (1..=30).map(Known::Juz).collect()
+        }
+    }
+
+    /// Events on "Already memorized": the rows to tick, then a row that
+    /// adds them.
+    fn handle_known(&mut self, ev: Event, cat: &Catalog, cursor: u16, picked: u64) -> Action {
+        let rows = self.known_rows(cat);
+        let n = rows.len() as u16;
+        let a = self.handle_list(
+            ev,
+            cursor,
+            n + 1,
+            |app, i| {
+                if i < n {
+                    app.screen = Screen::HifzKnown { cursor: i, picked: picked ^ (1 << i) };
+                    return Action::Redraw { full: false };
+                }
+                if picked == 0 {
+                    return Action::None;
+                }
+                let ticked: Vec<Known> = rows.iter().enumerate().filter(|(i, _)| picked & (1 << i) != 0).map(|(_, k)| *k).collect();
+                let parts: Vec<&Part> = cat
+                    .parts
+                    .iter()
+                    .filter(|p| ticked.iter().any(|k| match *k {
+                        Known::Surah(s) => p.surah == s,
+                        Known::Juz(j) => p.juz == j,
+                    }))
+                    .collect();
+                let today = app.today();
+                app.state.hifz.add_known(&parts, today);
+                app.screen = Screen::HifzGoal { cursor: 4 };
+                Action::Save
+            },
+            |c| Screen::HifzKnown { cursor: c, picked },
+        );
+        if self.screen == Screen::Reading && a == (Action::Redraw { full: true }) {
+            // Back goes to Goal & pace, not the page.
+            self.screen = Screen::HifzGoal { cursor: 4 };
+            return Action::Redraw { full: false };
+        }
+        a
+    }
+
     /// Grade row `r` of the grade screen (3: don't count it).
-    fn grade(&mut self, r: u8) -> Action {
+    fn grade(&mut self, cat: &Catalog, r: u8) -> Action {
         let Some(s) = self.session.clone() else {
             self.screen = Screen::Hifz { cursor: 0 };
             return Action::Redraw { full: true };
@@ -830,50 +994,55 @@ impl App {
             2 => Some(Grade::Forgot),
             _ => None,
         };
+        let part = cat.containing(s.surah, s.from).copied().filter(|p| s.is_part(p));
         let h = &mut self.state.hifz;
         let lesson = h.lesson.filter(|l| l.surah == s.surah && l.from == s.from && l.to == s.to);
-        match (grade, lesson) {
-            (Some(Grade::Good), Some(_)) => h.lesson_learned(today),
+        match (grade, lesson, part) {
+            (Some(Grade::Good), Some(_), _) => h.lesson_learned(cat, today),
             // A lesson not yet sure stays the lesson; the day counts.
-            (Some(_), Some(_)) => h.worked(today),
-            (Some(g), None) if s.whole() => h.review(s.surah, g, today),
-            (Some(_), None) => h.worked(today),
-            (None, _) => {}
+            (Some(_), Some(_), _) => h.worked(today),
+            (Some(g), None, Some(p)) => h.review(p.key(), g, today),
+            (Some(_), None, None) => h.worked(today),
+            (None, _, _) => {}
         }
         self.end_session(Screen::Hifz { cursor: 0 })
     }
 
-    fn stamp_rows(&self) -> Vec<(StampRow, String)> {
+    fn stamp_rows(&self, cat: &Catalog) -> Vec<(StampRow, String)> {
         let Some(s) = &self.session else { return alloc::vec![(StampRow::Discard, String::from("Back"))] };
-        let stage = self.state.hifz.entry(s.surah).stage;
+        let part = cat.containing(s.surah, s.from).filter(|p| s.is_part(p));
         let slips = slips(s.marks.len());
         let mut rows = Vec::new();
-        if s.whole() && stage != Stage::Memorized {
-            rows.push((StampRow::Stamp, String::from("Memorized: stamp it")));
-            rows.push((StampRow::NotYet, format!("Not yet ({slips})")));
-        } else {
-            rows.push((StampRow::NotYet, format!("Save: {slips}")));
+        match part {
+            Some(p) if self.state.hifz.entry_of(p).stage != Stage::Memorized => {
+                rows.push((StampRow::Stamp, String::from("Memorized: stamp it")));
+                rows.push((StampRow::NotYet, format!("Not yet ({slips})")));
+            }
+            _ => rows.push((StampRow::NotYet, format!("Save: {slips}"))),
         }
         rows.push((StampRow::Discard, String::from("Don't count it")));
         rows
     }
 
-    fn stamp(&mut self, row: StampRow) -> Action {
+    fn stamp(&mut self, cat: &Catalog, row: StampRow) -> Action {
         let Some(s) = self.session.clone() else {
             self.screen = Screen::Hifz { cursor: 0 };
             return Action::Redraw { full: true };
         };
         let today = self.today();
-        match row {
-            StampRow::Stamp => {
-                self.state.hifz.listened(s.surah, &s.marks, true, today);
-                self.end_session(Screen::HifzCelebrate { surah: s.surah })
+        let part = cat.containing(s.surah, s.from).copied();
+        let item = Screen::HifzItem { surah: s.surah, from: s.from, cursor: 0 };
+        match (row, part) {
+            (StampRow::Stamp, Some(p)) => {
+                self.state.hifz.listened(&p, &s.marks, true, today);
+                self.end_session(Screen::HifzCelebrate { surah: p.surah, from: p.from })
             }
-            StampRow::NotYet => {
-                self.state.hifz.listened(s.surah, &s.marks, false, today);
-                self.end_session(Screen::HifzItem { surah: s.surah, cursor: 0 })
+            (StampRow::NotYet, Some(p)) => {
+                // Words caught in a lesson's ayat are kept with their part.
+                self.state.hifz.listened(&p, &s.marks, false, today);
+                self.end_session(item)
             }
-            StampRow::Discard => self.end_session(Screen::HifzItem { surah: s.surah, cursor: 0 }),
+            _ => self.end_session(item),
         }
     }
 
@@ -881,23 +1050,57 @@ impl App {
 
     /// Draw the Memorize screens; false for any other screen.
     pub(super) fn render_hifz(&self, idx: &PackIndex<'_>, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) -> bool {
+        if !is_hifz(&self.screen) {
+            return false;
+        }
+        let cat = Catalog::from_pack(idx);
         match &self.screen {
-            Screen::Hifz { cursor } => self.render_home(idx, *cursor, fonts, canvas, cache),
-            Screen::HifzMap => self.render_map(idx, fonts, canvas, cache),
-            Screen::HifzSurahs { cursor } => self.render_surahs(idx, *cursor, fonts, canvas, cache),
-            Screen::HifzItem { surah, cursor } => self.render_item(idx, *surah, *cursor, fonts, canvas, cache),
+            Screen::Hifz { cursor } => self.render_home(idx, &cat, *cursor, fonts, canvas, cache),
+            Screen::HifzMap => self.render_map(idx, &cat, fonts, canvas, cache),
+            Screen::HifzSurahs { cursor, juz } => self.render_surahs(idx, &cat, *cursor, *juz, fonts, canvas, cache),
+            Screen::HifzItem { surah, from, cursor } => match cat.containing(*surah, *from) {
+                Some(p) => self.render_item(idx, p, *cursor, fonts, canvas, cache),
+                None => return false,
+            },
             Screen::HifzLesson { surah, from, to, cursor } => self.render_lesson(idx, *surah, *from, *to, *cursor, fonts, canvas, cache),
-            Screen::HifzGoal { cursor } => self.render_goal(*cursor, fonts, canvas, cache),
+            Screen::HifzGoal { cursor } => self.render_goal(&cat, *cursor, fonts, canvas, cache),
+            Screen::HifzKnown { cursor, picked } => self.render_known(idx, &cat, *cursor, *picked, fonts, canvas, cache),
             Screen::HifzGrade { cursor } => self.render_grade(idx, *cursor, fonts, canvas, cache),
-            Screen::HifzStamp { cursor } => self.render_stamp(idx, *cursor, fonts, canvas, cache),
-            Screen::HifzCelebrate { surah } => self.render_celebrate(idx, *surah, fonts, canvas, cache),
+            Screen::HifzStamp { cursor } => self.render_stamp(idx, &cat, *cursor, fonts, canvas, cache),
+            Screen::HifzCelebrate { surah, from } => match cat.containing(*surah, *from) {
+                Some(p) => self.render_celebrate(idx, &cat, p, fonts, canvas, cache),
+                None => return false,
+            },
             _ => return false,
         }
         true
     }
 
-    fn render_home(&self, idx: &PackIndex<'_>, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
-        let rows = self.home_rows();
+    /// "10 of 37 surahs", or "120 of 604 pages" for a set cut by pages.
+    fn tally_text(&self, cat: &Catalog) -> String {
+        let h = &self.state.hifz;
+        let t = h.tally(cat);
+        if h.by_surah(cat) {
+            format!("{} of {} surahs", t.parts, t.of)
+        } else {
+            let total: f32 = h.order(cat).iter().map(|p| p.size).sum();
+            format!("{} of {} pages", libm::roundf(t.pages) as u32, libm::roundf(total) as u32)
+        }
+    }
+
+    /// What a reward counts: surahs in a set of whole surahs, else parts.
+    fn unit(&self, cat: &Catalog, n: u16) -> &'static str {
+        match (self.state.hifz.by_surah(cat), n == 1) {
+            (true, true) => "surah",
+            (true, false) => "surahs",
+            (false, true) => "part",
+            (false, false) => "parts",
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_home(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+        let rows = self.home_rows(cat);
         let h = &self.state.hifz;
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Memorize");
@@ -909,33 +1112,29 @@ impl App {
                     let v = h.lesson.map(|l| format!("{}, {}", Self::surah_name(idx, l.surah), ayah_range(l.from, l.to))).unwrap_or_default();
                     ui.preference_row(r, "New lesson", &v);
                 }
-                HomeRow::Review(s) => {
-                    let label = if h.entry(s).level <= crate::hifz::RECENT_LEVEL { "Review (recent)" } else { "Review" };
-                    ui.preference_row(r, label, &format!("{}, {}", Self::surah_name(idx, s), ayat(ayah_count(s))));
+                HomeRow::Review(k) => {
+                    let recent = h.record(k).is_some_and(|e| e.level <= crate::hifz::RECENT_LEVEL);
+                    let ayat_n = cat.find(k).map_or(0, |p| p.ayat());
+                    ui.preference_row(r, if recent { "Review (recent)" } else { "Review" }, &format!("{}, {}", Self::key_name(idx, cat, k), ayat(ayat_n)));
                 }
                 HomeRow::Done => {
                     let v = if self.today().is_some() { "All done for today. Masha'Allah!" } else { "Set the clock to plan the days" };
                     ui.preference_row(r, "Today", v);
                 }
-                HomeRow::Map => {
-                    let (n, _) = h.memorized();
-                    ui.preference_row(r, "My mountain", &format!("{n} of {} surahs memorized", h.surah_count()));
-                }
-                HomeRow::Surahs => ui.preference_row(r, "My surahs", "practise, listen, stamp"),
+                HomeRow::Map => ui.preference_row(r, "My mountain", &format!("{} memorized", self.tally_text(cat))),
+                HomeRow::Surahs => ui.preference_row(r, if h.by_surah(cat) { "My surahs" } else { "My pages" }, "practise, listen, stamp"),
                 HomeRow::SetLesson => {
-                    let v = match h.lesson {
-                        Some(_) => String::from("change or clear it"),
-                        None => match h.next_new() {
-                            Some(s) => format!("next: {}", Self::surah_name(idx, s)),
-                            None => String::from("the whole set is learned"),
-                        },
+                    let v = match (h.lesson, h.next_new(cat)) {
+                        (Some(_), _) => String::from("change or clear it"),
+                        (None, Some(p)) => format!("next: {}", Self::part_name(idx, p)),
+                        (None, None) => String::from("the whole set is learned"),
                     };
                     ui.preference_row(r, "Lesson from class", &v);
                 }
                 HomeRow::Goal => {
                     let v = match (h.goal, self.today()) {
                         (Some((_, end)), Some(t)) => format!("finish by {}", short_date(end, t)),
-                        _ => String::from("not set"),
+                        _ => String::from(set_name(h)),
                     };
                     ui.preference_row(r, "Goal & pace", &v);
                 }
@@ -947,8 +1146,8 @@ impl App {
             let days = h.week(t).iter().filter(|&&d| d).count();
             notes.push(format!("This week: {days} of {} days.", h.week_target));
         }
-        if let Some((r, left)) = h.next_reward() {
-            notes.push(format!("{} more {} to: {}", left, if left == 1 { "surah" } else { "surahs" }, r.text));
+        if let Some((r, left)) = h.next_reward(cat) {
+            notes.push(format!("{} more {} to: {}", left, self.unit(cat, left), r.text));
         }
         let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
         ui.notes(n, &refs);
@@ -968,42 +1167,53 @@ impl App {
         }
     }
 
-    fn render_surahs(&self, idx: &PackIndex<'_>, cursor: u16, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+    #[allow(clippy::too_many_arguments)]
+    fn render_surahs(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u16, juz: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
-        let order: Vec<u8> = h.order().collect();
+        let parts = self.list_parts(cat, juz);
         let today = self.today();
         let mut ui = Ui::new(self, fonts, canvas, cache);
-        ui.title("My surahs");
+        let title = match (juz, h.by_surah(cat)) {
+            (0, true) => String::from("My surahs"),
+            (0, false) => String::from("My pages"),
+            (j, _) => format!("Juz {j}"),
+        };
+        ui.title(&title);
         let rows = self.rows();
-        let n = order.len() as u16;
-        let first = cursor - cursor % rows;
+        let n = parts.len() as u16;
+        let first = cursor - cursor % rows.max(1);
         for r in 0..rows {
             let i = first + r;
             if i >= n {
                 break;
             }
-            let s = order[i as usize];
-            let e = h.entry(s);
+            let p = parts[i as usize];
+            let e = h.entry_of(&p);
             ui.row(r, i == cursor);
-            let status = stage_text(&e, today, h.lesson.map(|l| l.surah) == Some(s));
-            ui.hifz_surah_row(r, idx, s, &format!("{s}. {}", Self::surah_name(idx, s)), &status, e.shade(today));
+            let lesson = h.lesson.is_some_and(|l| l.surah == p.surah && l.to >= p.from && l.from <= p.to);
+            let label = if p.whole() { format!("{}. {}", p.surah, Self::surah_name(idx, p.surah)) } else { format!("{}, page {}", Self::part_name(idx, &p), p.page) };
+            ui.hifz_surah_row(r, idx, p.surah, &label, &stage_text(&e, today, lesson), e.shade(today));
         }
         ui.footer(first, n);
     }
 
-    fn render_item(&self, idx: &PackIndex<'_>, s: u8, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+    #[allow(clippy::too_many_arguments)]
+    fn render_item(&self, idx: &PackIndex<'_>, p: &Part, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
-        let e = h.entry(s);
+        let e = h.entry_of(p);
         let today = self.today();
-        let rows = self.item_rows(s);
+        let rows = self.item_rows(p);
         let mut ui = Ui::new(self, fonts, canvas, cache);
-        ui.title(&format!("{s}. {}", Self::surah_name(idx, s)));
+        let title = if p.whole() { format!("{}. {}", p.surah, Self::surah_name(idx, p.surah)) } else { Self::part_name(idx, p) };
+        ui.title(&title);
         for (i, (_, label)) in rows.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
         }
         let mut notes: Vec<String> = Vec::new();
-        notes.push(format!("{} ({}).", capitalized(&stage_text(&e, today, h.lesson.map(|l| l.surah) == Some(s))), ayat(ayah_count(s))));
+        let lesson = h.lesson.is_some_and(|l| l.surah == p.surah && l.to >= p.from && l.from <= p.to);
+        let place = if p.page > 0 { format!(", page {}, juz {}", p.page, p.juz) } else { String::new() };
+        notes.push(format!("{} ({}{place}).", capitalized(&stage_text(&e, today, lesson)), ayat(p.ayat())));
         if let (Some(last), Some(t)) = (e.last, today) {
             if e.stage.reviewed() {
                 let next = last + e.interval() - t;
@@ -1043,33 +1253,41 @@ impl App {
         ui.notes(5, &[first.as_str(), "Tap the left of a row for less, the right for more. The lesson comes first on Memorize until it is learned."]);
     }
 
-    fn render_goal(&self, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+    fn render_goal(&self, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
         let today = self.today();
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Goal & pace");
-        let (a, b) = (h.first, h.last);
-        let order = if h.downward { format!("from surah {b} back") } else { format!("from surah {a} on") };
         let finish = match (h.goal, today) {
             (Some((_, end)), Some(t)) => short_date(end, t),
             _ => String::from("no goal"),
         };
-        let values = [finish, ayat(h.budget), format!("{}", h.week_target), order, String::from(self.sleep_screen_label())];
+        let known = h.entries.iter().filter(|e| e.stage == Stage::Memorized).count();
+        let values = [
+            String::from(set_name(h)),
+            finish,
+            pages_text(h.budget),
+            format!("{}", h.week_target),
+            if known == 0 { String::from("add the juz you know") } else { format!("{known} parts memorized") },
+            String::from(self.sleep_screen_label()),
+        ];
         for (i, label) in GOAL_ROWS.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.preference_row(i as u16, label, values[i].as_str());
         }
         let mut notes: Vec<String> = Vec::new();
         if let Some(t) = today {
-            if let Some(g) = h.goal_status(t) {
-                notes.push(format!("{} of {} ayat memorized.", g.done, g.total));
+            if let Some(g) = h.goal_status(cat, t) {
+                notes.push(format!("{} memorized.", self.tally_text(cat)));
                 if g.days_left > 0 {
-                    notes.push(format!("To finish on time: about {} ayat a week.", libm::ceilf(g.per_week) as u32));
+                    notes.push(format!("To finish on time: about {} a week.", pages_text(libm::ceilf(g.per_week * 4.0) as u16)));
                     let ahead = g.ahead();
-                    notes.push(match ahead {
-                        0 => String::from("Right on pace."),
-                        n if n > 0 => format!("{} ahead of the pace. Keep it up!", ayat(n as u16)),
-                        n => format!("{} behind the pace: a little more each day catches up.", ayat((-n) as u16)),
+                    notes.push(if ahead.abs() < 0.25 {
+                        String::from("Right on pace.")
+                    } else if ahead > 0.0 {
+                        format!("{} ahead of the pace. Keep it up!", pages_text(libm::roundf(ahead * 4.0) as u16))
+                    } else {
+                        format!("{} behind the pace: a little more each day catches up.", pages_text(libm::roundf(-ahead * 4.0) as u16))
                     });
                 }
             }
@@ -1077,6 +1295,61 @@ impl App {
         notes.push(String::from("Tap a row to change it."));
         let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
         ui.notes(GOAL_ROWS.len() as u16, &refs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_known(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u16, picked: u64, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+        let h = &self.state.hifz;
+        let rows = self.known_rows(cat);
+        // Pages of each row, and how many of them are memorized.
+        let of = |k: &Known, p: &Part| match *k {
+            Known::Surah(s) => p.surah == s,
+            Known::Juz(j) => p.juz == j,
+        };
+        let mut ui = Ui::new(self, fonts, canvas, cache);
+        ui.title("Already memorized");
+        let shown = self.rows();
+        let n = rows.len() as u16;
+        let first = cursor - cursor % shown.max(1);
+        for r in 0..shown {
+            let i = first + r;
+            if i > n {
+                break;
+            }
+            ui.row(r, i == cursor);
+            if i == n {
+                let k = picked.count_ones();
+                let what = match (rows.first(), k) {
+                    (Some(Known::Surah(_)), 1) => "surah",
+                    (Some(Known::Surah(_)), _) => "surahs",
+                    _ => "juz",
+                };
+                let label = if k == 0 { String::from("Tick what you know, then add it") } else { format!("Add {k} {what} to my reviews") };
+                ui.menu_row(r, &label, false);
+                continue;
+            }
+            let k = rows[i as usize];
+            let (mut size, mut done) = (0f32, 0f32);
+            for p in cat.parts.iter().filter(|p| of(&k, p)) {
+                size += p.size;
+                if h.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized) {
+                    done += p.size;
+                }
+            }
+            let status = if done >= size - 0.05 {
+                String::from("memorized")
+            } else if done > 0.05 {
+                format!("{} of {} pages", libm::roundf(done) as u32, libm::roundf(size).max(1.0) as u32)
+            } else {
+                String::new()
+            };
+            let label = match k {
+                Known::Surah(s) => format!("{s}. {}", Self::surah_name(idx, s)),
+                Known::Juz(j) => format!("Juz {j}"),
+            };
+            ui.check_row(r, &label, &status, picked & (1 << i) != 0);
+        }
+        ui.footer(first, n + 1);
     }
 
     fn render_grade(&self, idx: &PackIndex<'_>, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
@@ -1087,14 +1360,15 @@ impl App {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
         }
-        ui.notes(4, &["Be honest: a surah that needed help comes back sooner, which is how it sticks."]);
+        ui.notes(4, &["Be honest: a part that needed help comes back sooner, which is how it sticks."]);
     }
 
-    fn render_stamp(&self, idx: &PackIndex<'_>, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
-        let rows = self.stamp_rows();
+    #[allow(clippy::too_many_arguments)]
+    fn render_stamp(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+        let rows = self.stamp_rows(cat);
         let s = self.session.clone();
         let mut ui = Ui::new(self, fonts, canvas, cache);
-        ui.title(&s.as_ref().map(|s| Self::surah_name(idx, s.surah)).unwrap_or_default());
+        ui.title(&s.as_ref().map(|s| format!("{}, {}", Self::surah_name(idx, s.surah), ayah_range(s.from, s.to))).unwrap_or_default());
         for (i, (_, label)) in rows.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
@@ -1115,51 +1389,100 @@ impl App {
         ui.notes(rows.len() as u16, &refs);
     }
 
-    /// The mountain's stones: (surah, x, y, w, h), the first in learning
-    /// order at the bottom right, climbing in rows that turn at each end.
-    fn map_tiles(&self) -> Vec<(u8, i32, i32, i32, i32)> {
-        let c = self.ui_cfg();
-        let order: Vec<u8> = self.state.hifz.order().collect();
-        let n = order.len().max(1) as i32;
-        let cols = if c.width > c.height { 8 } else { 5 };
+    /// The mountain's stones in learning order: the set's parts, or its juz
+    /// when there are too many parts to draw.
+    fn stones(&self, cat: &Catalog) -> Vec<Stone> {
+        let order = self.state.hifz.order(cat);
+        if order.len() <= MAP_PARTS {
+            return order.into_iter().map(|p| Stone::Part(*p)).collect();
+        }
+        let mut juz: Vec<u8> = Vec::new();
+        for p in order {
+            if !juz.contains(&p.juz) {
+                juz.push(p.juz);
+            }
+        }
+        juz.into_iter().map(Stone::Juz).collect()
+    }
+
+    /// Where the stones go on a `w`×`h` area at (`x0`, `y0`): (stone, x, y,
+    /// w, h), the first in learning order at the bottom right, climbing in
+    /// rows that turn at each end.
+    fn stone_rects(stones: &[Stone], cols: i32, area: (i32, i32, i32, i32), gap: i32, aspect: f32) -> Vec<(Stone, i32, i32, i32, i32)> {
+        let (x0, y0, w, h) = area;
+        let n = stones.len().max(1) as i32;
         let rows = (n + cols - 1) / cols;
+        let cw = (w - gap * (cols - 1)) / cols;
+        let rh = ((h - gap * (rows - 1)) / rows.max(1)).min((cw as f32 * aspect) as i32).max(8);
+        let bottom = y0 + h;
+        stones
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                let i = i as i32;
+                let (row, k) = (i / cols, i % cols);
+                let col = if row % 2 == 0 { cols - 1 - k } else { k };
+                (s, x0 + col * (cw + gap), bottom - (row + 1) * rh - row * gap, cw, rh)
+            })
+            .collect()
+    }
+
+    /// The in-app mountain's layout.
+    fn map_layout(&self, cat: &Catalog) -> Vec<(Stone, i32, i32, i32, i32)> {
+        let c = self.ui_cfg();
+        let stones = self.stones(cat);
+        let wide = c.width > c.height;
+        let cols = match (stones.len(), wide) {
+            (n, false) if n <= 40 => 5,
+            (_, false) => 6,
+            (n, true) if n <= 40 => 8,
+            (_, true) => 10,
+        };
         let (left, right) = (c.margin_left as i32 + 8, (c.width - c.margin_right) as i32 - 8);
         let top = c.margin_top as i32 + (c.height as i32 / 8);
         let bottom = (c.height - c.margin_bottom) as i32 - (c.height as i32 / 14);
-        let cw = (right - left) / cols;
-        let rh = (bottom - top) / rows.max(1);
-        let gap = (cw / 10).max(4);
-        let mut out = Vec::new();
-        for (i, &s) in order.iter().enumerate() {
-            let i = i as i32;
-            let row = i / cols;
-            let k = i % cols;
-            // Rows run right to left, then left to right, as a path does.
-            let col = if row % 2 == 0 { cols - 1 - k } else { k };
-            let x = left + col * cw + gap / 2;
-            let y = bottom - (row + 1) * rh + gap / 2;
-            out.push((s, x, y, cw - gap, rh - gap));
-        }
-        out
+        let gap = ((right - left) / cols / 10).max(4);
+        Self::stone_rects(&stones, cols, (left, top, right - left, bottom - top), gap, 1.1)
     }
 
-    fn map_tile_at(&self, x: u16, y: u16) -> Option<u8> {
+    fn stone_at(&self, cat: &Catalog, x: u16, y: u16) -> Option<Stone> {
         let (x, y) = (x as i32, y as i32);
-        self.map_tiles().into_iter().find(|&(_, tx, ty, tw, th)| x >= tx && x < tx + tw && y >= ty && y < ty + th).map(|t| t.0)
+        self.map_layout(cat).into_iter().find(|&(_, tx, ty, tw, th)| x >= tx && x < tx + tw && y >= ty && y < ty + th).map(|t| t.0)
     }
 
-    fn render_map(&self, idx: &PackIndex<'_>, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+    /// A juz of the set as a stone: its pages memorized (a share of its
+    /// size), the stalest of them, whether any wait to be heard, and the
+    /// next part to learn is in it.
+    fn juz_state(&self, cat: &Catalog, j: u8, today: Option<crate::hifz::Day>) -> (f32, Option<Shade>, bool) {
+        let h = &self.state.hifz;
+        let (mut size, mut done, mut worst, mut ready) = (0f32, 0f32, None, false);
+        for p in cat.parts.iter().filter(|p| p.juz == j) {
+            size += p.size;
+            if let Some(e) = h.record(p.key()) {
+                match e.stage {
+                    Stage::Memorized => {
+                        done += p.size;
+                        worst = worst.max(e.shade(today));
+                    }
+                    Stage::Ready => ready = true,
+                    _ => {}
+                }
+            }
+        }
+        ((done / size.max(0.01)).min(1.0), worst, ready)
+    }
+
+    fn render_map(&self, idx: &PackIndex<'_>, cat: &Catalog, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let c = self.ui_cfg();
         let h = &self.state.hifz;
         let today = self.today();
-        let tiles = self.map_tiles();
+        let tiles = self.map_layout(cat);
         let (cx, w) = (c.width as i32 / 2, c.width as i32);
         let top = c.margin_top as i32 + 10;
         let big = (w / 16).clamp(18, 44) as f32;
         let small = (big * 0.55).max(12.0);
         centred(canvas, "Recite and rise", cx, top as f32, big, 255);
-        let (n, ayat_done) = h.memorized();
-        centred(canvas, &format!("{n} of {} surahs, {ayat_done} ayat", h.surah_count()), cx, top as f32 + big * 1.35, small, 200);
+        centred(canvas, &format!("{}, {} ayat", self.tally_text(cat), h.tally(cat).ayat), cx, top as f32 + big * 1.35, small, 200);
         // The path behind the stones, centre to centre.
         for pair in tiles.windows(2) {
             let (a, b) = (pair[0], pair[1]);
@@ -1172,53 +1495,40 @@ impl App {
                 canvas.fill_rect(ax - t / 2, by.min(ay), t, (ay - by).abs(), 120);
             }
         }
-        let next = h.next_new();
-        for &(s, x, y, tw, th) in &tiles {
-            let e = h.entry(s);
+        let next = h.next_new(cat).copied();
+        for &(stone, x, y, tw, th) in &tiles {
             let r = (tw.min(th) / 6).max(4);
             canvas.fill_rect(x, y, tw, th, 0);
             let band_h = th * 3 / 10;
-            match (e.stage, e.shade(today)) {
-                (Stage::Memorized | Stage::Ready, Some(shade)) => {
-                    let ink = match shade {
-                        Shade::Fresh => 255,
-                        Shade::Good => 170,
-                        Shade::Due => 70,
-                        Shade::Faded => 0,
-                    };
-                    if ink > 0 {
-                        canvas.fill_rect(x + 2, y + th - band_h, tw - 4, band_h - 2, ink);
-                    }
-                    let thick = if e.stage == Stage::Memorized { 3 } else { 2 };
-                    canvas.stroke_rounded_rect(x, y, tw, th, r, thick, 255);
-                    if e.stage == Stage::Ready {
-                        // Waiting for a listener: a hollow star.
-                        crate::vector::star8((x + tw - r - 6) as f32, (y + r + 6) as f32, (r as f32).clamp(5.0, 9.0), 0.0).fill(canvas, 170, crate::vector::Mode::Over);
-                    }
+            let here = match stone {
+                Stone::Part(p) => {
+                    let e = h.entry_of(&p);
+                    stone_body(canvas, (x, y, tw, th), r, band_h, e.stage, e.shade(today), e.learned.saturating_sub(p.from - 1) as f32 / p.ayat().max(1) as f32);
+                    let ink = if e.stage == Stage::New { 110 } else { 255 };
+                    let area_h = th - band_h - 4;
+                    let ns = (area_h as f32 * 0.24).clamp(10.0, 26.0);
+                    let name_h = area_h - ns as i32 - 8;
+                    draw_surah_glyph(idx, fonts, canvas, cache, p.surah, x + tw / 2, y + 4 + name_h / 2, tw - 12, name_h * 8 / 10, ink);
+                    let label = if p.whole() { format!("{}", p.surah) } else { format!("p {}", p.page) };
+                    centred(canvas, &label, x + tw / 2, (y + 4 + name_h) as f32, ns, ink);
+                    next.is_some_and(|n| n.key() == p.key())
                 }
-                (Stage::Learning, _) => {
-                    let part = e.learned as i32 * (tw - 4) / ayah_count(s).max(1) as i32;
-                    canvas.stroke_rect(x + 2, y + th - band_h, tw - 4, band_h - 2, 1, 170);
-                    canvas.fill_rect(x + 2, y + th - band_h, part, band_h - 2, 170);
-                    canvas.stroke_rounded_rect(x, y, tw, th, r, 2, 200);
+                Stone::Juz(j) => {
+                    let (share, worst, ready) = self.juz_state(cat, j, today);
+                    juz_body(canvas, (x, y, tw, th), r, band_h, share, worst, ready);
+                    let ink = if share > 0.0 || ready { 255 } else { 110 };
+                    let ns = ((th - band_h) as f32 * 0.32).clamp(10.0, 30.0);
+                    centred(canvas, &format!("Juz {j}"), x + tw / 2, y as f32 + (th - band_h) as f32 / 2.0 - ns / 2.0, ns, ink);
+                    next.is_some_and(|n| n.juz == j)
                 }
-                _ => canvas.stroke_rounded_rect(x, y, tw, th, r, 1, 110),
-            }
-            // The name in the upper part, the number under it, both above
-            // the band.
-            let name_ink = if e.stage == Stage::New { 110 } else { 255 };
-            let area_h = th - band_h - 4;
-            let ns = (area_h as f32 * 0.24).clamp(10.0, 26.0);
-            let name_h = area_h - ns as i32 - 8;
-            draw_surah_glyph(idx, fonts, canvas, cache, s, x + tw / 2, y + 4 + name_h / 2, tw - 12, name_h * 8 / 10, name_ink);
-            centred(canvas, &format!("{s}"), x + tw / 2, (y + 4 + name_h) as f32, ns, name_ink);
-            if Some(s) == next {
+            };
+            if here {
                 // You are here.
                 canvas.stroke_rounded_rect(x - 4, y - 4, tw + 8, th + 8, r + 3, 2, 255);
             }
         }
         let foot = (c.height - c.margin_bottom) as f32 - small * 1.6;
-        centred(canvas, "Tap a surah. Reviews keep the stones dark.", cx, foot, small, 160);
+        centred(canvas, "Tap a stone. Reviews keep them dark.", cx, foot, small, 160);
     }
 
     /// Memorize as the sleep screen, onto `canvas` (cleared first,
@@ -1226,6 +1536,7 @@ impl App {
     /// week and the next reward. Only the built-in UI type: nothing to load.
     pub(super) fn draw_sleep_hifz(&self, idx: &PackIndex<'_>, canvas: &mut Canvas) {
         canvas.clear();
+        let cat = Catalog::from_pack(idx);
         let c = self.cfg;
         let (x0, y0) = (c.inset_left as i32, c.inset_top as i32);
         let vw = canvas.width as i32 - x0 - c.inset_right as i32;
@@ -1251,12 +1562,12 @@ impl App {
         // Today.
         uifont::draw_text_px(canvas, "Today", left, y, px(22.0), 255);
         y += px(34.0);
-        let plan = h.plan(today);
+        let plan = h.plan(&cat, today);
         let mut lines: Vec<String> = Vec::new();
         if let Some(l) = plan.lesson {
             lines.push(format!("New lesson: {}, {}", Self::surah_name(idx, l.surah), ayah_range(l.from, l.to)));
         }
-        let reviews: Vec<String> = plan.reviews().map(|r| Self::surah_name(idx, r)).collect();
+        let reviews: Vec<String> = plan.reviews().map(|k| Self::key_name(idx, &cat, k)).collect();
         if !reviews.is_empty() {
             lines.push(format!("Review: {}", reviews.join(", ")));
         }
@@ -1272,59 +1583,65 @@ impl App {
             y += size * 0.35;
         }
         // The mountain, small: numbers in the stones.
-        let order: Vec<u8> = h.order().collect();
-        let cols = 8i32;
-        let rows = (order.len() as i32 + cols - 1) / cols;
+        let stones = self.stones(&cat);
+        let cols = if stones.len() <= 40 { 8 } else { 6 };
+        let rows = (stones.len() as i32 + cols - 1) / cols;
         let gap = px(5.0).max(2.0) as i32;
         let tw = ((room as i32) - gap * (cols - 1)) / cols;
-        let th = (tw as f32 * 0.78) as i32;
+        let th = (tw as f32 * if stones.len() <= 40 { 0.78 } else { 0.6 }) as i32;
         let bottom_room = px(150.0) as i32;
         let grid_h = rows * th + (rows - 1) * gap;
         // Centred between the plan and the lines under it.
         let free_top = y as i32 + px(10.0) as i32;
         let free_bottom = y0 + vh - m - bottom_room;
         let gy = (free_top + (free_bottom - free_top - grid_h).max(0) / 2).min(free_bottom - grid_h);
-        let next = h.next_new();
+        let next = h.next_new(&cat).copied();
         let ns = (th as f32 * 0.42).clamp(9.0, 30.0);
-        for (i, &su) in order.iter().enumerate() {
-            let i = i as i32;
-            let (row, k) = (i / cols, i % cols);
-            let col = if row % 2 == 0 { cols - 1 - k } else { k };
-            let x = left as i32 + col * (tw + gap);
-            let ty = gy + (rows - 1 - row) * (th + gap);
-            let e = h.entry(su);
+        for (stone, x, ty, w, th) in Self::stone_rects(&stones, cols, (left as i32, gy, room as i32, grid_h), gap, 10.0) {
             let r = (th / 5).max(2);
-            let (fill, text) = match (e.stage, e.shade(today)) {
-                (Stage::Memorized | Stage::Ready, Some(Shade::Fresh)) => (255, 0),
-                (Stage::Memorized | Stage::Ready, Some(Shade::Good)) => (170, 0),
-                // Light gray dithers on the X4's four tones: an outline.
-                (Stage::Memorized | Stage::Ready, Some(Shade::Due)) => (0, 255),
-                (Stage::Memorized | Stage::Ready, _) => (0, 255),
-                (Stage::Learning, _) => (0, 255),
-                _ => (0, 110),
+            let (label, here, fill, outline, text) = match stone {
+                Stone::Part(p) => {
+                    let e = h.entry_of(&p);
+                    let (fill, text) = sleep_fill(e.stage, e.shade(today));
+                    let label = if p.whole() { format!("{}", p.surah) } else { format!("{}", p.page) };
+                    (label, next.is_some_and(|n| n.key() == p.key()), fill, outline_for(e.stage, e.shade(today), th), text)
+                }
+                Stone::Juz(j) => {
+                    let (share, worst, ready) = self.juz_state(&cat, j, today);
+                    let stage = if share >= 0.999 {
+                        Stage::Memorized
+                    } else if share > 0.0 || ready {
+                        Stage::Learning
+                    } else {
+                        Stage::New
+                    };
+                    let (fill, text) = if stage == Stage::Memorized { sleep_fill(stage, worst) } else { (0, if stage == Stage::New { 110 } else { 255 }) };
+                    (format!("{j}"), next.is_some_and(|n| n.juz == j), fill, outline_for(stage, worst, th), text)
+                }
             };
             if fill > 0 {
-                crate::vector::Path::rect(x as f32, ty as f32, tw as f32, th as f32).fill(canvas, fill, crate::vector::Mode::Over);
+                crate::vector::Path::rect(x as f32, ty as f32, w as f32, th as f32).fill(canvas, fill, crate::vector::Mode::Over);
             }
-            let outline = match (e.stage, e.shade(today)) {
-                (Stage::New, _) => (1, 110),
-                (Stage::Learning, _) => (2, 200),
-                (_, Some(Shade::Due)) => ((th / 9).max(3), 255),
-                _ => (2, 255),
-            };
-            canvas.stroke_rounded_rect(x, ty, tw, th, r, outline.0, outline.1);
-            if e.stage == Stage::Learning {
-                let part = e.learned as i32 * (tw - 4) / ayah_count(su).max(1) as i32;
-                canvas.fill_rect(x + 2, ty + th - th / 5 - 1, part, th / 5, 170);
+            canvas.stroke_rounded_rect(x, ty, w, th, r, outline.0, outline.1);
+            if let Stone::Juz(j) = stone {
+                let (share, _, _) = self.juz_state(&cat, j, today);
+                if share > 0.0 && share < 0.999 {
+                    canvas.fill_rect(x + 2, ty + th - th / 5 - 1, ((w - 4) as f32 * share) as i32, th / 5, 170);
+                }
+            } else if let Stone::Part(p) = stone {
+                let e = h.entry_of(&p);
+                if e.stage == Stage::Learning {
+                    let part = e.learned.saturating_sub(p.from - 1) as i32 * (w - 4) / p.ayat().max(1) as i32;
+                    canvas.fill_rect(x + 2, ty + th - th / 5 - 1, part, th / 5, 170);
+                }
             }
-            centred(canvas, &format!("{su}"), x + tw / 2, ty as f32 + (th as f32 - ns) / 2.0 - 1.0, ns, text);
-            if Some(su) == next {
-                canvas.stroke_rounded_rect(x - 3, ty - 3, tw + 6, th + 6, r + 2, 2, 255);
+            centred(canvas, &label, x + w / 2, ty as f32 + (th as f32 - ns) / 2.0 - 1.0, ns, text);
+            if here {
+                canvas.stroke_rounded_rect(x - 3, ty - 3, w + 6, th + 6, r + 2, 2, 255);
             }
         }
         // The week, the count, the next reward.
         let mut y = (gy + grid_h) as f32 + px(26.0);
-        let (n, ayat_done) = h.memorized();
         if let Some(t) = today {
             let days = h.week(t).iter().filter(|&&d| d).count();
             let label = format!("This week: {days} of {} days", h.week_target);
@@ -1341,10 +1658,10 @@ impl App {
             }
             y += px(30.0);
         }
-        uifont::draw_text_px(canvas, &format!("{n} of {} surahs memorized, {ayat_done} ayat", h.surah_count()), left, y, px(17.0), 255);
+        uifont::draw_text_px(canvas, &format!("{} memorized", self.tally_text(&cat)), left, y, px(17.0), 255);
         y += px(30.0);
-        if let Some((r, left_n)) = h.next_reward() {
-            let text = format!("{} more {} to: {}", left_n, if left_n == 1 { "surah" } else { "surahs" }, r.text);
+        if let Some((r, left_n)) = h.next_reward(&cat) {
+            let text = format!("{} more {} to: {}", left_n, self.unit(&cat, left_n), r.text);
             for part in wrap(&text, px(17.0), room) {
                 uifont::draw_text_px(canvas, &part, left, y, px(17.0), 200);
                 y += px(25.0);
@@ -1352,14 +1669,14 @@ impl App {
         }
     }
 
-    fn render_celebrate(&self, idx: &PackIndex<'_>, s: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+    fn render_celebrate(&self, idx: &PackIndex<'_>, cat: &Catalog, p: &Part, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let c = self.ui_cfg();
         let h = &self.state.hifz;
         let (cx, w, hh) = (c.width as i32 / 2, c.width as i32, c.height as i32);
         let big = (w / 11).clamp(24, 72) as f32;
         let mid = (w / 22).clamp(14, 36) as f32;
         let small = (mid * 0.7).max(12.0);
-        // A frame of stars.
+        // A double frame.
         let m = c.margin_left as i32 + 10;
         canvas.stroke_rounded_rect(m, c.margin_top as i32 + 10, w - 2 * m, hh - c.margin_top as i32 - c.margin_bottom as i32 - 20, 18, 4, 255);
         canvas.stroke_rounded_rect(m + 10, c.margin_top as i32 + 20, w - 2 * m - 20, hh - c.margin_top as i32 - c.margin_bottom as i32 - 40, 12, 1, 255);
@@ -1370,21 +1687,22 @@ impl App {
         centred(canvas, &who, cx, y, mid, 200);
         y += mid * 1.8;
         let gh = hh / 7;
-        draw_surah_glyph(idx, fonts, canvas, cache, s, cx, y as i32 + gh / 2, w * 2 / 3, gh, 255);
+        draw_surah_glyph(idx, fonts, canvas, cache, p.surah, cx, y as i32 + gh / 2, w * 2 / 3, gh, 255);
         y += gh as f32 + mid * 0.8;
-        centred(canvas, &format!("Surah {} ({})", Self::surah_name(idx, s), ayat(ayah_count(s))), cx, y, mid, 255);
+        let what = if p.whole() { format!("Surah {} ({})", Self::surah_name(idx, p.surah), ayat(p.ayat())) } else { format!("{}, {}", Self::surah_name(idx, p.surah), ayah_range(p.from, p.to)) };
+        centred(canvas, &what, cx, y, mid, 255);
         y += mid * 2.0;
         if let Some(t) = self.today() {
             centred(canvas, &long_date(t), cx, y, small, 200);
             y += small * 1.8;
         }
-        let (n, _) = h.memorized();
-        centred(canvas, &format!("{n} of {} surahs", h.surah_count()), cx, y, mid, 255);
+        centred(canvas, &self.tally_text(cat), cx, y, mid, 255);
         y += mid * 1.8;
-        if let Some(r) = h.last_reward().filter(|r| r.at == n) {
+        let have = h.tally(cat).parts;
+        if let Some(r) = h.last_reward(cat).filter(|r| r.at == have) {
             centred(canvas, &format!("Reward earned: {}", r.text), cx, y, mid, 255);
             y += mid * 1.6;
-        } else if let Some((r, left)) = h.next_reward() {
+        } else if let Some((r, left)) = h.next_reward(cat) {
             centred(canvas, &format!("{} more to: {}", left, r.text), cx, y, small, 200);
             y += small * 1.6;
         }
@@ -1396,22 +1714,82 @@ impl App {
     }
 }
 
-/// What a row screen's event came to.
-enum Picked {
-    Row(u8),
-    Back,
-    Moved(Action),
+/// A part's stone: the band at its foot shaded by freshness (a learning
+/// part's band fills as it is learned), the outline by its stage.
+fn stone_body(canvas: &mut Canvas, rect: (i32, i32, i32, i32), r: i32, band_h: i32, stage: Stage, shade: Option<Shade>, learned: f32) {
+    let (x, y, tw, th) = rect;
+    match (stage, shade) {
+        (Stage::Memorized | Stage::Ready, Some(shade)) => {
+            let ink = match shade {
+                Shade::Fresh => 255,
+                Shade::Good => 170,
+                Shade::Due => 70,
+                Shade::Faded => 0,
+            };
+            if ink > 0 {
+                canvas.fill_rect(x + 2, y + th - band_h, tw - 4, band_h - 2, ink);
+            }
+            canvas.stroke_rounded_rect(x, y, tw, th, r, if stage == Stage::Memorized { 3 } else { 2 }, 255);
+            if stage == Stage::Ready {
+                // Waiting for a listener: a star.
+                crate::vector::star8((x + tw - r - 6) as f32, (y + r + 6) as f32, (r as f32).clamp(5.0, 9.0), 0.0).fill(canvas, 170, crate::vector::Mode::Over);
+            }
+        }
+        (Stage::Learning, _) => {
+            canvas.stroke_rect(x + 2, y + th - band_h, tw - 4, band_h - 2, 1, 170);
+            canvas.fill_rect(x + 2, y + th - band_h, ((tw - 4) as f32 * learned.clamp(0.0, 1.0)) as i32, band_h - 2, 170);
+            canvas.stroke_rounded_rect(x, y, tw, th, r, 2, 200);
+        }
+        _ => canvas.stroke_rounded_rect(x, y, tw, th, r, 1, 110),
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StampRow {
-    Stamp,
-    NotYet,
-    Discard,
+/// A juz's stone: the band fills with the share memorized, shaded by its
+/// stalest memorized part.
+fn juz_body(canvas: &mut Canvas, rect: (i32, i32, i32, i32), r: i32, band_h: i32, share: f32, worst: Option<Shade>, ready: bool) {
+    let (x, y, tw, th) = rect;
+    let ink = match worst {
+        Some(Shade::Fresh) | None => 255,
+        Some(Shade::Good) => 170,
+        Some(Shade::Due) => 70,
+        Some(Shade::Faded) => 40,
+    };
+    if share > 0.0 {
+        canvas.stroke_rect(x + 2, y + th - band_h, tw - 4, band_h - 2, 1, 170);
+        canvas.fill_rect(x + 2, y + th - band_h, ((tw - 4) as f32 * share) as i32, band_h - 2, ink);
+    }
+    let thick = if share >= 0.999 { 3 } else if share > 0.0 { 2 } else { 1 };
+    canvas.stroke_rounded_rect(x, y, tw, th, r, thick, if share > 0.0 { 255 } else { 110 });
+    if ready {
+        crate::vector::star8((x + tw - r - 6) as f32, (y + r + 6) as f32, (r as f32).clamp(5.0, 9.0), 0.0).fill(canvas, 170, crate::vector::Mode::Over);
+    }
+}
+
+/// The sleep screen's stone fill and number ink: black, dark gray, or none
+/// (light gray dithers on the X4's four tones, so a fading stone is an
+/// outline).
+fn sleep_fill(stage: Stage, shade: Option<Shade>) -> (u8, u8) {
+    match (stage, shade) {
+        (Stage::Memorized | Stage::Ready, Some(Shade::Fresh)) => (255, 0),
+        (Stage::Memorized | Stage::Ready, Some(Shade::Good)) => (170, 0),
+        (Stage::Memorized | Stage::Ready, _) => (0, 255),
+        (Stage::Learning, _) => (0, 255),
+        _ => (0, 110),
+    }
+}
+
+/// The sleep screen's stone outline: (thickness, ink).
+fn outline_for(stage: Stage, shade: Option<Shade>, th: i32) -> (i32, u8) {
+    match (stage, shade) {
+        (Stage::New, _) => (1, 110),
+        (Stage::Learning, _) => (2, 200),
+        (_, Some(Shade::Due)) => ((th / 9).max(3), 255),
+        _ => (2, 255),
+    }
 }
 
 impl Ui<'_> {
-    /// A surah of the set: its calligraphic name on the right, number and
+    /// A part of the set: its calligraphic name on the right, number and
     /// Latin name with its stage on the left, a swatch of its freshness.
     fn hifz_surah_row(&mut self, r: u16, idx: &PackIndex<'_>, s: u8, label: &str, status: &str, shade: Option<Shade>) {
         let (x, y, w, h) = self.row_rect(r);
@@ -1422,7 +1800,7 @@ impl Ui<'_> {
         match shade {
             Some(Shade::Fresh) => self.canvas.fill_rect(sx, sy, sw, sw, 255),
             Some(Shade::Good) => self.canvas.fill_rect(sx, sy, sw, sw, 170),
-            Some(Shade::Due) => self.canvas.fill_rect(sx, sy, sw, sw, 70),
+            Some(Shade::Due) => self.canvas.stroke_rect(sx, sy, sw, sw, 3, 255),
             Some(Shade::Faded) => self.canvas.stroke_rect(sx, sy, sw, sw, 1, 255),
             None => {}
         }
@@ -1439,6 +1817,23 @@ impl Ui<'_> {
         }
         let right = x + w - 12;
         draw_surah_glyph(idx, self.fonts, self.canvas, self.cache, s, right - name_w / 2, y + h / 2, name_w, (h as f32 * 0.7) as i32, 255);
+    }
+
+    /// A label, a status after it and a box on the right, ticked or not.
+    fn check_row(&mut self, r: u16, label: &str, status: &str, checked: bool) {
+        let (x, y, w, h) = self.row_rect(r);
+        let ty = y + h / 2 - (7 * UI_ZOOM as i32) / 2;
+        uifont::draw_text(self.canvas, label, x + 14, ty, UI_ZOOM, 255);
+        let small = UI_ZOOM - 1;
+        let lw = uifont::text_width(label, UI_ZOOM) as i32;
+        let bs = (h * 5 / 10).clamp(14, 30);
+        let (bx, by) = (x + w - 14 - bs, y + h / 2 - bs / 2);
+        let room = bx - (x + 14 + lw + 16) - 12;
+        uifont::draw_text(self.canvas, &uifont::fit(status, small, room), x + 14 + lw + 16, y + h / 2 - (7 * small as i32) / 2, small, 170);
+        self.canvas.stroke_rect(bx, by, bs, bs, 2, 255);
+        if checked {
+            self.canvas.fill_rect(bx + 4, by + 4, bs - 8, bs - 8, 255);
+        }
     }
 }
 
@@ -1465,8 +1860,30 @@ fn centred(canvas: &mut Canvas, text: &str, cx: i32, y: f32, size: f32, cov: u8)
     uifont::draw_text_px(canvas, text, cx as f32 - w / 2.0, y, size, cov);
 }
 
-fn ayat(n: u16) -> String {
-    if n == 1 { String::from("1 ayah") } else { format!("{n} ayat") }
+/// The set as Goal & pace names it.
+fn set_name(h: &Hifz) -> &'static str {
+    h.set_index().map_or("surahs chosen", |i| SETS[i].3)
+}
+
+/// `quarters` quarter pages: "half a page", "2 pages", "20 pages (a juz)".
+fn pages_text(quarters: u16) -> String {
+    let whole = quarters / 4;
+    let frac = match quarters % 4 {
+        0 => "",
+        1 => " 1/4",
+        2 => " 1/2",
+        _ => " 3/4",
+    };
+    match quarters {
+        0 => String::from("nothing"),
+        1 => String::from("a quarter page"),
+        2 => String::from("half a page"),
+        4 => String::from("1 page"),
+        80 => String::from("20 pages (a juz)"),
+        160 => String::from("40 pages (2 juz)"),
+        _ if whole == 0 => format!("{} page", frac.trim()),
+        _ => format!("{whole}{frac} pages"),
+    }
 }
 
 /// `text` broken into lines of at most `max_w` pixels at `size`.
@@ -1493,6 +1910,10 @@ fn ayah_range(from: u16, to: u16) -> String {
     if from == to { format!("ayah {from}") } else { format!("ayat {from}-{to}") }
 }
 
+fn ayat(n: u16) -> String {
+    if n == 1 { String::from("1 ayah") } else { format!("{n} ayat") }
+}
+
 fn slips(n: usize) -> String {
     match n {
         0 => String::from("no slips"),
@@ -1501,12 +1922,12 @@ fn slips(n: usize) -> String {
     }
 }
 
-/// Where a surah stands, in a few words.
-fn stage_text(e: &crate::hifz::Entry, today: Option<crate::hifz::Day>, lesson: bool) -> String {
+/// Where a part stands, in a few words.
+fn stage_text(e: &Entry, today: Option<crate::hifz::Day>, lesson: bool) -> String {
     match e.stage {
         Stage::New if lesson => String::from("the lesson"),
         Stage::New => String::from("not started"),
-        Stage::Learning => format!("learning: {} of {}", e.learned, ayah_count(e.surah)),
+        Stage::Learning => format!("learning: to ayah {} of {}", e.learned, e.to),
         Stage::Ready => String::from("ready to be heard"),
         Stage::Memorized => match (e.shade(today), today, e.last) {
             (Some(Shade::Due | Shade::Faded), _, _) => String::from("memorized, needs review"),
@@ -1565,35 +1986,51 @@ mod tests {
         SURAH_AYAHS[..(s - 1) as usize].iter().sum()
     }
 
-    /// Every surah's record, and Al-Fil's ayat: 1-3 on page 601, 4-5 on 602.
+    /// Every surah's record and every ayah's page, roughly as the Madinah
+    /// mushaf has them (Al-Fil's ayat 1-3 on page 601, 4-5 on 602).
     fn pack() -> quran_pack::PackBytes {
         let surahs = (1..=114u16)
             .map(|id| SurahRec { id, first_page: 600, last_page: 0, first_ayah: first_ayah(id as u8), ayah_count: SURAH_AYAHS[id as usize - 1], name_glyph: 0, bismillah_pre: false, name: format!("S{id}") })
             .collect();
-        let ayahs = (1..=5u16).map(|a| (first_ayah(105) + a - 1, AyahModel { surah: 105, ayah: a, page: if a <= 3 { 601 } else { 602 }, glyphs: Vec::new() })).collect();
+        let juz_amma = first_ayah(78);
+        let page = |g: u16| if g >= juz_amma { 582 + ((g - juz_amma) as u32 * 19 / 564) as u16 } else { 2 + (g as u32 * 580 / juz_amma as u32) as u16 };
+        let ayahs = (0..6236u16)
+            .map(|g| {
+                let (s, a) = quran_pack::ayah_number(g).unwrap();
+                let p = if s == 105 { if a <= 3 { 601 } else { 602 } } else { page(g) };
+                (g, AyahModel { surah: s as u8, ayah: a, page: p, glyphs: Vec::new() })
+            })
+            .collect();
         PackModel { surahs, ayahs, ..Default::default() }.serialize()
     }
 
     const DAY: i32 = 20_400;
 
     /// On page 50, the clock set, Al-Fil practised to the end yesterday.
-    fn app() -> App {
+    fn app(idx: &PackIndex<'_>) -> App {
         let mut a = App::new(Persisted { page: 50, ..Default::default() });
         a.caps.clock = true;
         a.now = Some(DAY as i64 * 86_400 + 43_200);
-        a.state.hifz.mark_ready(105, Some(DAY - 1));
+        let cat = Catalog::from_pack(idx);
+        a.state.hifz.mark_ready(cat.containing(105, 1).unwrap(), Some(DAY - 1));
         a
+    }
+
+    fn fil(idx: &PackIndex<'_>) -> Part {
+        *Catalog::from_pack(idx).containing(105, 1).unwrap()
     }
 
     #[test]
     fn reciting_from_memory_shows_ayah_by_ayah_and_grades_it() {
         let bytes = pack();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
-        let mut a = app();
+        let mut a = app(&idx);
+        let cat = Catalog::from_pack(&idx);
+        let fil = fil(&idx);
         // Due today: it is on the plan, and opens from Memorize.
-        assert!(a.home_rows().contains(&HomeRow::Review(105)));
-        a.screen = Screen::HifzItem { surah: 105, cursor: 0 };
-        assert_eq!(a.item_rows(105)[0].0, ItemRow::Recite);
+        assert!(a.home_rows(&cat).contains(&HomeRow::Review(fil.key())));
+        a.screen = Screen::HifzItem { surah: 105, from: 1, cursor: 0 };
+        assert_eq!(a.item_rows(&fil)[0].0, ItemRow::Recite);
         a.handle(Event::Select, &idx);
         assert_eq!((a.screen.clone(), a.page()), (Screen::Reading, 601));
         assert_eq!(a.session.as_ref().map(|s| (s.kind, s.shown)), Some((SessionKind::Hidden, 0)));
@@ -1618,33 +2055,34 @@ mod tests {
         a.handle(Event::Tap { x: 240, y: 400 }, &idx);
         assert_eq!(a.screen, Screen::HifzGrade { cursor: 0 });
         assert_eq!(a.handle(Event::Select, &idx), Action::Save);
-        let e = a.state.hifz.entry(105);
+        let e = a.state.hifz.entry_of(&fil);
         assert_eq!((e.level, e.last), (1, Some(DAY)));
         assert!(a.session.is_none());
         assert_eq!((a.screen.clone(), a.page()), (Screen::Hifz { cursor: 0 }, 50));
-        assert!(!a.home_rows().contains(&HomeRow::Review(105)));
+        assert!(!a.home_rows(&cat).contains(&HomeRow::Review(fil.key())));
     }
 
     #[test]
     fn stopping_before_anything_shown_counts_nothing() {
         let bytes = pack();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
-        let mut a = app();
-        a.screen = Screen::HifzItem { surah: 105, cursor: 0 };
+        let mut a = app(&idx);
+        a.screen = Screen::HifzItem { surah: 105, from: 1, cursor: 0 };
         a.handle(Event::Select, &idx);
         // The band at the top ends it.
         a.handle(Event::Tap { x: 240, y: 4 }, &idx);
-        assert_eq!((a.screen.clone(), a.page()), (Screen::HifzItem { surah: 105, cursor: 0 }, 50));
-        assert_eq!(a.state.hifz.entry(105).level, 0);
+        assert_eq!((a.screen.clone(), a.page()), (Screen::HifzItem { surah: 105, from: 1, cursor: 0 }, 50));
+        assert_eq!(a.state.hifz.entry_of(&fil(&idx)).level, 0);
     }
 
     #[test]
-    fn a_listener_marks_words_and_stamps_the_surah() {
+    fn a_listener_marks_words_and_stamps_the_part() {
         let bytes = pack();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
-        let mut a = app();
-        let listen = a.item_rows(105).iter().position(|r| r.0 == ItemRow::Listen).unwrap() as u8;
-        a.screen = Screen::HifzItem { surah: 105, cursor: listen };
+        let mut a = app(&idx);
+        let fil = fil(&idx);
+        let listen = a.item_rows(&fil).iter().position(|r| r.0 == ItemRow::Listen).unwrap() as u8;
+        a.screen = Screen::HifzItem { surah: 105, from: 1, cursor: listen };
         a.handle(Event::Select, &idx);
         assert!(a.wants_words());
         let word = Event::Word { ayah: first_ayah(105) + 1, word: 2 };
@@ -1659,10 +2097,11 @@ mod tests {
         assert_eq!(a.session.as_ref().unwrap().marks, vec![WordRef { ayah: 2, word: 2 }]);
         a.handle(Event::Tap { x: 240, y: 4 }, &idx);
         assert_eq!(a.screen, Screen::HifzStamp { cursor: 0 });
-        assert_eq!(a.stamp_rows()[0].0, StampRow::Stamp);
+        let cat = Catalog::from_pack(&idx);
+        assert_eq!(a.stamp_rows(&cat)[0].0, StampRow::Stamp);
         a.handle(Event::Select, &idx);
-        assert_eq!((a.screen.clone(), a.page()), (Screen::HifzCelebrate { surah: 105 }, 50));
-        let e = a.state.hifz.entry(105);
+        assert_eq!((a.screen.clone(), a.page()), (Screen::HifzCelebrate { surah: 105, from: 1 }, 50));
+        let e = a.state.hifz.entry_of(&fil);
         assert_eq!((e.stage, e.stamped), (Stage::Memorized, Some(DAY)));
         assert_eq!(e.weak, vec![WordRef { ayah: 2, word: 2 }]);
         // Any input goes on to Memorize.
@@ -1674,25 +2113,24 @@ mod tests {
     fn the_lesson_is_set_from_its_screen() {
         let bytes = pack();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
-        let mut a = app();
+        let mut a = app(&idx);
+        let cat = Catalog::from_pack(&idx);
         a.screen = Screen::HifzLesson { surah: 104, from: 1, to: 3, cursor: 2 };
-        // To ayah: one more, then set.
         a.handle(Event::Next, &idx);
         assert_eq!(a.screen, Screen::HifzLesson { surah: 104, from: 1, to: 4, cursor: 2 });
         a.screen = Screen::HifzLesson { surah: 104, from: 1, to: 4, cursor: 3 };
         a.handle(Event::Select, &idx);
         assert_eq!(a.state.hifz.lesson.map(|l| (l.surah, l.from, l.to)), Some((104, 1, 4)));
-        assert_eq!(a.home_rows()[0], HomeRow::Lesson);
-        // Learned from a clean test: it becomes the surah's progress.
-        a.screen = Screen::HifzItem { surah: 104, cursor: 1 };
-        assert_eq!(a.item_rows(104)[1].0, ItemRow::TestLesson);
+        assert_eq!(a.home_rows(&cat)[0], HomeRow::Lesson);
+        let p = *cat.containing(104, 1).unwrap();
+        assert_eq!(a.item_rows(&p)[1].0, ItemRow::TestLesson);
     }
 
     #[test]
     fn memorize_is_on_the_menu() {
         let bytes = pack();
         let idx = PackIndex::parse(&bytes.idx).unwrap();
-        let mut a = app();
+        let mut a = app(&idx);
         a.screen = Screen::Menu { cursor: 0 };
         let row = a.menu().iter().position(|(id, _)| *id == MenuId::Hifz).unwrap() as u8;
         a.screen = Screen::Menu { cursor: row };
@@ -1700,5 +2138,87 @@ mod tests {
         assert_eq!(a.screen, Screen::Hifz { cursor: 0 });
         a.handle(Event::Back, &idx);
         assert_eq!(a.screen, Screen::Menu { cursor: row });
+    }
+
+    #[test]
+    fn known_surahs_are_ticked_and_added() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        let cat = Catalog::from_pack(&idx);
+        // Goal & pace → Already memorized: Juz Amma's surahs, An-Nas first.
+        a.screen = Screen::HifzGoal { cursor: 4 };
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::HifzKnown { cursor: 0, picked: 0 });
+        assert_eq!(a.known_rows(&cat)[..2], [Known::Surah(114), Known::Surah(113)]);
+        // Tick An-Nas, Al-Falaq and Al-Ikhlas, then add them.
+        for i in 0..3u16 {
+            let picked = match &a.screen {
+                Screen::HifzKnown { picked, .. } => *picked,
+                _ => panic!(),
+            };
+            a.screen = Screen::HifzKnown { cursor: i, picked };
+            a.handle(Event::Select, &idx);
+        }
+        a.screen = Screen::HifzKnown { cursor: 37, picked: 0b111 };
+        assert_eq!(a.handle(Event::Select, &idx), Action::Save);
+        assert_eq!(a.screen, Screen::HifzGoal { cursor: 4 });
+        assert_eq!(a.state.hifz.tally(&cat).parts, 3);
+        // Known from before: on the rotation, none of it due today.
+        let plan = a.state.hifz.plan(&cat, a.today());
+        assert!(plan.reviews().all(|k| k == fil(&idx).key()), "{:?}", plan);
+    }
+
+    #[test]
+    fn known_juz_are_ticked_for_a_big_set() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        let cat = Catalog::from_pack(&idx);
+        a.state.hifz.first = 1;
+        a.state.hifz.downward = false;
+        assert_eq!(a.known_rows(&cat).len(), 30);
+        // Juz 1 and 30.
+        a.screen = Screen::HifzKnown { cursor: 30, picked: (1 << 29) | 1 };
+        assert_eq!(a.handle(Event::Select, &idx), Action::Save);
+        let bq = cat.containing(2, 1).unwrap();
+        assert_eq!(a.state.hifz.entry_of(bq).stage, Stage::Memorized);
+        assert_eq!(a.state.hifz.entry_of(cat.containing(114, 1).unwrap()).stage, Stage::Memorized);
+        assert_eq!(a.state.hifz.entry_of(cat.containing(3, 100).unwrap()).stage, Stage::New);
+    }
+
+    #[test]
+    fn a_whole_quran_set_draws_juz_and_lists_pages() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        let cat = Catalog::from_pack(&idx);
+        // Goal & pace → Memorizing, round to "The Quran, from Al-Baqarah".
+        a.screen = Screen::HifzGoal { cursor: 0 };
+        for _ in 0..3 {
+            a.handle(Event::Select, &idx);
+        }
+        assert_eq!(set_name(&a.state.hifz), "The Quran, from Al-Baqarah");
+        let stones = a.stones(&cat);
+        assert_eq!((stones.len(), stones[0], stones[29]), (30, Stone::Juz(1), Stone::Juz(30)));
+        // The next to learn is Al-Fatiha, then Al-Baqarah's first page.
+        assert_eq!(a.state.hifz.next_new(&cat).map(|p| p.surah), Some(1));
+        assert_eq!(a.next_lesson(&cat).0, 1);
+        // A tap on Juz 1's stone lists its pages.
+        let (_, x, y, w, h) = a.map_layout(&cat)[0];
+        a.screen = Screen::HifzMap;
+        a.handle(Event::Tap { x: (x + w / 2) as u16, y: (y + h / 2) as u16 }, &idx);
+        assert!(matches!(a.screen, Screen::HifzSurahs { juz: 1, .. }), "{:?}", a.screen);
+        assert!(a.list_parts(&cat, 1).iter().any(|p| p.surah == 2 && !p.whole()));
+    }
+
+    #[test]
+    fn pages_read_well() {
+        assert_eq!(pages_text(2), "half a page");
+        assert_eq!(pages_text(4), "1 page");
+        assert_eq!(pages_text(6), "1 1/2 pages");
+        assert_eq!(pages_text(8), "2 pages");
+        assert_eq!(pages_text(80), "20 pages (a juz)");
+        assert_eq!(pages_text(3), "3/4 page");
     }
 }

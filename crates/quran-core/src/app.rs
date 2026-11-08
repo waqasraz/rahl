@@ -430,20 +430,27 @@ pub enum Screen {
     Hifz { cursor: u8 },
     /// The set as a mountain to climb, full screen.
     HifzMap,
-    /// The set as a list.
-    HifzSurahs { cursor: u16 },
-    /// One surah: practise it, have it heard, start over.
-    HifzItem { surah: u8, cursor: u8 },
+    /// The set's parts as a list; `juz` != 0: that juz's only (from the
+    /// mountain of a big set).
+    HifzSurahs { cursor: u16, juz: u8 },
+    /// One part (a short surah, or a page of a long one; by its surah and
+    /// first ayah): practise it, have it heard, start over.
+    HifzItem { surah: u8, from: u16, cursor: u8 },
     /// The lesson from class: ayat `from..=to` of `surah`.
     HifzLesson { surah: u8, from: u16, to: u16, cursor: u8 },
-    /// The goal, the review a day, days a week, the order, the sleep screen.
+    /// The set, the goal, the review a day, days a week, what is known
+    /// already, the sleep screen.
     HifzGoal { cursor: u8 },
+    /// What a learner knows from before, ticked (`picked`, a bit a row:
+    /// the set's surahs when it is all short surahs, else the 30 juz) and
+    /// then added to the reviews.
+    HifzKnown { cursor: u16, picked: u64 },
     /// After reciting from memory: how it went.
     HifzGrade { cursor: u8 },
     /// After listening: stamp it memorized, or not yet.
     HifzStamp { cursor: u8 },
-    /// A surah just stamped, full screen, until any input.
-    HifzCelebrate { surah: u8 },
+    /// A part just stamped, full screen, until any input.
+    HifzCelebrate { surah: u8, from: u16 },
 }
 
 /// The line magnified on the reading screen (double tap; see
@@ -1764,6 +1771,7 @@ impl App {
             | Screen::HifzItem { .. }
             | Screen::HifzLesson { .. }
             | Screen::HifzGoal { .. }
+            | Screen::HifzKnown { .. }
             | Screen::HifzGrade { .. }
             | Screen::HifzStamp { .. }
             | Screen::HifzCelebrate { .. } => {}
