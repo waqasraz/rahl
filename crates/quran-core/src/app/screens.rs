@@ -57,6 +57,8 @@ pub enum Confirm {
     KhatamHere,
     /// A new khatam from Al-Fatiha, the one in progress set aside.
     NewKhatam,
+    /// A surah's memorization record goes (Memorize, Start over).
+    HifzReset(u8),
 }
 
 /// Where a busy request came from, so its answer lands in the right place.
@@ -552,6 +554,7 @@ impl App {
                     Action::Save
                 }
                 Confirm::KhatamHere | Confirm::NewKhatam => self.confirm_khatam(action),
+                Confirm::HifzReset(s) => self.confirm_hifz_reset(s),
             },
         }
     }
@@ -1071,6 +1074,7 @@ impl App {
                     Confirm::Forget => "Forget",
                     Confirm::KhatamHere => "Continue",
                     Confirm::NewKhatam => "Start",
+                    Confirm::HifzReset(_) => "Start over",
                 };
                 for (r, l, fill) in [(no, "Cancel", false), (yes, label, true)] {
                     if fill {

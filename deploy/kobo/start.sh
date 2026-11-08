@@ -22,6 +22,8 @@ QUICK_S=300
 
 stock() {
 	/usr/local/Kobo/hindenburg &
+	# As firmware 4.x's rcS starts it (harmless on 3.19).
+	export LIBC_FATAL_STDERR_=1
 	exec /usr/local/Kobo/nickel -platform kobo -skipFontLoad
 }
 

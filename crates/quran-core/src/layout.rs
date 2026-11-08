@@ -170,6 +170,35 @@ impl LayoutConfig {
         }
     }
 
+    /// Full-page view for the Kobo Glo HD (1072×1448, 16 gray levels,
+    /// 300 ppi): the Mini's layout scaled by the width ratio (≈1.79), so
+    /// the page looks the same, only sharper.
+    pub const fn kobo_glohd() -> Self {
+        LayoutConfig {
+            width: 1072,
+            height: 1448,
+            margin_left: 25,
+            margin_right: 25,
+            margin_top: 18,
+            margin_bottom: 14,
+            header_h: 57,
+            footer_h: 46,
+            inset_top: 0,
+            inset_right: 0,
+            inset_bottom: 0,
+            inset_left: 0,
+            first_line: 0,
+            line_count: 15,
+            frame_px: 4,
+            header_fill: 0.78,
+            max_em_px: 134.0,
+            gap_frac: 0.14,
+            min_gap_em: 0.3,
+            marker: MarkerStyle::Ring,
+            chrome_ink: CHROME_INK,
+        }
+    }
+
     /// The same screen with the device turned on its side (`left`: turned
     /// counter-clockwise, its right edge up; otherwise clockwise): width and
     /// height swapped, the bezel insets turned with it, a slim header and
@@ -242,6 +271,9 @@ pub struct PlacedGlyph {
     pub ink: u8,
     /// First glyph of a word: where a magnified line may break into rows.
     pub word_start: bool,
+    /// The word's 1-based place in its ayah (the ayah-end marker is the
+    /// last word); 0 for headers, the basmalah's frame and other chrome.
+    pub word: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +378,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                             line: li,
                             ink: cfg.chrome_ink,
                             word_start: true,
+                            word: 0,
                         });
                         ((fx, fy, fw, fh), fw * HEADER_NAME_WIDTH, HEADER_NAME_FILL)
                     }
@@ -389,6 +422,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                         line: li,
                         ink: 255,
                         word_start: g.is_word_start(),
+                        word: 0,
                     });
                 }
             }
@@ -445,7 +479,7 @@ pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConf
                             continue;
                         }
                     }
-                    out.glyphs.push(PlacedGlyph { font_id: g.font_id, glyph_id: g.glyph_id, x, y, scale, ayah: g.ayah, line: li, ink: 255, word_start: g.is_word_start() });
+                    out.glyphs.push(PlacedGlyph { font_id: g.font_id, glyph_id: g.glyph_id, x, y, scale, ayah: g.ayah, line: li, ink: 255, word_start: g.is_word_start(), word: g.cluster });
                 }
             }
         }
@@ -532,6 +566,7 @@ fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec,
         line,
         ink,
         word_start: g.is_word_start(),
+        word: g.cluster,
     });
     // Size the number by the digits' common height (that of ١), so ٥ and ٠
     // are not blown up, and centre it on that height and its ink width.
@@ -553,7 +588,7 @@ fn ring_marker(out: &mut Vec<PlacedGlyph>, fonts: &dyn FontSource, g: &GlyphRec,
     let base = cy + (d_bot + d_top) / 2.0 * ds;
     let mut pen = 0.0f32;
     for &(gid, adv) in &digits {
-        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink: 255, word_start: false });
+        out.push(PlacedGlyph { font_id: FONT_ID_HAFS, glyph_id: gid.0, x: x0 + pen * ds, y: base, scale: ds, ayah: g.ayah, line, ink: 255, word_start: false, word: g.cluster });
         pen += adv;
     }
     true
@@ -573,6 +608,9 @@ impl PageLayout {
     /// is not loaded).
     pub fn draw_glyph_cached(&self, i: usize, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut crate::cache::GlyphCache) {
         let g = &self.glyphs[i];
+        if g.ink == 0 {
+            return;
+        }
         if let Some(face) = fonts.face(g.font_id) {
             cache.draw_ink(canvas, face, g.font_id, g.glyph_id, g.scale, g.x, g.y, g.ink);
         }

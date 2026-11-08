@@ -177,6 +177,11 @@ reach, say) waits six hours before the next try (`last_try` in
 - TLS is rustls with a pure-Rust crypto provider (no C toolchain for the
   ARM build); a clock that reads 2011 is floored at the build's date for
   certificate checks.
+- The Kobo update is `update-KoboRoot.tgz` from `build_koboroot.py`
+  (published as `KoboRoot.tgz`): the reader and its launcher only, never
+  an rcS. The Mini (firmware 3.19) and the Glo HD (4.38) share the update
+  but not their boot scripts, so an rcS in it would stop one of them from
+  booting; each gets its patched rcS once, from its install package.
 - Installing downloads the signed `KoboRoot.tgz` to `.kobo/` and exits
   with code 12; the launcher reboots and the stock boot script unpacks it
   (the same path as a USB install). An update found during sleep goes

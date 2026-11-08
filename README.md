@@ -161,6 +161,43 @@ Without the clock set it shows the khatam and the totals. `cargo run -p
 quran-sim --example progress_preview` renders its states for the X4 (also
 sideways) and the Kobo.
 
+## Memorize
+
+Menu → Memorize helps a learner keep up hifz (`quran_core::hifz`, the
+screens in `quran_core::app::hifz`). It follows a set of surahs, Juz Amma
+by default, learned from An-Nas back to An-Naba (Goal & pace → Learning
+order turns it round). Each day's work follows the madrasa's three parts:
+the new lesson from class (sabaq: Lesson from class sets the surah and
+ayat), the recent surahs (sabqi) and the older ones on a rotation (manzil),
+as many as the day's review budget holds, most overdue first. Reviews are
+spaced on a ladder of 1, 2, 4, 7, 14, 30 and 60 days: a clean recitation
+moves a surah up, a slip or two keeps it where it is, needing help sends
+it back down.
+
+- Practice runs on the page itself. Recite from memory hides the surah's
+  words (a line where each was, the ayah rings left as anchors, the rest
+  of the page faint); each tap shows the next ayah to check against and
+  the page follows the surah. With first words leaves each ayah's first
+  word as a prompt; Read it shows the part with everything else faint.
+  The band at the top ends it, then the learner says how it went.
+- Listen & stamp is for a parent or teacher: the full text, and a tap on
+  each word that slips boxes it. Done → stamp it memorized (or not yet).
+  Only a stamp makes a surah memorized; the learner's own "I know it" makes
+  it ready to be heard. Caught words are kept per surah as words to watch.
+- I prayed with it today keeps a surah fresh without moving it up.
+- The mountain shows the set as stones climbed from An-Nas, each in the
+  gray its freshness has: black just reviewed, then dark gray, then an
+  outline as it fades. Chosen as the sleep screen (Goal & pace, or Clock &
+  sleep) it shows today's plan, a small mountain, the week (days with work
+  against a target of days a week, so a missed day does not break
+  anything) and the next reward.
+- Rewards and the learner's name are lines in the state file for now
+  (`hifz_reward=5,Bike ride with Baba`, `hifz_name=Yusuf`).
+
+`cargo run -p quran-sim --example hifz_preview` renders the sleep screen
+for the X4, the Mini and the Glo HD; `--demo-screens` includes the
+Memorize screens.
+
 ## Simulator
 
 ```sh

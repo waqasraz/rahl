@@ -550,6 +550,7 @@ impl Reader {
         app.cfg.inset_left = cfg.get_u32("inset_left", app.cfg.inset_left).min(60);
         app.caps = Caps {
             frontlight: caps & CAP_FRONTLIGHT != 0,
+            warmth: caps & CAP_FRONTLIGHT != 0,
             reflow: caps & CAP_REFLOW != 0,
             sideways: true,
             wifi: caps & CAP_WIFI != 0,
@@ -1015,7 +1016,22 @@ impl Reader {
     }
 
     /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
+    /// A tap on a word while a listening session wants words becomes
+    /// [`Event::Word`]; any other event is returned as it is.
+    fn word_event(&mut self, ev: Event) -> Event {
+        let Event::Tap { x, y } = ev else { return ev };
+        if !self.app.wants_words() {
+            return ev;
+        }
+        let p = self.app.page();
+        self.ensure_page_font(p);
+        let Some(rec) = self.page_record() else { return ev };
+        let Ok(pd) = PageData::parse(&rec) else { return ev };
+        self.app.word_at(&pd, &self.fonts.faces(), x, y).unwrap_or(ev)
+    }
+
     fn handle(&mut self, ev: Event) -> Option<bool> {
+        let ev = self.word_event(ev);
         let (before, third) = (self.app.page(), self.app.state.settings.third);
         let from_menu = self.app.screen != Screen::Reading;
         let rec = self.zoom_record(Some(ev));
