@@ -761,6 +761,7 @@ pub fn diagnostics() -> Vec<String> {
 mod model_tests {
     use super::Model;
 
+    /// The model id is read from the end of `.kobo/version`.
     #[test]
     fn the_device_id_ends_the_version_file() {
         let glohd = "N437000000000,3.0.35+,4.38.23852,3.0.35+,3.0.35+,00000000-0000-0000-0000-000000000371\n";

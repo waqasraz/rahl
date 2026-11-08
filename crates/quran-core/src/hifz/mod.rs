@@ -738,6 +738,67 @@ impl Hifz {
         }
     }
 
+    /// Fit the records to `cat`'s parts. A record that is not one of its
+    /// parts (the first build kept a record per surah; a pack laid out on
+    /// other pages cuts the pages elsewhere) is spread over the parts it
+    /// covers, each taking what the record says of its own ayat:
+    ///
+    /// - a part the record covers whole takes its stage and review dates
+    ///   when it was memorized or ready (it was, all of it); while it was
+    ///   being learned, the part is ready once the record's learning
+    ///   reaches its end, else learning as far as it got;
+    /// - a part it covers only in part is learning that far, when the
+    ///   record reaches its first ayah (else it stays new, but for the
+    ///   first part of a surah begun and not yet learned into);
+    /// - a part that has a record of its own keeps it.
+    ///
+    /// Words to watch go with the ayah they are in. Returns true when
+    /// anything changed (the state should be saved).
+    pub fn fit(&mut self, cat: &Catalog) -> bool {
+        let stray: Vec<Entry> = self.entries.iter().filter(|e| cat.find(e.key).is_none_or(|p| p.to != e.to)).cloned().collect();
+        if stray.is_empty() {
+            return false;
+        }
+        self.entries.retain(|e| cat.find(e.key).is_some_and(|p| p.to == e.to));
+        for old in stray {
+            let (from, to) = (old.key.from, old.to);
+            for p in cat.of_surah(old.key.surah).filter(|p| p.to >= from && p.from <= to) {
+                if self.record(p.key()).is_some() {
+                    continue;
+                }
+                // How far the record reaches into the part: its learning,
+                // or the whole of it when it was learned in full.
+                let reached = if old.stage.reviewed() { to } else { old.learned };
+                let whole = from <= p.from && to >= p.to;
+                let mut e = Entry::new(p);
+                e.weak = old.weak.iter().copied().filter(|w| (p.from..=p.to).contains(&w.ayah)).collect();
+                if whole && old.stage.reviewed() {
+                    e.stage = old.stage;
+                    e.learned = p.to;
+                    e.level = old.level;
+                    e.last = old.last;
+                    e.stamped = old.stamped;
+                } else if from <= p.from && reached >= p.to {
+                    e.stage = Stage::Ready;
+                    e.learned = p.to;
+                    e.last = old.last;
+                } else if from <= p.from && reached >= p.from {
+                    e.stage = Stage::Learning;
+                    e.learned = reached;
+                } else if old.stage != Stage::New && p.from == from {
+                    // Begun, nothing learned yet: the first part is the one
+                    // being learned.
+                    e.stage = Stage::Learning;
+                } else {
+                    continue;
+                }
+                let i = self.entries.binary_search_by_key(&e.key, |x| x.key).unwrap_or_else(|i| i);
+                self.entries.insert(i, e);
+            }
+        }
+        true
+    }
+
     /// Forget `key`'s record (a mistake, or starting over), and the lesson
     /// when it is in that part: a lesson on another page of the same long
     /// surah stays.
@@ -1001,10 +1062,12 @@ mod tests {
         Catalog::build(|g| if g >= juz_amma { 582 + ((g - juz_amma) as u32 * 23 / 564) as u16 } else { 2 + (g as u32 * 580 / juz_amma as u32) as u16 })
     }
 
+    /// Surah `s`'s first part.
     fn part(c: &Catalog, s: u8) -> Part {
         *c.containing(s, 1).unwrap()
     }
 
+    /// A record read back from state-file lines.
     fn read(text: &str) -> Hifz {
         let mut h = Hifz::default();
         for line in text.lines() {
@@ -1015,6 +1078,7 @@ mod tests {
         h
     }
 
+    /// The ayah table, global indexes and juz bounds agree with the Quran.
     #[test]
     fn ayat_and_juz_add_up() {
         assert_eq!((1..=114).map(|s| ayah_count(s) as u32).sum::<u32>(), 6236);
@@ -1023,6 +1087,7 @@ mod tests {
         assert_eq!((juz_of(1, 1), juz_of(2, 141), juz_of(2, 142), juz_of(78, 1), juz_of(114, 6)), (1, 1, 2, 30, 30));
     }
 
+    /// Long surahs become pages, short ones stay whole, and the pages add up.
     #[test]
     fn long_surahs_are_cut_by_page_and_short_ones_kept_whole() {
         let c = cat();
@@ -1041,6 +1106,7 @@ mod tests {
         assert_eq!(Catalog::build(|_| 0).parts.len(), 114);
     }
 
+    /// Parts come in the set's order, long surahs' pages from their start.
     #[test]
     fn order_follows_the_set() {
         let c = cat();
@@ -1062,6 +1128,7 @@ mod tests {
         assert!(bq.windows(2).all(|w| w[0] < w[1]));
     }
 
+    /// Lessons learned to a part's end make it ready to be heard.
     #[test]
     fn a_lesson_learned_to_the_end_makes_the_part_ready() {
         let c = cat();
@@ -1079,6 +1146,7 @@ mod tests {
         assert_eq!(h.days, vec![D, D + 1]);
     }
 
+    /// A lesson across two pages finishes one and starts the next.
     #[test]
     fn a_lesson_over_a_page_boundary_learns_both_pages() {
         let c = cat();
@@ -1094,6 +1162,7 @@ mod tests {
         assert_eq!(h.next_new(&c).map(|p| p.key()), Some(p2.key()));
     }
 
+    /// Ready is not memorized: a listener's stamp is.
     #[test]
     fn only_a_stamp_makes_a_part_memorized() {
         let c = cat();
@@ -1109,6 +1178,7 @@ mod tests {
         assert_eq!((h.tally(&c).parts, h.tally(&c).ayat), (1, 6));
     }
 
+    /// Good moves up, shaky stays, forgot goes down; a prayer refreshes without a step.
     #[test]
     fn grades_move_the_ladder() {
         let c = cat();
@@ -1136,6 +1206,7 @@ mod tests {
         assert_eq!(h.entry_of(&q).stage, Stage::New);
     }
 
+    /// Work with no clock keeps the last dated review, so the spacing holds.
     #[test]
     fn work_without_the_clock_keeps_the_last_review_date() {
         let c = cat();
@@ -1154,6 +1225,7 @@ mod tests {
         assert_eq!((e.interval(), e.shade(Some(D + 1)), e.due(D + 1)), (2, Some(Shade::Fresh), false));
     }
 
+    /// Starting a page over clears only a lesson in that page.
     #[test]
     fn starting_a_page_over_keeps_a_lesson_on_another_page() {
         let c = cat();
@@ -1170,6 +1242,7 @@ mod tests {
         assert!(h.lesson.is_none());
     }
 
+    /// A listener's slips grade the recitation.
     #[test]
     fn mistakes_grade_a_listening_session() {
         assert_eq!(Grade::from_mistakes(0), Grade::Good);
@@ -1185,6 +1258,7 @@ mod tests {
         assert_eq!((h.entry_of(&p).level, h.entry_of(&p).stage), (0, Stage::Memorized));
     }
 
+    /// Freshness falls through the four shades as the interval passes.
     #[test]
     fn a_part_left_alone_fades() {
         let mut e = Entry { key: PartKey { surah: 114, from: 1 }, to: 6, stage: Stage::Memorized, level: 3, last: Some(D), ..Entry::default() };
@@ -1199,6 +1273,7 @@ mod tests {
         assert_eq!(e.shade(Some(D)), None);
     }
 
+    /// Make surah `s` memorized on rung `level`, last reviewed `ago` days back.
     fn memorized(h: &mut Hifz, c: &Catalog, s: u8, level: u8, ago: i32) {
         let p = part(c, s);
         h.mark_ready(&p, None);
@@ -1208,6 +1283,7 @@ mod tests {
         e.last = Some(D - ago);
     }
 
+    /// The plan: the lesson, recent parts, then the most overdue within the pages a day.
     #[test]
     fn the_plan_puts_recent_parts_first_and_keeps_to_the_budget() {
         let c = cat();
@@ -1234,6 +1310,7 @@ mod tests {
         assert!(p.recent.is_empty() && p.old.is_empty() && p.lesson.is_some());
     }
 
+    /// A part longer than the day's budget still comes up.
     #[test]
     fn a_long_part_still_comes_up() {
         let c = cat();
@@ -1244,6 +1321,7 @@ mod tests {
         assert_eq!(h.plan(&c, Some(D)).old, vec![bq.key()]);
     }
 
+    /// Known juz come due a day's share at a time over their first interval.
     #[test]
     fn known_juz_come_due_spread_out() {
         let c = cat();
@@ -1275,6 +1353,7 @@ mod tests {
         assert_eq!(h.tally(&c).parts, 37);
     }
 
+    /// The week marks the days with work.
     #[test]
     fn the_week_shows_days_with_work() {
         let c = cat();
@@ -1288,6 +1367,7 @@ mod tests {
         assert!(h.days.iter().all(|&d| d > D));
     }
 
+    /// The goal compares pages memorized with an even pace.
     #[test]
     fn goal_status_measures_the_even_pace_in_pages() {
         let c = cat();
@@ -1304,6 +1384,7 @@ mod tests {
         assert!(Hifz::default().goal_status(&c, D).is_none());
     }
 
+    /// Rewards count memorized parts.
     #[test]
     fn rewards_count_memorized_parts() {
         let c = cat();
@@ -1316,6 +1397,7 @@ mod tests {
         assert_eq!(h.last_reward(&c).map(|r| r.text.as_str()), Some("Park"));
     }
 
+    /// What is written reads back the same; bad lines change nothing.
     #[test]
     fn state_lines_round_trip() {
         let c = cat();
@@ -1340,6 +1422,72 @@ mod tests {
         assert_eq!(d, Hifz::default());
     }
 
+    /// A first-build whole-surah record spreads over the surah's pages as far as it went.
+    #[test]
+    fn a_whole_surah_record_spreads_over_its_pages() {
+        let c = cat();
+        let mut h = Hifz { first: 1, last: 114, downward: false, ..Hifz::default() };
+        // The first build's records: Al-Baqarah memorized whole, with a word
+        // to watch in ayah 100; Al-Imran learned to ayah 20; Juz Amma's
+        // An-Nas already one part.
+        assert!(h.read_key("hifz_surah", &alloc::format!("2,memorized,286,4,{},{},100:2", D - 3, D - 30)));
+        assert!(h.read_key("hifz_surah", "3,learning,20,0,-,-,"));
+        assert!(h.read_key("hifz_surah", &alloc::format!("114,memorized,6,5,{},-,", D - 1)));
+        assert!(h.fit(&c));
+        let bq: Vec<&Part> = c.of_surah(2).collect();
+        for p in &bq {
+            let e = h.entry_of(p);
+            assert_eq!((e.stage, e.level, e.last, e.learned), (Stage::Memorized, 4, Some(D - 3), p.to), "page {}", p.page);
+        }
+        let with_word = c.containing(2, 100).unwrap();
+        assert_eq!(h.entry_of(with_word).weak, vec![WordRef { ayah: 100, word: 2 }]);
+        assert!(bq.iter().filter(|p| p.key() != with_word.key()).all(|p| h.entry_of(p).weak.is_empty()));
+        // Al-Imran: the pages learned in full are ready to be heard, the one
+        // learning stops at ayah 20, the rest are new.
+        let im: Vec<&Part> = c.of_surah(3).collect();
+        for p in &im {
+            let e = h.entry_of(p);
+            let want = if p.to <= 20 {
+                Stage::Ready
+            } else if p.from <= 20 {
+                Stage::Learning
+            } else {
+                Stage::New
+            };
+            assert_eq!(e.stage, want, "ayat {}-{}", p.from, p.to);
+            if want == Stage::Learning {
+                assert_eq!(e.learned, 20);
+            }
+        }
+        assert!(h.record(c.containing(3, 200).unwrap().key()).is_none());
+        // An-Nas was a part already; nothing left to fit.
+        assert_eq!(h.entry_of(&part(&c, 114)).level, 5);
+        assert!(!h.fit(&c));
+        // The fitted records are what the state file keeps.
+        let mut out = String::new();
+        h.write(&mut out);
+        assert_eq!(read(&out), h);
+    }
+
+    /// Fitting fills the parts a record covers.
+    #[test]
+    fn a_part_with_its_own_record_keeps_it() {
+        let c = cat();
+        let mut h = Hifz::default();
+        let p2 = *c.containing(2, 1).unwrap();
+        h.add_known(&[&p2], Some(D));
+        let own = h.entry_of(&p2);
+        assert!(h.read_key("hifz_surah", "2,ready,286,0,-,-,"));
+        // The surah record's key is the first page's: it replaced that
+        // page's own record when read, so here the first page takes it.
+        assert!(h.fit(&c));
+        assert_eq!(h.entry_of(&p2).stage, Stage::Ready);
+        assert_ne!(own.stage, Stage::Ready);
+        let p3 = *c.containing(2, p2.to + 1).unwrap();
+        assert_eq!(h.entry_of(&p3).stage, Stage::Ready);
+    }
+
+    /// The first build's state lines still read.
     #[test]
     fn the_first_builds_lines_still_read() {
         let h = read("hifz_set=78,114,down\nhifz_budget=40\nhifz_surah=114,memorized,6,5,20390,20380,1:2 3:1\nhifz_surah=105,ready,5,0,20398,-,\n");
@@ -1359,6 +1507,7 @@ mod real_pack {
 
     use super::*;
 
+    /// With the real pack: Juz Amma and Tabarak whole, Al-Baqarah its 48 pages.
     #[test]
     fn the_madinah_pages_cut_the_parts_as_students_learn_them() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../out/pack_all/pack.idx");
