@@ -2282,6 +2282,20 @@ mod tests {
         assert_eq!(a.handle(Event::Up, &idx), Action::None);
     }
 
+    /// The first event's save after a fit carries a magnified line moved by
+    /// that event too.
+    #[test]
+    fn the_fit_save_keeps_the_zoom() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = App::new(Persisted::from_text(&format!("page=50\nhifz_set=1,114,up\nhifz_surah=2,memorized,286,3,{},-,\n", DAY - 2)));
+        // A line magnified, not yet in the saved state.
+        a.zoom = Some(crate::app::Zoom { line: 4, forward: true });
+        assert_eq!(a.handle(Event::Up, &idx), Action::Save);
+        assert_eq!(a.state.zoom, a.zoom);
+        assert!(a.state.zoom.is_some());
+    }
+
     /// Review amounts read as people say them.
     #[test]
     fn pages_read_well() {

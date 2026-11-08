@@ -175,6 +175,10 @@ impl Part {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Catalog {
     pub parts: Vec<Part>,
+    /// Surah `s` has a page for every ayah (`paged[s - 1]`): its parts are
+    /// the pack's. A pack built for some pages only (the test pack) leaves
+    /// the other surahs whole and unpaged.
+    pub paged: Vec<bool>,
 }
 
 impl Catalog {
@@ -197,12 +201,16 @@ impl Catalog {
             }
         };
         let mut parts = Vec::new();
+        let mut paged = Vec::with_capacity(114);
         let mut g0 = 0u16;
         for s in 1..=114u8 {
             let n = ayah_count(s);
-            let first = pages[g0 as usize];
+            let known = (0..n).all(|a| pages[(g0 + a) as usize] > 0);
+            paged.push(known);
             let length: f32 = (1..=n).map(|a| share(g0 + a - 1)).sum();
-            let split = first > 0 && length > WHOLE_PAGES;
+            // Cut only where every page is known: a surah half in the pack
+            // would be cut at the pages it has and lumped after them.
+            let split = known && length > WHOLE_PAGES;
             let mut from = 1u16;
             for a in 1..=n {
                 let end = a == n || (split && pages[(g0 + a) as usize] != pages[(g0 + a - 1) as usize]);
@@ -214,7 +222,12 @@ impl Catalog {
             }
             g0 += n;
         }
-        Catalog { parts }
+        Catalog { parts, paged }
+    }
+
+    /// Surah `s`'s parts follow the pack's pages (it has them all).
+    pub fn is_paged(&self, s: u8) -> bool {
+        s.checked_sub(1).and_then(|i| self.paged.get(i as usize)).copied().unwrap_or(false)
     }
 
     /// The pack's pages cut the parts.
@@ -508,6 +521,7 @@ pub struct Hifz {
 }
 
 impl Default for Hifz {
+    /// Juz Amma from An-Nas, two pages of review a day, five days a week.
     fn default() -> Self {
         Hifz {
             first: JUZ_AMMA.0,
@@ -752,14 +766,17 @@ impl Hifz {
     ///   first part of a surah begun and not yet learned into);
     /// - a part that has a record of its own keeps it.
     ///
-    /// Words to watch go with the ayah they are in. Returns true when
-    /// anything changed (the state should be saved).
+    /// Words to watch go with the ayah they are in. A surah the pack has
+    /// not every page of is left as it is: its records wait for a pack that
+    /// can fit them. Returns true when anything changed (the state should
+    /// be saved).
     pub fn fit(&mut self, cat: &Catalog) -> bool {
-        let stray: Vec<Entry> = self.entries.iter().filter(|e| cat.find(e.key).is_none_or(|p| p.to != e.to)).cloned().collect();
+        let fits = |e: &Entry| cat.find(e.key).is_some_and(|p| p.to == e.to);
+        let stray: Vec<Entry> = self.entries.iter().filter(|e| cat.is_paged(e.key.surah) && !fits(e)).cloned().collect();
         if stray.is_empty() {
             return false;
         }
-        self.entries.retain(|e| cat.find(e.key).is_some_and(|p| p.to == e.to));
+        self.entries.retain(|e| !cat.is_paged(e.key.surah) || fits(e));
         for old in stray {
             let (from, to) = (old.key.from, old.to);
             for p in cat.of_surah(old.key.surah).filter(|p| p.to >= from && p.from <= to) {
@@ -1487,6 +1504,38 @@ mod tests {
         assert_eq!(h.entry_of(&p3).stage, Stage::Ready);
     }
 
+    /// Without the pages of a surah, its records are left as they are.
+    #[test]
+    fn records_wait_for_a_pack_with_their_pages() {
+        let c = cat();
+        let mut h = Hifz { first: 1, last: 114, downward: false, ..Hifz::default() };
+        let pages: Vec<Part> = c.of_surah(2).take(3).copied().collect();
+        h.add_known(&pages.iter().collect::<Vec<_>>(), Some(D));
+        assert!(h.read_key("hifz_surah", "3,memorized,200,2,-,-,"));
+        let before = h.clone();
+        // No page data at all: every surah whole, nothing fitted.
+        let none = Catalog::build(|_| 0);
+        assert!(!none.is_paged(2));
+        assert!(!h.fit(&none));
+        assert_eq!(h, before);
+        // A pack with Al-Fatiha and the first page of Al-Baqarah only (the
+        // test pack): Al-Baqarah is not paged, so its page records stay.
+        let first_page_end = pages[0].to;
+        let subset = Catalog::build(|g| match quran_pack::ayah_number(g) {
+            Some((1, _)) => 1,
+            Some((2, a)) if a <= first_page_end => 2,
+            _ => 0,
+        });
+        assert!(subset.is_paged(1) && !subset.is_paged(2) && !subset.is_paged(3));
+        assert_eq!(subset.of_surah(2).count(), 1, "an unpaged surah stays whole");
+        assert!(!h.fit(&subset));
+        assert_eq!(h, before);
+        // With the pages, Al-Imran's record is fitted and Al-Baqarah's kept.
+        assert!(h.fit(&c));
+        assert!(pages.iter().all(|p| h.entry_of(p).stage == Stage::Memorized));
+        assert!(c.of_surah(3).all(|p| h.entry_of(p).stage == Stage::Memorized));
+    }
+
     /// The first build's state lines still read.
     #[test]
     fn the_first_builds_lines_still_read() {
@@ -1514,6 +1563,7 @@ mod real_pack {
         let Ok(bytes) = std::fs::read(path) else { return };
         let idx = PackIndex::parse(&bytes).unwrap();
         let c = Catalog::from_pack(&idx);
+        assert!((1..=114).all(|s| c.is_paged(s)));
         // Every surah of Juz Amma and Juz Tabarak is whole.
         for s in 67..=114 {
             assert_eq!(c.of_surah(s).count(), 1, "surah {s}");

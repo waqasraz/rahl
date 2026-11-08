@@ -1705,6 +1705,10 @@ fn start_watchdog(cfg: &Config, log: &Log) {
     });
 }
 
+/// The kiosk reader: `--base DIR`, `probe` (panel and touch diagnostics),
+/// `message LINE...` (a launcher's note on the panel). Otherwise it opens
+/// the panel, touch and keys, the pack and the state, and runs the event
+/// loop: page turns and menus, sleep and the daily upkeep, USB.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut base = PathBuf::from(DEFAULT_BASE);
