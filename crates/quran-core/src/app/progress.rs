@@ -81,7 +81,8 @@ impl App {
     /// it is drawn with is built in. It needs no clock (without one it
     /// shows the khatam and the totals).
     pub fn sleep_progress(&self) -> bool {
-        self.state.settings.sleep_screen == SleepScreen::Progress && clock::assets::embedded().is_some()
+        // Memorize's face goes the same way: drawn once, never woken for.
+        matches!(self.state.settings.sleep_screen, SleepScreen::Progress | SleepScreen::Hifz) && clock::assets::embedded().is_some()
     }
 
     /// The sleep screen after the current one, for the rows that cycle
@@ -90,7 +91,8 @@ impl App {
         match self.state.settings.sleep_screen {
             SleepScreen::Hadith if self.caps.clock => SleepScreen::Clock,
             SleepScreen::Hadith | SleepScreen::Clock => SleepScreen::Progress,
-            SleepScreen::Progress => SleepScreen::Hadith,
+            SleepScreen::Progress => SleepScreen::Hifz,
+            SleepScreen::Hifz => SleepScreen::Hadith,
         }
     }
 
@@ -100,6 +102,7 @@ impl App {
             SleepScreen::Hadith => "hadith",
             SleepScreen::Clock => "clock",
             SleepScreen::Progress => "reading progress",
+            SleepScreen::Hifz => "memorize",
         }
     }
 
@@ -123,6 +126,10 @@ impl App {
     /// portrait, as the panel sleeps, so `canvas` is the portrait screen's
     /// size (`cfg`). False when the type to draw it with is missing.
     pub fn draw_sleep_progress(&self, idx: &PackIndex<'_>, canvas: &mut Canvas) -> bool {
+        if self.state.settings.sleep_screen == SleepScreen::Hifz {
+            self.draw_sleep_hifz(idx, canvas);
+            return true;
+        }
         let Some(a) = clock::assets::embedded() else { return false };
         canvas.clear();
         let c = self.cfg;
@@ -688,11 +695,16 @@ mod tests {
         let sleep = a.progress_rows().iter().position(|(id, _)| *id == ProgressRow::Sleep).unwrap() as u8;
         a.screen = Screen::Progress { cursor: sleep };
         let mut seen = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             a.handle_extra(Event::Select);
             seen.push(a.state.settings.sleep_screen);
         }
-        assert_eq!(seen, [SleepScreen::Clock, SleepScreen::Progress, SleepScreen::Hadith]);
+        assert_eq!(seen, [SleepScreen::Clock, SleepScreen::Progress, SleepScreen::Hifz, SleepScreen::Hadith]);
+        // Memorize's face is saved and drawn through the progress's path.
+        a.state.settings.sleep_screen = SleepScreen::Hifz;
+        assert!(a.sleep_progress());
+        assert_eq!(Persisted::from_text(&a.state.to_text()).settings.sleep_screen, SleepScreen::Hifz);
+        a.state.settings.sleep_screen = SleepScreen::Hadith;
         // Without an RTC the clock is skipped.
         a.caps.clock = false;
         a.handle_extra(Event::Select);

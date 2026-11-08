@@ -6,10 +6,14 @@
 
 Writes to --out (default out/kobo):
 
-  KoboRoot.tgz          update: the static `midad` binary, the launcher and a
+  KoboRoot.tgz          install: the static `midad` binary, the launcher and a
                         patched /etc/init.d/rcS that runs the launcher
                         instead of the stock reader. For a device already on
-                        firmware 3.19.5761.
+                        the firmware the rcS came from (--rcs).
+  update-KoboRoot.tgz   over-the-air update: the binary and the launcher
+                        only. Every Kobo model takes the same one, so it must
+                        never carry an rcS: each firmware has its own, and a
+                        Mini's on a Glo HD would stop it from booting.
   restore-KoboRoot.tgz  the stock rcS only (back to the stock reader).
   full/                 with --official: the whole official 3.19.5761 update
                         (its KoboRoot.tgz with Midād's files appended, plus
@@ -102,9 +106,11 @@ def main():
     with open(os.path.join(HERE, "start.sh"), "rb") as f:
         start = f.read().replace(b"\r\n", b"\n")
 
-    midad_entries = [
+    program_entries = [
         ("usr/local/midad/midad", binary, 0o755),
         ("usr/local/midad/start.sh", start, 0o755),
+    ]
+    midad_entries = program_entries + [
         ("etc/init.d/rcS", rcs_patched, 0o755),
         ("etc/init.d/rcS.stock", rcs_stock, 0o755),
     ]
@@ -112,9 +118,11 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     install = os.path.join(a.out, "KoboRoot.tgz")
     write_tgz(install, midad_entries)
+    update = os.path.join(a.out, "update-KoboRoot.tgz")
+    write_tgz(update, program_entries)
     restore = os.path.join(a.out, "restore-KoboRoot.tgz")
     write_tgz(restore, [("etc/init.d/rcS", rcs_stock, 0o755)])
-    for p in (install, restore):
+    for p in (install, update, restore):
         print(f"{p}: {os.path.getsize(p)} bytes, {list_files(p)}")
 
     if a.official:

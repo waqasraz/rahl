@@ -12,6 +12,11 @@ use std::time::Instant;
 use crate::watchdog::{self, Phase};
 
 const EV_SYN: u16 = 0;
+/// End of one report (a frame of events).
+const SYN_REPORT: u16 = 0;
+/// End of one contact inside a multi-touch protocol A report (the Glo HD's
+/// zForce panel sends one after each finger).
+const SYN_MT_REPORT: u16 = 2;
 const EV_KEY: u16 = 1;
 const EV_ABS: u16 = 3;
 const ABS_X: u16 = 0;
@@ -24,6 +29,14 @@ const ABS_MT_TRACKING_ID: u16 = 0x39;
 const ABS_MT_PRESSURE: u16 = 0x3a;
 const BTN_TOUCH: u16 = 0x14a;
 pub const KEY_POWER: u16 = 116;
+/// The sleep cover's hall sensor (Glo HD): 1 = closed, 0 = opened.
+pub const KEY_COVER: u16 = 59;
+
+/// A key event that asks to wake: the power button pressed, or the sleep
+/// cover opened.
+pub fn wakes(e: &RawEvent) -> bool {
+    e.kind == EV_KEY && ((e.code == KEY_POWER && e.value != 0) || (e.code == KEY_COVER && e.value == 0))
+}
 
 /// `struct input_event` on 32-bit ARM with a 32-bit `timeval`.
 const EVENT_SIZE: usize = 16;
@@ -168,6 +181,9 @@ pub struct Touch {
     /// Any EV_ABS seen since the last SYN_REPORT (an empty frame while
     /// down is a protocol-A lift-off).
     abs_in_frame: bool,
+    /// Contacts finished in this report (SYN_MT_REPORT): only the first
+    /// finger's position and state count.
+    contacts: u8,
     start: Option<(i32, i32, Instant)>,
     pub last_raw: (i32, i32),
     /// How long the finger was down for the last gesture (developer log).
@@ -193,6 +209,7 @@ impl Touch {
             down: false,
             saw_btn_touch: false,
             abs_in_frame: false,
+            contacts: 0,
             start: None,
             last_raw: (0, 0),
             last_hold_ms: 0,
@@ -232,28 +249,36 @@ impl Touch {
             if ev.kind == EV_ABS {
                 self.abs_in_frame = true;
             }
+            // A second finger's contact (protocol A) is ignored: its
+            // position would move the first finger's, its lift lift it.
+            let first = self.contacts == 0;
             match (ev.kind, ev.code) {
-                (EV_ABS, ABS_X) | (EV_ABS, ABS_MT_POSITION_X) => {
+                (EV_ABS, ABS_X) => {
                     self.raw_x = ev.value;
                     self.have_xy = true;
                 }
-                (EV_ABS, ABS_Y) | (EV_ABS, ABS_MT_POSITION_Y) => {
+                (EV_ABS, ABS_Y) => {
                     self.raw_y = ev.value;
                     self.have_xy = true;
                 }
-                (EV_ABS, ABS_PRESSURE) | (EV_ABS, ABS_MT_PRESSURE) | (EV_ABS, ABS_MT_TOUCH_MAJOR) if !self.saw_btn_touch => {
-                    if ev.value > 0 {
-                        self.down = true;
-                    } else {
-                        self.down = false;
-                    }
+                (EV_ABS, ABS_MT_POSITION_X) if first => {
+                    self.raw_x = ev.value;
+                    self.have_xy = true;
                 }
-                (EV_ABS, ABS_MT_TRACKING_ID) if !self.saw_btn_touch => self.down = ev.value >= 0,
+                (EV_ABS, ABS_MT_POSITION_Y) if first => {
+                    self.raw_y = ev.value;
+                    self.have_xy = true;
+                }
+                (EV_ABS, ABS_PRESSURE) if !self.saw_btn_touch => self.down = ev.value > 0,
+                (EV_ABS, ABS_MT_PRESSURE) | (EV_ABS, ABS_MT_TOUCH_MAJOR) if !self.saw_btn_touch && first => self.down = ev.value > 0,
+                (EV_ABS, ABS_MT_TRACKING_ID) if !self.saw_btn_touch && first => self.down = ev.value >= 0,
                 (EV_KEY, BTN_TOUCH) => {
                     self.saw_btn_touch = true;
                     self.down = ev.value != 0;
                 }
-                (EV_SYN, _) => {
+                (EV_SYN, SYN_MT_REPORT) => self.contacts = self.contacts.saturating_add(1),
+                (EV_SYN, SYN_REPORT) => {
+                    self.contacts = 0;
                     if self.down && !self.abs_in_frame && !self.saw_btn_touch {
                         self.down = false;
                     }
@@ -282,5 +307,74 @@ impl Touch {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(kind: u16, code: u16, value: i32) -> RawEvent {
+        RawEvent { kind, code, value }
+    }
+
+    /// One report of the Glo HD's zForce panel (protocol A, as its kernel
+    /// driver writes it): each finger then SYN_MT_REPORT, then the
+    /// single-touch summary and SYN_REPORT.
+    fn zforce(fingers: &[(i32, i32, i32, bool)]) -> Vec<RawEvent> {
+        let mut out = Vec::new();
+        for &(id, x, y, down) in fingers {
+            out.push(ev(EV_ABS, ABS_MT_TRACKING_ID, id));
+            out.push(ev(EV_ABS, ABS_MT_TOUCH_MAJOR, down as i32));
+            out.push(ev(EV_ABS, ABS_MT_POSITION_X, x));
+            out.push(ev(EV_ABS, ABS_MT_POSITION_Y, y));
+            out.push(ev(EV_SYN, SYN_MT_REPORT, 0));
+        }
+        let down = fingers.iter().any(|f| f.3);
+        out.push(ev(EV_ABS, ABS_PRESSURE, if down { 1024 } else { 0 }));
+        out.push(ev(EV_KEY, BTN_TOUCH, down as i32));
+        out.push(ev(EV_SYN, SYN_REPORT, 0));
+        out
+    }
+
+    fn glohd_touch() -> Touch {
+        // Portrait 1072×1448 from the panel's landscape axes: swap, mirror x.
+        let mut t = Touch::open("/dev/null", TouchMap::parse("swapxy,mirrorx"), 1072, 1448).unwrap();
+        t.range_x = None;
+        t.range_y = None;
+        t
+    }
+
+    #[test]
+    fn a_glohd_tap_lands_where_the_finger_was() {
+        let mut t = glohd_touch();
+        let mut out = Vec::new();
+        // Raw x runs along the long side, raw y across it.
+        t.process(&zforce(&[(1, 1000, 100, true)]), &mut out);
+        t.process(&zforce(&[(1, 1002, 101, false)]), &mut out);
+        assert_eq!(out, vec![Gesture::Tap { x: 1071 - 100, y: 1000 }]);
+    }
+
+    #[test]
+    fn a_second_finger_does_not_move_or_lift_the_first() {
+        let mut t = glohd_touch();
+        let mut out = Vec::new();
+        t.process(&zforce(&[(1, 700, 500, true)]), &mut out);
+        // A second finger far away, then lifted, while the first stays.
+        t.process(&zforce(&[(1, 702, 500, true), (2, 100, 1000, true)]), &mut out);
+        t.process(&zforce(&[(1, 703, 501, true), (2, 100, 1000, false)]), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        t.process(&zforce(&[(1, 704, 501, false)]), &mut out);
+        assert_eq!(out, vec![Gesture::Tap { x: 1071 - 500, y: 700 }]);
+    }
+
+    #[test]
+    fn a_long_drag_is_a_swipe() {
+        let mut t = glohd_touch();
+        let mut out = Vec::new();
+        t.process(&zforce(&[(1, 700, 900, true)]), &mut out);
+        t.process(&zforce(&[(1, 700, 300, false)]), &mut out);
+        // Raw y 900 → 300 is x 171 → 771: rightwards.
+        assert!(matches!(out[..], [Gesture::Swipe { dx }] if dx > 0), "{out:?}");
     }
 }

@@ -6,12 +6,14 @@
 //! The clock, Wi-Fi and update screens live in `screens`; work that needs
 //! the network goes to the platform as a [`Request`] (see `net`).
 
+mod hifz;
 mod keyboard;
 pub mod net;
 mod progress;
 mod reading;
 mod screens;
 
+pub use hifz::{Session, SessionKey, SessionKind};
 pub use keyboard::{Keyboard, Purpose as KeyboardPurpose};
 pub use net::{parse_networks, Network, Reply, Request, UpdateInfo, WifiConfig};
 pub use progress::MIN_READ_S;
@@ -33,6 +35,7 @@ use crate::fonts::FontSource;
 use crate::layout::{layout_page, LayoutConfig, LayoutError, SIDEWAYS_LINES};
 use crate::ornament::Frame;
 use crate::output::Ink;
+use crate::hifz::Hifz;
 use crate::progress::Progress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +83,9 @@ pub enum SleepScreen {
     /// Reading progress: the khatam, the pace, the last days (see
     /// [`crate::progress::face`]); drawn once, never woken for.
     Progress,
+    /// Memorize: today's plan, the week and the mountain; drawn once, like
+    /// the progress (and through the same frontend path).
+    Hifz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +200,8 @@ pub struct Persisted {
     pub places: Vec<u16>,
     /// The khatam, pages read by day, the streak.
     pub progress: Progress,
+    /// Memorization: surahs learned and reviewed, the lesson, the goal.
+    pub hifz: Hifz,
 }
 
 impl Default for Persisted {
@@ -206,6 +214,7 @@ impl Default for Persisted {
             zoom: None,
             places: Vec::new(),
             progress: Progress::default(),
+            hifz: Hifz::default(),
         }
     }
 }
@@ -234,7 +243,7 @@ impl Persisted {
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
         let _ = writeln!(out, "header_progress={}", match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" });
         let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
-        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress" });
+        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress", SleepScreen::Hifz => "memorize" });
         let _ = writeln!(out, "clock_24h={}", s.clock_24h as u8);
         let _ = writeln!(out, "arabic_digits={}", s.arabic_digits as u8);
         let _ = writeln!(out, "hijri_adjust={}", s.hijri_adjust);
@@ -253,6 +262,7 @@ impl Persisted {
         }
         let _ = writeln!(out);
         self.progress.write(&mut out);
+        self.hifz.write(&mut out);
         let t = &self.time;
         let _ = writeln!(out, "zone={}", t.zone);
         let _ = writeln!(out, "posix={}", t.posix);
@@ -298,6 +308,7 @@ impl Persisted {
                     p.settings.sleep_screen = match v {
                         "clock" => SleepScreen::Clock,
                         "progress" => SleepScreen::Progress,
+                        "memorize" => SleepScreen::Hifz,
                         _ => SleepScreen::Hadith,
                     }
                 }
@@ -329,7 +340,7 @@ impl Persisted {
                 "update_version" => p.time.update_version = String::from(v),
                 "update_notes" => p.time.update_notes = String::from(v),
                 _ => {
-                    p.progress.read_key(k, v);
+                    let _ = p.progress.read_key(k, v) || p.hifz.read_key(k, v);
                 }
             }
         }
@@ -361,6 +372,10 @@ pub enum Event {
     Swipe { dx: i16 },
     /// Vertical swipe; `forward` = the finger moved up (reveal what follows).
     Scroll { forward: bool },
+    /// A tap on a word of the page, while a listening session wants them
+    /// ([`App::wants_words`]): the frontend turns the tap into this with
+    /// [`App::word_at`]. `ayah` is the global ayah index, `word` 1-based.
+    Word { ayah: u16, word: u16 },
 }
 
 /// What the platform must do after an event.
@@ -411,6 +426,24 @@ pub enum Screen {
     /// Patches of the panel's two grays beside dither scales, to measure
     /// them (see [`crate::output::GrayLevels`]); until any input.
     GrayTest,
+    /// Memorize: today's plan and the ways in (see [`crate::hifz`]).
+    Hifz { cursor: u8 },
+    /// The set as a mountain to climb, full screen.
+    HifzMap,
+    /// The set as a list.
+    HifzSurahs { cursor: u16 },
+    /// One surah: practise it, have it heard, start over.
+    HifzItem { surah: u8, cursor: u8 },
+    /// The lesson from class: ayat `from..=to` of `surah`.
+    HifzLesson { surah: u8, from: u16, to: u16, cursor: u8 },
+    /// The goal, the review a day, days a week, the order, the sleep screen.
+    HifzGoal { cursor: u8 },
+    /// After reciting from memory: how it went.
+    HifzGrade { cursor: u8 },
+    /// After listening: stamp it memorized, or not yet.
+    HifzStamp { cursor: u8 },
+    /// A surah just stamped, full screen, until any input.
+    HifzCelebrate { surah: u8 },
 }
 
 /// The line magnified on the reading screen (double tap; see
@@ -445,6 +478,8 @@ pub struct FrameKey {
     /// The magnified line, if one is.
     pub zoom: Option<Zoom>,
     pub bookmarked: bool,
+    /// A memorization session's part, hidden words and marks.
+    pub hifz: Option<SessionKey>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -456,6 +491,7 @@ enum MenuId {
     Surah,
     Juz,
     Bookmarks,
+    Hifz,
     Progress,
     Settings,
     Clock,
@@ -464,11 +500,12 @@ enum MenuId {
     Zoom,
 }
 
-const MENU_ALL: [(MenuId, &str); 10] = [
+const MENU_ALL: [(MenuId, &str); 11] = [
     (MenuId::GoTo, "Go to page"),
     (MenuId::Surah, "Surah"),
     (MenuId::Juz, "Juz"),
     (MenuId::Bookmarks, "Bookmarks"),
+    (MenuId::Hifz, "Memorize"),
     (MenuId::Progress, "Reading progress"),
     (MenuId::Settings, "Settings"),
     (MenuId::Clock, "Clock & sleep"),
@@ -480,8 +517,10 @@ const MENU_ALL: [(MenuId, &str); 10] = [
 /// shown (a setting that does nothing is worse than no setting).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Caps {
-    /// Front light with brightness / warmth control.
+    /// Front light with brightness control.
     pub frontlight: bool,
+    /// The front light's colour can be warmed too (X4; not the Glo HD).
+    pub warmth: bool,
     /// Mode B (reflowed ayah runs) is rendered by this build.
     pub reflow: bool,
     /// The frontend can show a sideways screen (see [`Sideways`]).
@@ -503,7 +542,7 @@ pub struct Caps {
 impl Default for Caps {
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
-        Caps { frontlight: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
+        Caps { frontlight: true, warmth: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
     }
 }
 
@@ -580,6 +619,8 @@ pub struct App {
     /// The page on screen is counted as read already (a turn on at the
     /// last page, which stays).
     counted: bool,
+    /// A memorization session on the reading screen (see [`Session`]).
+    pub session: Option<Session>,
 }
 
 impl App {
@@ -607,6 +648,7 @@ impl App {
             card: 0,
             arrived: None,
             counted: false,
+            session: None,
         }
     }
 
@@ -714,7 +756,8 @@ impl App {
             .iter()
             .copied()
             .filter(|(id, _)| match id {
-                SettingId::FrontLight | SettingId::Warmth => self.caps.frontlight,
+                SettingId::FrontLight => self.caps.frontlight,
+                SettingId::Warmth => self.caps.frontlight && self.caps.warmth,
                 SettingId::Mode => self.caps.reflow,
                 SettingId::Sideways => self.caps.sideways,
                 // Full / half page does not apply to a sideways screen.
@@ -740,7 +783,7 @@ impl App {
     /// to one from another screen deserves a full refresh, as going back to
     /// the page does.
     pub fn full_view(&self) -> bool {
-        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest)
+        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest | Screen::HifzMap | Screen::HifzCelebrate { .. })
     }
 
     pub fn page(&self) -> u16 {
@@ -792,7 +835,19 @@ impl App {
         } else if matches!(self.screen, Screen::Goal { .. }) {
             // Every goal on one page, tall enough for two lines, and a note.
             progress::GOALS.len() as u16 + 1
-        } else if matches!(self.screen, Screen::Settings { .. } | Screen::ClockSettings { .. } | Screen::Network { .. } | Screen::Progress { .. }) {
+        } else if matches!(
+            self.screen,
+            Screen::Settings { .. }
+                | Screen::ClockSettings { .. }
+                | Screen::Network { .. }
+                | Screen::Progress { .. }
+                | Screen::Hifz { .. }
+                | Screen::HifzItem { .. }
+                | Screen::HifzLesson { .. }
+                | Screen::HifzGoal { .. }
+                | Screen::HifzGrade { .. }
+                | Screen::HifzStamp { .. }
+        ) {
             10
         } else {
             ROWS
@@ -866,6 +921,7 @@ impl App {
             header_progress: s.header_progress,
             zoom: self.zoom,
             bookmarked: self.is_bookmarked(),
+            hifz: self.session_key(),
         }
     }
 
@@ -983,7 +1039,7 @@ impl App {
     /// reading screen uses double taps, every other screen wants its taps
     /// at once.
     pub fn holds_taps(&self) -> bool {
-        self.screen == Screen::Reading && self.state.settings.mode == Mode::Mushaf
+        self.screen == Screen::Reading && self.state.settings.mode == Mode::Mushaf && self.session.is_none()
     }
 
     /// Lines of the page this screen shows: `first..end`.
@@ -1115,8 +1171,16 @@ impl App {
         if let Some(a) = self.handle_extra(ev) {
             return a;
         }
+        if let Some(a) = self.handle_hifz(ev, idx) {
+            return a;
+        }
         let screen = self.screen.clone();
         if screen == Screen::Reading {
+            if self.session.is_some() {
+                if let Some(a) = self.handle_session(ev, idx) {
+                    return a;
+                }
+            }
             if let Some(a) = self.handle_zoom(ev, page) {
                 return a;
             }
@@ -1401,6 +1465,7 @@ impl App {
                 self.screen = Screen::JuzList { cursor: cur - 1 };
             }
             MenuId::Bookmarks => self.screen = Screen::Bookmarks { cursor: 0 },
+            MenuId::Hifz => self.screen = Screen::Hifz { cursor: 0 },
             MenuId::Progress => self.screen = Screen::Progress { cursor: 0 },
             MenuId::Settings => self.screen = Screen::Settings { cursor: 0 },
             MenuId::Clock => self.screen = Screen::ClockSettings { cursor: 0 },
@@ -1527,7 +1592,7 @@ impl App {
     ) -> Result<(), LayoutError> {
         canvas.clear();
         cache.set_bold(self.state.settings.ink == Ink::Bold);
-        if self.render_extra(fonts, canvas, cache) {
+        if self.render_extra(fonts, canvas, cache) || self.render_hifz(idx, fonts, canvas, cache) {
             return Ok(());
         }
         match &self.screen {
@@ -1692,6 +1757,16 @@ impl App {
             | Screen::Confirm { .. }
             | Screen::ClockPreview
             | Screen::GrayTest => {}
+            // Drawn by render_hifz above.
+            Screen::Hifz { .. }
+            | Screen::HifzMap
+            | Screen::HifzSurahs { .. }
+            | Screen::HifzItem { .. }
+            | Screen::HifzLesson { .. }
+            | Screen::HifzGoal { .. }
+            | Screen::HifzGrade { .. }
+            | Screen::HifzStamp { .. }
+            | Screen::HifzCelebrate { .. } => {}
         }
         Ok(())
     }
@@ -2643,7 +2718,7 @@ mod tests {
             app.jump(p);
         }
         let room = app.rows() - app.menu_items().len() as u16;
-        assert!(room >= 2 && (room as usize) < app.places().len());
+        assert!(room >= 1 && (room as usize) < app.places().len(), "rows {} items {} places {}", app.rows(), app.menu_items().len(), app.places().len());
         assert_eq!(app.menu()[0].0, MenuId::Places);
         assert_eq!(app.card_rows(), 1);
     }
