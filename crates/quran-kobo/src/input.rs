@@ -314,6 +314,7 @@ impl Touch {
 mod tests {
     use super::*;
 
+    /// One input event.
     fn ev(kind: u16, code: u16, value: i32) -> RawEvent {
         RawEvent { kind, code, value }
     }
@@ -337,6 +338,7 @@ mod tests {
         out
     }
 
+    /// A touch decoder set up as on the Glo HD (portrait, swap and mirror).
     fn glohd_touch() -> Touch {
         // Portrait 1072×1448 from the panel's landscape axes: swap, mirror x.
         let mut t = Touch::open("/dev/null", TouchMap::parse("swapxy,mirrorx"), 1072, 1448).unwrap();
@@ -345,6 +347,7 @@ mod tests {
         t
     }
 
+    /// A tap lands where the finger was.
     #[test]
     fn a_glohd_tap_lands_where_the_finger_was() {
         let mut t = glohd_touch();
@@ -355,6 +358,7 @@ mod tests {
         assert_eq!(out, vec![Gesture::Tap { x: 1071 - 100, y: 1000 }]);
     }
 
+    /// A second finger neither moves nor lifts the first.
     #[test]
     fn a_second_finger_does_not_move_or_lift_the_first() {
         let mut t = glohd_touch();
@@ -368,6 +372,7 @@ mod tests {
         assert_eq!(out, vec![Gesture::Tap { x: 1071 - 500, y: 700 }]);
     }
 
+    /// A long drag across the panel is a swipe.
     #[test]
     fn a_long_drag_is_a_swipe() {
         let mut t = glohd_touch();

@@ -628,6 +628,9 @@ pub struct App {
     counted: bool,
     /// A memorization session on the reading screen (see [`Session`]).
     pub session: Option<Session>,
+    /// The memorization records have been fitted to the pack's parts
+    /// since the app began (see [`crate::hifz::Hifz::fit`]).
+    hifz_fitted: bool,
 }
 
 impl App {
@@ -656,6 +659,7 @@ impl App {
             arrived: None,
             counted: false,
             session: None,
+            hifz_fitted: false,
         }
     }
 
@@ -1160,7 +1164,19 @@ impl App {
     /// magnified line needs to find the next ayah line (without it, it
     /// steps through the page's lines one by one).
     pub fn handle_page(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
+        // Once a run, at the first event (the pack is there now): records
+        // that are not the pack's parts are spread over them.
+        let mut refit = false;
+        if !self.hifz_fitted {
+            self.hifz_fitted = true;
+            if !self.state.hifz.entries.is_empty() {
+                refit = self.state.hifz.fit(&crate::hifz::Catalog::from_pack(idx));
+            }
+        }
         let action = self.handle_page_inner(ev, idx, page);
+        if refit {
+            return Action::Save;
+        }
         // The zoomed line is saved like the page, so the reader wakes to it.
         if self.zoom != self.state.zoom {
             self.state.zoom = self.zoom;

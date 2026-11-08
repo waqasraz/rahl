@@ -2023,6 +2023,7 @@ mod tests {
     use alloc::vec;
     use quran_pack::{AyahModel, PackModel, SurahRec, SURAH_AYAHS};
 
+    /// Global index of surah `s`'s first ayah.
     fn first_ayah(s: u8) -> u16 {
         SURAH_AYAHS[..(s - 1) as usize].iter().sum()
     }
@@ -2057,10 +2058,12 @@ mod tests {
         a
     }
 
+    /// Al-Fil's part (all five ayat).
     fn fil(idx: &PackIndex<'_>) -> Part {
         *Catalog::from_pack(idx).containing(105, 1).unwrap()
     }
 
+    /// Recite from memory: each tap shows an ayah, the page follows, the grade moves the ladder and the reader goes back to their page.
     #[test]
     fn reciting_from_memory_shows_ayah_by_ayah_and_grades_it() {
         let bytes = pack();
@@ -2103,6 +2106,7 @@ mod tests {
         assert!(!a.home_rows(&cat).contains(&HomeRow::Review(fil.key())));
     }
 
+    /// Stopping a recitation before any ayah is shown records nothing.
     #[test]
     fn stopping_before_anything_shown_counts_nothing() {
         let bytes = pack();
@@ -2116,6 +2120,7 @@ mod tests {
         assert_eq!(a.state.hifz.entry_of(&fil(&idx)).level, 0);
     }
 
+    /// Listen & stamp: word taps mark and unmark slips, the stamp memorizes the part and keeps the slips.
     #[test]
     fn a_listener_marks_words_and_stamps_the_part() {
         let bytes = pack();
@@ -2150,6 +2155,7 @@ mod tests {
         assert_eq!(a.screen, Screen::Hifz { cursor: 0 });
     }
 
+    /// The lesson screen steps the ayat and sets the lesson, which then leads Memorize.
     #[test]
     fn the_lesson_is_set_from_its_screen() {
         let bytes = pack();
@@ -2167,6 +2173,7 @@ mod tests {
         assert_eq!(a.item_rows(&p)[1].0, ItemRow::TestLesson);
     }
 
+    /// Memorize opens from the menu and goes back to it.
     #[test]
     fn memorize_is_on_the_menu() {
         let bytes = pack();
@@ -2181,6 +2188,7 @@ mod tests {
         assert_eq!(a.screen, Screen::Menu { cursor: row });
     }
 
+    /// For Juz Amma, "Already memorized" ticks surahs and adds them, none due at once.
     #[test]
     fn known_surahs_are_ticked_and_added() {
         let bytes = pack();
@@ -2210,6 +2218,7 @@ mod tests {
         assert!(plan.reviews().all(|k| k == fil(&idx).key()), "{:?}", plan);
     }
 
+    /// For the whole Quran, "Already memorized" ticks juz and memorizes their parts.
     #[test]
     fn known_juz_are_ticked_for_a_big_set() {
         let bytes = pack();
@@ -2228,6 +2237,7 @@ mod tests {
         assert_eq!(a.state.hifz.entry_of(cat.containing(3, 100).unwrap()).stage, Stage::New);
     }
 
+    /// A whole-Quran set draws juz stones; a stone lists its pages.
     #[test]
     fn a_whole_quran_set_draws_juz_and_lists_pages() {
         let bytes = pack();
@@ -2253,6 +2263,26 @@ mod tests {
         assert!(a.list_parts(&cat, 1).iter().any(|p| p.surah == 2 && !p.whole()));
     }
 
+    /// A first-build record is fitted to the pages at the first event, once, and saved.
+    #[test]
+    fn old_surah_records_are_fitted_at_the_first_event() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        // A first-build state file with Al-Baqarah memorized as one record.
+        let mut a = App::new(Persisted::from_text(&format!("page=50\nhifz_set=1,114,up\nhifz_surah=2,memorized,286,3,{},-,\n", DAY - 2)));
+        assert_eq!(a.state.hifz.entries.len(), 1);
+        // The first event fits it to the pages and asks for a save.
+        assert_eq!(a.handle(Event::Up, &idx), Action::Save);
+        let pages: Vec<&Part> = cat.of_surah(2).collect();
+        assert!(pages.len() > 1);
+        assert_eq!(a.state.hifz.entries.len(), pages.len());
+        assert!(pages.iter().all(|p| a.state.hifz.entry_of(p).stage == Stage::Memorized));
+        // Once a run.
+        assert_eq!(a.handle(Event::Up, &idx), Action::None);
+    }
+
+    /// Review amounts read as people say them.
     #[test]
     fn pages_read_well() {
         assert_eq!(pages_text(2), "half a page");
