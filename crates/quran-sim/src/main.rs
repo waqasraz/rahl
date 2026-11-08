@@ -370,6 +370,8 @@ impl Sim {
         }
     }
 
+    /// Apply an event as a device would (keypad taps on Go to page, word
+    /// taps while listening); true when the screen must be drawn again.
     fn handle(&mut self, ev: Event) -> bool {
         // The page's fonts, for a listening session's word taps: events may
         // come before any render.

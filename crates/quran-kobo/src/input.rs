@@ -191,6 +191,8 @@ pub struct Touch {
 }
 
 impl Touch {
+    /// Open the touch panel at `path` for a `width`×`height` screen, reading
+    /// its axis ranges for `map`'s scaling.
     pub fn open(path: &str, map: TouchMap, width: usize, height: usize) -> io::Result<Self> {
         let _phase = watchdog::enter(Phase::Open, 0);
         let dev = Device::open(path)?;

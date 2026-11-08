@@ -688,6 +688,7 @@ mod tests {
         assert_eq!(a.menu()[cursor as usize].0, MenuId::Progress);
     }
 
+    /// The sleep screen row cycles hadith, clock, progress, Memorize; without an RTC the clock is skipped.
     #[test]
     fn the_sleep_screen_cycles_through_the_progress() {
         let mut a = app();

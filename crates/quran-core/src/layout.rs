@@ -337,6 +337,10 @@ fn page_em_px(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConfig) -
     Ok(by_width.min(by_height).min(cfg.max_em_px))
 }
 
+/// Place every glyph of `page` for `cfg`: header frames and surah names,
+/// the basmalah, and the ayah lines justified (or centred) at the page's
+/// pixel size, ayah-end markers as rings unless the font's own are asked
+/// for. Fails when a font the page needs is missing.
 pub fn layout_page(page: &PageData<'_>, fonts: &dyn FontSource, cfg: &LayoutConfig) -> Result<PageLayout, LayoutError> {
     let em_px = page_em_px(page, fonts, cfg)?;
     let page_face = fonts.face(page.font_id()).ok_or(LayoutError::MissingFont(page.font_id()))?;

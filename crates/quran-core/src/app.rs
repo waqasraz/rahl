@@ -205,6 +205,7 @@ pub struct Persisted {
 }
 
 impl Default for Persisted {
+    /// A first start: page 1, no bookmarks, the default settings, nothing read or memorized.
     fn default() -> Self {
         Persisted {
             page: 1,
@@ -547,6 +548,7 @@ pub struct Caps {
 }
 
 impl Default for Caps {
+    /// The X4 Pro's: a front light with warmth, nothing else.
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
         Caps { frontlight: true, warmth: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
@@ -634,6 +636,8 @@ pub struct App {
 }
 
 impl App {
+    /// The reader on the saved `state`, on the reading screen; the khatam takes
+    /// the page it opens on as arrived at.
     pub fn new(state: Persisted) -> Self {
         let zoom = state.zoom;
         let mut state = state;
@@ -1174,17 +1178,20 @@ impl App {
             }
         }
         let action = self.handle_page_inner(ev, idx, page);
-        if refit {
-            return Action::Save;
-        }
         // The zoomed line is saved like the page, so the reader wakes to it.
         if self.zoom != self.state.zoom {
             self.state.zoom = self.zoom;
             return Action::Save;
         }
+        if refit {
+            return Action::Save;
+        }
         action
     }
 
+    /// [`handle_page`](Self::handle_page) without the zoom's save: the
+    /// screens with their own handlers first (settings, Memorize, a session on
+    /// the page, the magnifier), then the reading screen, the menu and the lists.
     fn handle_page_inner(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
         // Only the reading screen knows double taps.
         let ev = match ev {
@@ -2679,6 +2686,7 @@ mod tests {
         }
     }
 
+    /// The places card slides through recent places and jumps to one; a swipe on another row leaves the menu.
     #[test]
     fn menu_stack_goes_back() {
         let bytes = zoom_pack();

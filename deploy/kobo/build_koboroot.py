@@ -43,6 +43,7 @@ LAUNCH_LINE = "/usr/local/midad/start.sh &"
 
 
 def tarinfo(name, mode, size=0, kind=tarfile.REGTYPE):
+    """A root-owned tar header for `name`, stamped now."""
     info = tarfile.TarInfo(name)
     info.type = kind
     info.size = size
@@ -66,6 +67,7 @@ def add_entries(tar, entries, dirs):
 
 
 def write_tgz(path, entries):
+    """Write `entries` (name, bytes, mode) as a gzipped tar at `path`."""
     with open(path, "wb") as f, tarfile.open(fileobj=f, mode="w:gz") as tar:
         add_entries(tar, entries, set())
 
@@ -82,11 +84,14 @@ def write_full(path, official_tgz, entries):
 
 
 def list_files(path):
+    """The regular files a tarball holds."""
     with tarfile.open(path) as t:
         return [m.name for m in t.getmembers() if m.isfile()]
 
 
 def main():
+    """Build the install, update and restore packages (and the full one with
+    --official) from the binary, the launcher and the stock rcS."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "armv7-unknown-linux-musleabihf", "kiosk", "midad"))
     ap.add_argument("--rcs", default=os.path.join(HERE, "rcS.3.19.5761"), help="stock rcS from the firmware package")

@@ -510,6 +510,8 @@ fn set_error(msg: &str) {
 }
 
 impl Reader {
+    /// Open the reader for a firmware with `caps`: the config, the pack and
+    /// its fonts, the state and the sleep cards; the app set up for the X4.
     fn open(caps: u32) -> Result<Reader, String> {
         let cfg = Config::load();
         let (width, height) = (480usize, 800usize);
@@ -1030,6 +1032,7 @@ impl Reader {
         self.app.word_at(&pd, &self.fonts.faces(), x, y).unwrap_or(ev)
     }
 
+    /// Apply an event; `Some(full_refresh)` when the screen must be redrawn.
     fn handle(&mut self, ev: Event) -> Option<bool> {
         let ev = self.word_event(ev);
         let (before, third) = (self.app.page(), self.app.state.settings.third);
