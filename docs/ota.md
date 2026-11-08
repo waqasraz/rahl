@@ -195,7 +195,10 @@ install the first one by USB, as before.
 - X4: `cd firmware && pio run -e x4pro` (or take `firmware.bin` from a CI
   run's artifacts), then from the repository root
   `python deploy/x4/flash.py install --env x4pro --port …`.
-- Kobo: copy `KoboRoot.tgz` (CI artifact, or `deploy/kobo/build_koboroot.py`)
-  to `.kobo/` and eject.
+- Kobo: build and copy the install package for the device's firmware, as
+  [the Mini's](kobo.md#install) or [the Glo HD's](kobo.md#install-on-the-glo-hd)
+  instructions say. Not the CI artifact: that is the update
+  (`update-KoboRoot.tgz`), with no patched rcS, so a stock device given it
+  would go on starting the stock reader.
 
 From then on, Menu → Wi-Fi & updates.

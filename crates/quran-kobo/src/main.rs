@@ -587,6 +587,7 @@ impl Reader {
         }
     }
 
+    /// The front light at the brightness setting (see `set_light`).
     fn apply_light(&mut self, log: &Log) {
         self.set_light(None, log);
     }

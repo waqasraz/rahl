@@ -75,6 +75,7 @@ pub struct Session {
 }
 
 impl Session {
+    /// Ayat in the session.
     fn total(&self) -> u16 {
         self.to - self.from + 1
     }
@@ -251,6 +252,7 @@ impl App {
         idx.ayah_idx(rec.first_ayah + a.saturating_sub(1)).ok().map(|x| x.page)
     }
 
+    /// The surah's Latin name from the pack ("Al-Fil").
     fn surah_name(idx: &PackIndex<'_>, s: u8) -> String {
         idx.surah(s as u16).map(|r| r.name).unwrap_or_else(|_| format!("Surah {s}"))
     }
@@ -264,6 +266,7 @@ impl App {
         }
     }
 
+    /// A recorded part by name, whether or not the catalog still has it.
     fn key_name(idx: &PackIndex<'_>, cat: &Catalog, k: PartKey) -> String {
         match cat.find(k) {
             Some(p) => Self::part_name(idx, p),
@@ -398,6 +401,8 @@ impl App {
 
     // ------------------------------------------------------------ sessions
 
+    /// Begin a session on ayat `from..=to` of `surah`: the reading screen on
+    /// the first one's page, the reader's own page kept to come back to.
     fn start_session(&mut self, idx: &PackIndex<'_>, surah: u8, kind: SessionKind, from: u16, to: u16) -> Action {
         let back_page = self.session.as_ref().map_or(self.state.page, |s| s.back_page);
         self.session = Some(Session { surah, kind, from, to, shown: 0, marks: Vec::new(), back_page });
@@ -651,6 +656,8 @@ impl App {
         self.state.hifz.order(cat).into_iter().filter(|p| juz == 0 || p.juz == juz).copied().collect()
     }
 
+    /// Memorize's rows: the lesson and up to four reviews due (or "all done"),
+    /// then the ways in.
     fn home_rows(&self, cat: &Catalog) -> Vec<HomeRow> {
         let plan = self.state.hifz.plan(cat, self.today());
         let mut rows = Vec::new();
@@ -680,6 +687,8 @@ impl App {
         }
     }
 
+    /// Open Memorize row `row`: a review starts at once, hidden; the lesson
+    /// opens its part; the rest open their screens.
     fn home_activate(&mut self, idx: &PackIndex<'_>, cat: &Catalog, row: HomeRow) -> Action {
         match row {
             HomeRow::Lesson => match self.state.hifz.lesson.and_then(|l| cat.containing(l.surah, l.from)) {
@@ -718,6 +727,9 @@ impl App {
         }
     }
 
+    /// What can be done with part `p`, by its stage: the lesson's rows when
+    /// the lesson is in it, practice once it is learned, "Start learning it"
+    /// or "I know it already" before.
     fn item_rows(&self, p: &Part) -> Vec<(ItemRow, &'static str)> {
         let h = &self.state.hifz;
         let stage = h.entry_of(p).stage;
@@ -747,6 +759,8 @@ impl App {
         rows
     }
 
+    /// Do row `row` of part `p`'s screen: start a session, record a prayer or
+    /// a lesson learned, set a lesson, or ask before starting it over.
     fn item_activate(&mut self, idx: &PackIndex<'_>, cat: &Catalog, p: &Part, row: ItemRow) -> Action {
         let today = self.today();
         let lesson = self.state.hifz.lesson.filter(|l| l.surah == p.surah);
@@ -802,6 +816,8 @@ impl App {
         Action::Save
     }
 
+    /// Events on the lesson screen: rows 0-2 step the surah and the ayat (a
+    /// tap's side says which way), row 3 sets the lesson, row 4 clears it.
     #[allow(clippy::too_many_arguments)]
     fn handle_lesson(&mut self, ev: Event, cat: &Catalog, surah: u8, from: u16, to: u16, cursor: u8) -> Action {
         const N: u8 = 5;
@@ -1008,6 +1024,8 @@ impl App {
         self.end_session(Screen::Hifz { cursor: 0 })
     }
 
+    /// The stamp screen's rows: stamp it or not yet when the session heard a
+    /// whole part not yet memorized, else save the slips; and "don't count it".
     fn stamp_rows(&self, cat: &Catalog) -> Vec<(StampRow, String)> {
         let Some(s) = &self.session else { return alloc::vec![(StampRow::Discard, String::from("Back"))] };
         let part = cat.containing(s.surah, s.from).filter(|p| s.is_part(p));
@@ -1024,6 +1042,8 @@ impl App {
         rows
     }
 
+    /// Record a listening session as `row` says, end it, and go to the
+    /// celebration (a stamp) or back to the part.
     fn stamp(&mut self, cat: &Catalog, row: StampRow) -> Action {
         let Some(s) = self.session.clone() else {
             self.screen = Screen::Hifz { cursor: 0 };
@@ -1098,6 +1118,8 @@ impl App {
         }
     }
 
+    /// Memorize: the day's rows, the ways in, and notes on the week and the
+    /// next reward, the week as seven marks.
     #[allow(clippy::too_many_arguments)]
     fn render_home(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let rows = self.home_rows(cat);
@@ -1167,6 +1189,7 @@ impl App {
         }
     }
 
+    /// The set's parts (or a juz's) as a paged list: name, stage, freshness.
     #[allow(clippy::too_many_arguments)]
     fn render_surahs(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u16, juz: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
@@ -1197,6 +1220,8 @@ impl App {
         ui.footer(first, n);
     }
 
+    /// A part's screen: its actions, then where it stands, when it is due and
+    /// the words to watch.
     #[allow(clippy::too_many_arguments)]
     fn render_item(&self, idx: &PackIndex<'_>, p: &Part, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
@@ -1236,6 +1261,7 @@ impl App {
         ui.notes(rows.len() as u16, &refs);
     }
 
+    /// The lesson screen: the surah and the ayat to step, set or clear.
     #[allow(clippy::too_many_arguments)]
     fn render_lesson(&self, idx: &PackIndex<'_>, s: u8, from: u16, to: u16, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -1253,6 +1279,8 @@ impl App {
         ui.notes(5, &[first.as_str(), "Tap the left of a row for less, the right for more. The lesson comes first on Memorize until it is learned."]);
     }
 
+    /// Goal & pace: the set, the finish date, the review a day, days a week,
+    /// what is known already, the sleep screen; notes on the pace.
     fn render_goal(&self, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
         let today = self.today();
@@ -1297,6 +1325,8 @@ impl App {
         ui.notes(GOAL_ROWS.len() as u16, &refs);
     }
 
+    /// "Already memorized": the rows to tick, each with how much of it is
+    /// memorized, and the row that adds the ticked ones.
     #[allow(clippy::too_many_arguments)]
     fn render_known(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u16, picked: u64, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let h = &self.state.hifz;
@@ -1352,6 +1382,7 @@ impl App {
         ui.footer(first, n + 1);
     }
 
+    /// The grade screen after a recitation from memory.
     fn render_grade(&self, idx: &PackIndex<'_>, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let name = self.session.as_ref().map(|s| Self::surah_name(idx, s.surah)).unwrap_or_default();
         let mut ui = Ui::new(self, fonts, canvas, cache);
@@ -1363,6 +1394,7 @@ impl App {
         ui.notes(4, &["Be honest: a part that needed help comes back sooner, which is how it sticks."]);
     }
 
+    /// The stamp screen after a listening session, with the slips caught.
     #[allow(clippy::too_many_arguments)]
     fn render_stamp(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let rows = self.stamp_rows(cat);
@@ -1445,6 +1477,7 @@ impl App {
         Self::stone_rects(&stones, cols, (left, top, right - left, bottom - top), gap, 1.1)
     }
 
+    /// The stone of the in-app mountain under (`x`, `y`).
     fn stone_at(&self, cat: &Catalog, x: u16, y: u16) -> Option<Stone> {
         let (x, y) = (x as i32, y as i32);
         self.map_layout(cat).into_iter().find(|&(_, tx, ty, tw, th)| x >= tx && x < tx + tw && y >= ty && y < ty + th).map(|t| t.0)
@@ -1472,6 +1505,8 @@ impl App {
         ((done / size.max(0.01)).min(1.0), worst, ready)
     }
 
+    /// The mountain, full screen: the tally, the path, and each stone shaded by
+    /// its freshness, the next part to learn marked.
     fn render_map(&self, idx: &PackIndex<'_>, cat: &Catalog, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let c = self.ui_cfg();
         let h = &self.state.hifz;
@@ -1669,6 +1704,8 @@ impl App {
         }
     }
 
+    /// A stamp celebrated, full screen: the learner, the part, the day, the
+    /// tally and the reward earned or next.
     fn render_celebrate(&self, idx: &PackIndex<'_>, cat: &Catalog, p: &Part, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let c = self.ui_cfg();
         let h = &self.state.hifz;
@@ -1910,10 +1947,12 @@ fn ayah_range(from: u16, to: u16) -> String {
     if from == to { format!("ayah {from}") } else { format!("ayat {from}-{to}") }
 }
 
+/// "1 ayah", "5 ayat".
 fn ayat(n: u16) -> String {
     if n == 1 { String::from("1 ayah") } else { format!("{n} ayat") }
 }
 
+/// "no slips", "1 slip", "3 slips".
 fn slips(n: usize) -> String {
     match n {
         0 => String::from("no slips"),
@@ -1937,6 +1976,7 @@ fn stage_text(e: &Entry, today: Option<crate::hifz::Day>, lesson: bool) -> Strin
     }
 }
 
+/// `s` with its first letter in capitals.
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     let mut out = String::new();
@@ -1947,6 +1987,7 @@ fn capitalized(s: &str) -> String {
     out
 }
 
+/// "today", "yesterday", "5 days ago".
 fn days_ago(d: i32) -> String {
     match d {
         i32::MIN..=0 => String::from("today"),
