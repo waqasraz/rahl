@@ -185,7 +185,7 @@ fn is_hifz(screen: &Screen) -> bool {
 enum HomeRow {
     Lesson,
     Review(PartKey),
-    /// Nothing due: the day's work is done.
+    /// No scheduled review: offer the library for optional practice.
     Done,
     Map,
     Surahs,
@@ -210,7 +210,7 @@ enum ItemRow {
 }
 
 /// The rows of the goal screen.
-const GOAL_ROWS: [&str; 6] = ["Memorizing", "Finish by", "Review a day", "Days a week", "Already memorized", "Sleep screen"];
+const GOAL_ROWS: [&str; 6] = ["What to memorize", "Finish by (optional)", "Daily review amount", "Practice days per week", "Already memorized", "Sleep screen"];
 /// Months to the goal offered, in turn (0: no goal).
 const GOAL_MONTHS: [i32; 10] = [0, 1, 2, 3, 4, 6, 9, 12, 18, 24];
 
@@ -583,8 +583,9 @@ impl App {
                 }
             }
             Screen::HifzLesson { surah, from, to, cursor } => self.handle_lesson(ev, &cat, surah, from, to, cursor),
+            Screen::HifzGoal { cursor } if matches!(ev, Event::Next | Event::Prev) => self.goal_step(&cat, cursor, ev == Event::Next),
             Screen::HifzGoal { cursor } => match self.rows_event(ev, cursor, GOAL_ROWS.len() as u8, |c| Screen::HifzGoal { cursor: c }) {
-                Picked::Row(r) => self.goal_step(&cat, r),
+                Picked::Row(r) => self.goal_step(&cat, r, !matches!(ev, Event::Tap { x, .. } if x < self.ui_cfg().width as u16 / 2)),
                 Picked::Back => self.back_home(&cat, HomeRow::Goal),
                 Picked::Moved(a) => a,
             },
@@ -656,22 +657,18 @@ impl App {
         self.state.hifz.order(cat).into_iter().filter(|p| juz == 0 || p.juz == juz).copied().collect()
     }
 
-    /// Memorize's rows: the lesson and up to four reviews due (or "all done"),
-    /// then the ways in.
+    /// Stable shortcuts: settings, lesson, next review, library, lesson editor, map.
     fn home_rows(&self, cat: &Catalog) -> Vec<HomeRow> {
         let plan = self.state.hifz.plan(cat, self.today());
-        let mut rows = Vec::new();
-        if plan.lesson.is_some() {
-            rows.push(HomeRow::Lesson);
-        }
-        for k in plan.reviews().take(4 - rows.len()) {
-            rows.push(HomeRow::Review(k));
-        }
-        if rows.is_empty() {
-            rows.push(HomeRow::Done);
-        }
-        rows.extend([HomeRow::Map, HomeRow::Surahs, HomeRow::SetLesson, HomeRow::Goal]);
-        rows
+        let review = plan.reviews().next().map(HomeRow::Review).unwrap_or(HomeRow::Done);
+        alloc::vec![
+            HomeRow::Goal,
+            HomeRow::Lesson,
+            review,
+            HomeRow::Surahs,
+            HomeRow::SetLesson,
+            HomeRow::Map,
+        ]
     }
 
     /// The lesson to offer next: the next part's ayat from where it was
@@ -696,13 +693,14 @@ impl App {
                     self.screen = Screen::HifzItem { surah: p.surah, from: p.from, cursor: 0 };
                     Action::Redraw { full: false }
                 }
-                None => Action::None,
+                None => self.home_activate(idx, cat, HomeRow::SetLesson),
             },
             HomeRow::Review(k) => match cat.find(k) {
                 Some(p) => self.start_session(idx, p.surah, SessionKind::Hidden, p.from, p.to),
                 None => Action::None,
             },
-            HomeRow::Done | HomeRow::Map => {
+            HomeRow::Done => self.home_activate(idx, cat, HomeRow::Surahs),
+            HomeRow::Map => {
                 self.screen = Screen::HifzMap;
                 Action::Redraw { full: true }
             }
@@ -748,7 +746,7 @@ impl App {
         if stage.reviewed() {
             rows.push((ItemRow::Prayed, "I prayed with it today"));
         }
-        rows.push((ItemRow::Listen, "Listen & stamp"));
+        rows.push((ItemRow::Listen, "Review with a listener"));
         if !stage.reviewed() && !lesson_here {
             rows.push((ItemRow::StartLearning, "Start learning it"));
             rows.push((ItemRow::KnowIt, "I know it already"));
@@ -901,14 +899,15 @@ impl App {
         Action::Save
     }
 
-    /// Move goal row `r` on to its next value (or open the screen it leads
+    /// Move goal row `r` in either direction (or open the screen it leads
     /// to).
-    fn goal_step(&mut self, cat: &Catalog, r: u8) -> Action {
+    fn goal_step(&mut self, cat: &Catalog, r: u8, more: bool) -> Action {
         let today = self.today();
+        let step = |i: usize, n: usize| if more { (i + 1) % n } else { (i + n - 1) % n };
         let h = &mut self.state.hifz;
         match r {
             0 => {
-                let i = h.set_index().map_or(0, |i| (i + 1) % SETS.len());
+                let i = h.set_index().map_or(0, |i| step(i, SETS.len()));
                 let (a, b, down, _) = SETS[i];
                 h.first = a;
                 h.last = b;
@@ -925,20 +924,32 @@ impl App {
                 };
                 let months = h.goal.map_or(0, |(a, b)| libm::roundf((b - a) as f32 / 30.44) as i32);
                 let i = GOAL_MONTHS.iter().position(|&m| m == months).unwrap_or(0);
-                let next = GOAL_MONTHS[(i + 1) % GOAL_MONTHS.len()];
+                let next = GOAL_MONTHS[step(i, GOAL_MONTHS.len())];
                 h.goal = (next > 0).then(|| (t, t + (next as f32 * 30.44) as i32));
             }
             2 => {
                 let i = BUDGETS.iter().position(|&b| b >= h.budget).unwrap_or(0);
-                h.budget = BUDGETS[(i + 1) % BUDGETS.len()];
+                h.budget = BUDGETS[step(i, BUDGETS.len())];
             }
-            3 => h.week_target = h.week_target % 7 + 1,
+            3 => h.week_target = step(h.week_target.saturating_sub(1) as usize, 7) as u8 + 1,
             4 => {
                 let _ = cat;
                 self.screen = Screen::HifzKnown { cursor: 0, picked: 0 };
                 return Action::Redraw { full: false };
             }
-            5 => self.state.settings.sleep_screen = self.next_sleep_screen(),
+            5 => {
+                let original = self.state.settings.sleep_screen;
+                let mut previous = original;
+                loop {
+                    let next = self.next_sleep_screen();
+                    if more || next == original {
+                        self.state.settings.sleep_screen = if more { next } else { previous };
+                        break;
+                    }
+                    self.state.settings.sleep_screen = next;
+                    previous = next;
+                }
+            },
             _ => return Action::None,
         }
         self.screen = Screen::HifzGoal { cursor: r };
@@ -1033,7 +1044,7 @@ impl App {
         let mut rows = Vec::new();
         match part {
             Some(p) if self.state.hifz.entry_of(p).stage != Stage::Memorized => {
-                rows.push((StampRow::Stamp, String::from("Memorized: stamp it")));
+                rows.push((StampRow::Stamp, String::from("Confirm memorized")));
                 rows.push((StampRow::NotYet, format!("Not yet ({slips})")));
             }
             _ => rows.push((StampRow::NotYet, format!("Save: {slips}"))),
@@ -1131,34 +1142,34 @@ impl App {
             ui.preference_outline(r, i as u8 == cursor);
             match *row {
                 HomeRow::Lesson => {
-                    let v = h.lesson.map(|l| format!("{}, {}", Self::surah_name(idx, l.surah), ayah_range(l.from, l.to))).unwrap_or_default();
-                    ui.preference_row(r, "New lesson", &v);
+                    let v = h.lesson.map(|l| format!("{}, {}", Self::surah_name(idx, l.surah), ayah_range(l.from, l.to))).unwrap_or_else(|| String::from("Choose a surah and a few ayat to begin"));
+                    ui.preference_row(r, if h.lesson.is_some() { "Continue lesson" } else { "Start a lesson" }, &v);
                 }
                 HomeRow::Review(k) => {
-                    let recent = h.record(k).is_some_and(|e| e.level <= crate::hifz::RECENT_LEVEL);
+                    let remaining = h.plan(cat, self.today()).reviews().count();
                     let ayat_n = cat.find(k).map_or(0, |p| p.ayat());
-                    ui.preference_row(r, if recent { "Review (recent)" } else { "Review" }, &format!("{}, {}", Self::key_name(idx, cat, k), ayat(ayat_n)));
+                    ui.preference_row(r, "Start next review", &format!("{remaining} left: {}, {}", Self::key_name(idx, cat, k), ayat(ayat_n)));
                 }
                 HomeRow::Done => {
-                    let v = if self.today().is_some() { "All done for today. Masha'Allah!" } else { "Set the clock to plan the days" };
-                    ui.preference_row(r, "Today", v);
+                    let v = if self.today().is_some() { "Nothing scheduled. Tap to practise any part" } else { "Set the clock for reviews; tap to practise" };
+                    ui.preference_row(r, "Review / practise", v);
                 }
-                HomeRow::Map => ui.preference_row(r, "My mountain", &format!("{} memorized", self.tally_text(cat))),
-                HomeRow::Surahs => ui.preference_row(r, if h.by_surah(cat) { "My surahs" } else { "My pages" }, "practise, listen, stamp"),
+                HomeRow::Map => ui.preference_row(r, "Progress map", &format!("{} memorized", self.tally_text(cat))),
+                HomeRow::Surahs => ui.preference_row(r, if h.by_surah(cat) { "My surahs" } else { "My pages" }, "Choose any part to read, practise or review"),
                 HomeRow::SetLesson => {
                     let v = match (h.lesson, h.next_new(cat)) {
                         (Some(_), _) => String::from("change or clear it"),
                         (None, Some(p)) => format!("next: {}", Self::part_name(idx, p)),
                         (None, None) => String::from("the whole set is learned"),
                     };
-                    ui.preference_row(r, "Lesson from class", &v);
+                    ui.preference_row(r, "Choose / change lesson", &v);
                 }
                 HomeRow::Goal => {
                     let v = match (h.goal, self.today()) {
                         (Some((_, end)), Some(t)) => format!("finish by {}", short_date(end, t)),
                         _ => String::from(set_name(h)),
                     };
-                    ui.preference_row(r, "Goal & pace", &v);
+                    ui.preference_row(r, "Settings & goals", &v);
                 }
             }
         }
@@ -1170,6 +1181,13 @@ impl App {
         }
         if let Some((r, left)) = h.next_reward(cat) {
             notes.push(format!("{} more {} to: {}", left, self.unit(cat, left), r.text));
+        }
+        if h.entries.is_empty() && h.lesson.is_none() {
+            notes.push(String::from("New here? Choose your set in Settings & goals, add what you already know, then start a lesson."));
+        } else {
+            let plan = h.plan(cat, self.today());
+            notes.push(format!("Reviews today: {} completed, {} scheduled next.", plan.done.len(), plan.reviews().count()));
+            notes.push(String::from("Review: recite from memory, tap to reveal each ayah, then rate how it went."));
         }
         let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
         ui.notes(n, &refs);
@@ -1265,7 +1283,7 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn render_lesson(&self, idx: &PackIndex<'_>, s: u8, from: u16, to: u16, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let mut ui = Ui::new(self, fonts, canvas, cache);
-        ui.title("Lesson from class");
+        ui.title("Choose / change lesson");
         let values = [format!("< {} >", Self::surah_name(idx, s)), format!("< {from} >"), format!("< {to} >")];
         for (i, (label, v)) in ["Surah", "From ayah", "To ayah"].iter().zip(values.iter()).enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
@@ -1285,29 +1303,35 @@ impl App {
         let h = &self.state.hifz;
         let today = self.today();
         let mut ui = Ui::new(self, fonts, canvas, cache);
-        ui.title("Goal & pace");
+        ui.title("Settings & goals");
         let finish = match (h.goal, today) {
             (Some((_, end)), Some(t)) => short_date(end, t),
-            _ => String::from("no goal"),
+            (Some(_), None) => String::from("Set clock to see deadline"),
+            _ => String::from("No deadline"),
         };
         let known = h.entries.iter().filter(|e| e.stage == Stage::Memorized).count();
         let values = [
             String::from(set_name(h)),
             finish,
             pages_text(h.budget),
-            format!("{}", h.week_target),
-            if known == 0 { String::from("add the juz you know") } else { format!("{known} parts memorized") },
+            format!("{} days (weekly target)", h.week_target),
+            if known == 0 { String::from(if h.by_surah(cat) { "Select surahs you already know" } else { "Select juz you already know" }) } else { format!("{known} parts memorized") },
             String::from(self.sleep_screen_label()),
         ];
         for (i, label) in GOAL_ROWS.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
-            ui.preference_row(i as u16, label, values[i].as_str());
+            let value = if i == 4 { values[i].clone() } else { format!("< {} >", values[i]) };
+            ui.preference_row(i as u16, label, &value);
         }
         let mut notes: Vec<String> = Vec::new();
         if let Some(t) = today {
             if let Some(g) = h.goal_status(cat, t) {
                 notes.push(format!("{} memorized.", self.tally_text(cat)));
-                if g.days_left > 0 {
+                if g.done >= g.total {
+                    notes.push(String::from("Goal complete. Keep it fresh with regular reviews."));
+                } else if g.days_left <= 0 {
+                    notes.push(String::from("Your deadline has passed. Change Finish by to set a new date."));
+                } else {
                     notes.push(format!("To finish on time: about {} a week.", pages_text(libm::ceilf(g.per_week * 4.0) as u16)));
                     let ahead = g.ahead();
                     notes.push(if ahead.abs() < 0.25 {
@@ -1320,7 +1344,15 @@ impl App {
                 }
             }
         }
-        notes.push(String::from("Tap a row to change it."));
+        notes.push(String::from(match cursor {
+            0 => "Choose your learning set. Your saved memorization is kept when you change it.",
+            1 => "Optional deadline, measured from today. Choose No deadline to learn at your own pace.",
+            2 => "Approximate pages to review each day. A complete part may exceed this amount.",
+            3 => "Aim to practise this many days in the last seven days. Reviews remain available every day.",
+            4 => "Select what you know, then use Add at the end of the list to schedule its reviews.",
+            _ => "Choose what appears while the reader sleeps. Memorize shows your lesson, reviews and goal.",
+        }));
+        notes.push(String::from("Saved automatically. Tap left / right to change; use Up / Down to select and Prev / Next to change."));
         let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
         ui.notes(GOAL_ROWS.len() as u16, &refs);
     }
@@ -1602,21 +1634,38 @@ impl App {
         if let Some(l) = plan.lesson {
             lines.push(format!("New lesson: {}, {}", Self::surah_name(idx, l.surah), ayah_range(l.from, l.to)));
         }
-        let reviews: Vec<String> = plan.reviews().map(|k| Self::key_name(idx, &cat, k)).collect();
-        if !reviews.is_empty() {
-            lines.push(format!("Review: {}", reviews.join(", ")));
-        }
-        if lines.is_empty() {
-            lines.push(String::from(if today.is_some() { "All done for today. Masha'Allah!" } else { "Set the clock to plan the days." }));
-        }
-        let size = px(19.0);
-        for line in &lines {
-            for part in wrap(line, size, room) {
-                uifont::draw_text_px(canvas, &part, left, y, size, 255);
-                y += size * 1.45;
+        let remaining = plan.reviews().count();
+        lines.push(format!("Reviews: {} completed today, {remaining} left", plan.done.len()));
+        if let Some(k) = plan.reviews().next() {
+            if let Some(p) = cat.find(k) {
+                lines.push(format!("Next: {}, {} (p. {})", Self::surah_name(idx, p.surah), ayah_range(p.from, p.to), p.page));
             }
-            y += size * 0.35;
+        } else if today.is_none() {
+            lines.push(String::from("Connect Wi-Fi to set the date for reviews."));
+        } else if h.entries.is_empty() {
+            lines.push(String::from("Open Memorize > Settings & goals to begin."));
+        } else {
+            lines.push(String::from("No reviews scheduled. Practise any part in Memorize."));
         }
+        if plan.lesson.is_none() {
+            if let Some(p) = h.next_new(&cat) {
+                lines.push(format!("Next to learn: {}, {}", Self::surah_name(idx, p.surah), ayah_range(p.from, p.to)));
+            }
+        }
+        let size = px(17.0);
+        // Bound the plan so even a large review queue leaves room for the map.
+        for part in lines.iter().flat_map(|line| wrap(line, size, room)).take(7) {
+            uifont::draw_text_px(canvas, &part, left, y, size, 255);
+            y += size * 1.4;
+        }
+        y += px(14.0);
+        uifont::draw_text_px(canvas, set_name(h), left, y, px(19.0), 255);
+        y += px(28.0);
+        let legend = if matches!(self.stones(&cat).first(), Some(Stone::Juz(_))) { "Juz numbers" } else if h.by_surah(&cat) { "Surah numbers" } else { "Page numbers" };
+        uifont::draw_text_px(canvas, &format!("{legend}: dark = fresh; bold border = due"), left, y, px(12.0), 200);
+        y += px(18.0);
+        uifont::draw_text_px(canvas, "Light numbers = new; double border = next to learn", left, y, px(12.0), 200);
+        y += px(22.0);
         // The mountain, small: numbers in the stones.
         let stones = self.stones(&cat);
         let cols = if stones.len() <= 40 { 8 } else { 6 };
@@ -1624,7 +1673,9 @@ impl App {
         let gap = px(5.0).max(2.0) as i32;
         let tw = ((room as i32) - gap * (cols - 1)) / cols;
         let th = (tw as f32 * if stones.len() <= 40 { 0.78 } else { 0.6 }) as i32;
-        let bottom_room = px(150.0) as i32;
+        let bottom_room = px(190.0) as i32;
+        let available = (y0 + vh - m - bottom_room - y as i32 - px(10.0) as i32).max(rows * 12);
+        let th = th.min((available - (rows - 1) * gap) / rows.max(1));
         let grid_h = rows * th + (rows - 1) * gap;
         // Centred between the plan and the lines under it.
         let free_top = y as i32 + px(10.0) as i32;
@@ -1695,9 +1746,28 @@ impl App {
         }
         uifont::draw_text_px(canvas, &format!("{} memorized", self.tally_text(&cat)), left, y, px(17.0), 255);
         y += px(30.0);
+        if let Some((_, end)) = h.goal {
+            if let Some(t) = today {
+                let status = h.goal_status(&cat, t).unwrap();
+                let text = if status.done >= status.total {
+                    String::from("Goal complete. Keep it fresh with review.")
+                } else if status.days_left <= 0 {
+                    String::from("Deadline reached. Adjust it in Settings & goals.")
+                } else {
+                    format!("Goal: {} | {} / week", short_date(end, t), pages_text(libm::ceilf(status.per_week * 4.0) as u16))
+                };
+                for part in wrap(&text, px(15.0), room) {
+                    uifont::draw_text_px(canvas, &part, left, y, px(15.0), 255);
+                    y += px(22.0);
+                }
+            }
+        } else {
+            uifont::draw_text_px(canvas, "Set a deadline in Memorize > Settings & goals", left, y, px(14.0), 200);
+            y += px(24.0);
+        }
         if let Some((r, left_n)) = h.next_reward(&cat) {
             let text = format!("{} more {} to: {}", left_n, self.unit(&cat, left_n), r.text);
-            for part in wrap(&text, px(17.0), room) {
+            for part in wrap(&text, px(17.0), room).into_iter().take(2) {
                 uifont::draw_text_px(canvas, &part, left, y, px(17.0), 200);
                 y += px(25.0);
             }
@@ -2028,6 +2098,53 @@ mod tests {
         SURAH_AYAHS[..(s - 1) as usize].iter().sum()
     }
 
+    #[test]
+    fn dashboard_keeps_settings_and_review_in_place() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        let mut a = app(&idx);
+        let rows = a.home_rows(&cat);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0], HomeRow::Goal);
+        let HomeRow::Review(key) = rows[2] else { panic!("expected review") };
+        a.home_activate(&idx, &cat, rows[2]);
+        assert_eq!(a.session.as_ref().unwrap().surah, key.surah);
+        a.grade(&cat, 0);
+        assert_eq!(a.home_rows(&cat)[2], HomeRow::Done);
+        a.home_activate(&idx, &cat, HomeRow::Done);
+        assert!(matches!(a.screen, Screen::HifzSurahs { .. }));
+        a.state.hifz.lesson = None;
+        a.home_activate(&idx, &cat, HomeRow::Lesson);
+        assert!(matches!(a.screen, Screen::HifzLesson { .. }));
+    }
+
+    #[test]
+    fn settings_can_be_changed_in_both_directions_without_losing_records() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        let mut a = app(&idx);
+        let before = a.state.clone();
+        for row in [0, 1, 2, 3, 5] {
+            a.screen = Screen::HifzGoal { cursor: row };
+            a.handle(Event::Next, &idx);
+            a.handle(Event::Prev, &idx);
+        }
+        assert_eq!(a.state.to_text(), before.to_text());
+        for clock in [false, true] {
+            a.caps.clock = clock;
+            a.goal_step(&cat, 5, false);
+            assert_eq!(a.state.settings.sleep_screen, super::super::SleepScreen::Hifz);
+            a.goal_step(&cat, 5, true);
+            assert_eq!(a.state.settings.sleep_screen, before.settings.sleep_screen);
+        }
+        a.now = None;
+        a.goal_step(&cat, 1, true);
+        assert!(matches!(a.screen, Screen::Notice { .. }));
+        assert_eq!(a.state.hifz.goal, None);
+    }
+
     /// Every surah's record and every ayah's page, roughly as the Madinah
     /// mushaf has them (Al-Fil's ayat 1-3 on page 601, 4-5 on 602).
     fn pack() -> quran_pack::PackBytes {
@@ -2168,7 +2285,7 @@ mod tests {
         a.screen = Screen::HifzLesson { surah: 104, from: 1, to: 4, cursor: 3 };
         a.handle(Event::Select, &idx);
         assert_eq!(a.state.hifz.lesson.map(|l| (l.surah, l.from, l.to)), Some((104, 1, 4)));
-        assert_eq!(a.home_rows(&cat)[0], HomeRow::Lesson);
+        assert_eq!(a.home_rows(&cat)[1], HomeRow::Lesson);
         let p = *cat.containing(104, 1).unwrap();
         assert_eq!(a.item_rows(&p)[1].0, ItemRow::TestLesson);
     }
