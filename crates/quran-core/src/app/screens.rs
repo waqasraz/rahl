@@ -657,6 +657,8 @@ impl App {
                     self.pending_wifi = Some(WifiConfig { ssid, password: text });
                     self.busy(Request::Join)
                 }
+                Purpose::LearnerName => self.hifz_name_typed(&text),
+                Purpose::Reward { at } => self.hifz_reward_typed(at, &text),
             },
         }
     }
@@ -664,6 +666,7 @@ impl App {
     fn keyboard_back(&mut self, kb: &Keyboard) -> Action {
         self.screen = match kb.purpose {
             Purpose::Password { .. } | Purpose::Ssid => Screen::Network { cursor: 0 },
+            Purpose::LearnerName | Purpose::Reward { .. } => Screen::HifzRewards { cursor: 0 },
         };
         Action::Redraw { full: false }
     }
@@ -1014,6 +1017,12 @@ impl App {
                         p.push_str(ssid);
                         p.push(':');
                         (String::from("Wi-Fi password"), p)
+                    }
+                    Purpose::LearnerName => (String::from("Learner's name"), String::from("The name on the celebration screen:")),
+                    Purpose::Reward { at } => {
+                        let mut p = String::from("The reward at ");
+                        let _ = write!(p, "{at} memorized:");
+                        (String::from("Reward"), p)
                     }
                 };
                 Ui::new(self, fonts, canvas, cache).title(&title);
