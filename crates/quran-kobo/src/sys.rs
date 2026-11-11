@@ -327,6 +327,16 @@ impl Model {
         }
     }
 
+    /// How long after a panel update the kernel refuses to suspend, in
+    /// ms: the Glo HD's e-ink PMIC waits 800 ticks (8 s at HZ=100) for VEE
+    /// to settle after the panel powers down; a little over that.
+    pub fn suspend_settle_ms(self) -> u32 {
+        match self {
+            Model::GloHd => 8_500,
+            _ => 0,
+        }
+    }
+
     /// A front light the reader can set (through `/dev/ntx_io`).
     pub fn frontlight(self) -> bool {
         self == Model::GloHd && Path::new(NTX_IO).exists()

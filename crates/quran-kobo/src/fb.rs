@@ -173,6 +173,13 @@ pub struct Framebuffer {
     ntx: bool,
     lut16: [u16; 256],
     warning: Option<String>,
+    /// When the last update finished (or the panel was opened).
+    last_done: Instant,
+    /// How long after an update the system may not suspend yet: the Glo
+    /// HD's e-ink PMIC (TPS65185) refuses suspend until VEE has settled,
+    /// 800 ticks (8 s) after the panel powers down (Kobo's lk_tps65185.c,
+    /// `dwEP3V3_Off_Ticks` for 1448×1072 panels). Zero elsewhere.
+    pub power_settle: Duration,
 }
 
 impl Framebuffer {
@@ -239,7 +246,23 @@ impl Framebuffer {
             let g = i as u16;
             *v = ((g >> 3) << 11) | ((g >> 2) << 5) | (g >> 3);
         }
-        Ok(Framebuffer { file, mem: mem as *mut u8, len, var, fix, width, height, rotation, marker: 0, pending: None, ntx: true, lut16, warning: None })
+        Ok(Framebuffer {
+            file,
+            mem: mem as *mut u8,
+            len,
+            var,
+            fix,
+            width,
+            height,
+            rotation,
+            marker: 0,
+            pending: None,
+            ntx: true,
+            lut16,
+            warning: None,
+            last_done: Instant::now(),
+            power_settle: Duration::ZERO,
+        })
     }
 
     pub fn describe(&self) -> String {
@@ -348,6 +371,8 @@ impl Framebuffer {
     /// or fails is reported through [`take_warning`](Self::take_warning).
     pub fn wait_previous(&mut self) {
         let Some(m) = self.pending.take() else { return };
+        // However the wait ends, the update is as good as over from here.
+        let _done = Done(&mut self.last_done);
         let _phase = watchdog::enter(Phase::PanelWait, m);
         let fd = self.file.as_raw_fd();
         let t = Instant::now();
@@ -374,6 +399,14 @@ impl Framebuffer {
         if let Err(e) = result {
             self.warning = Some(format!("panel wait for update {m} failed after {:.1} s: {e}", t.elapsed().as_secs_f64()));
         }
+    }
+
+    /// How much longer the system must stay up before it may suspend:
+    /// [`power_settle`](Self::power_settle) from the end of the last update
+    /// (waited for first).
+    pub fn until_settled(&mut self) -> Duration {
+        self.wait_previous();
+        self.power_settle.saturating_sub(self.last_done.elapsed())
     }
 
     /// The last wait that gave up or failed, once.
@@ -435,6 +468,15 @@ impl Framebuffer {
         unsafe { ioctl(fd, MXCFB_SEND_UPDATE_V1, &mut v1)? };
         self.pending = Some(self.marker);
         Ok(())
+    }
+}
+
+/// Stamps the end of a wait for an update when dropped.
+struct Done<'a>(&'a mut Instant);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        *self.0 = Instant::now();
     }
 }
 
