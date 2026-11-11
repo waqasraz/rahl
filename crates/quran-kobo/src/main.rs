@@ -1257,8 +1257,16 @@ fn sleep_cycle_lit(
         }
         sys::suspend_prepare(log);
         // The stock software waits 2 s here; less and the kernel's own
-        // wind-down (touch, USB) is still running when "mem" arrives.
-        let reason = wait_wake(keys, fifo, status_lines, powered_before, 2500, None);
+        // wind-down (touch, USB) is still running when "mem" arrives. The
+        // Glo HD also needs its e-ink power to settle after the last update
+        // (the sleep screen just drawn, the clock's minute): suspending
+        // before that is refused with EPERM, every time.
+        let settle = fb.until_settled();
+        if chatty && settle > Duration::from_millis(2500) {
+            log.line(&format!("waiting {:.1} s for the panel's power to settle", settle.as_secs_f64()));
+        }
+        let wait_ms = settle.as_millis().clamp(2500, 15_000) as i32;
+        let reason = wait_wake(keys, fifo, status_lines, powered_before, wait_ms, None);
         if reason != Wake::None {
             log.line(&format!("{reason:?} while preparing to sleep: staying awake"));
             sys::suspend_finish();
@@ -1828,6 +1836,9 @@ fn main() {
     let model = sys::Model::detect(w, h);
     log.line(&format!("model {model:?}"));
     let _ = USB_PRODUCT.set(model.usb_product());
+    if let Some(f) = fb.as_mut() {
+        f.power_settle = Duration::from_millis(cfg.get_u32("suspend_settle_ms", model.suspend_settle_ms()).min(30_000) as u64);
+    }
     // The layout made for the panel: the Glo HD's (the Mini's scaled to its
     // 1072 px) on any panel that wide, else the Mini's.
     let mut layout = if model == sys::Model::GloHd || w.min(h) >= 1000 { LayoutConfig::kobo_glohd() } else { LayoutConfig::kobo_mini() };
