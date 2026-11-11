@@ -27,6 +27,10 @@ pub enum Purpose {
     Ssid,
     /// The password of the named network.
     Password { ssid: String },
+    /// The learner's name (Memorize).
+    LearnerName,
+    /// A reward's words (Memorize), earned at `at` parts memorized.
+    Reward { at: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +112,8 @@ impl Keyboard {
         match self.purpose {
             Purpose::Ssid => 32,
             Purpose::Password { .. } => 63,
+            Purpose::LearnerName => 20,
+            Purpose::Reward { .. } => 40,
         }
     }
 
@@ -216,6 +222,7 @@ impl Keyboard {
             Key::Done => s.push_str(match self.purpose {
                 Purpose::Ssid => "Next",
                 Purpose::Password { .. } => "Join",
+                Purpose::LearnerName | Purpose::Reward { .. } => "Save",
             }),
         }
         s

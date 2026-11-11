@@ -518,6 +518,12 @@ pub struct Hifz {
     pub rewards: Vec<Reward>,
     /// The learner's name, for the certificate.
     pub name: String,
+    /// The day's reviews are heard by a listener (a parent, a teacher) who
+    /// taps the words that slip; else the learner checks them alone.
+    pub listener: bool,
+    /// The setup guide has been through (or left): Memorize opens on its
+    /// own screen, not the guide.
+    pub setup: bool,
 }
 
 impl Default for Hifz {
@@ -535,6 +541,8 @@ impl Default for Hifz {
             week_target: 5,
             rewards: Vec::new(),
             name: String::new(),
+            listener: false,
+            setup: false,
         }
     }
 }
@@ -844,7 +852,13 @@ impl Hifz {
         }
         // Most overdue first; ties in mushaf order (stable sort).
         due.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
-        let mut budget = self.budget as f32 / 4.0;
+        // What was reviewed today comes off the day's review: once the
+        // day's share is done the plan is empty, whatever else is overdue.
+        let spent: f32 = self.entries.iter().filter(|e| p.done.contains(&e.key)).map(|e| cat.size(e.key, e.to)).sum();
+        let mut budget = self.budget as f32 / 4.0 - spent;
+        if spent > 0.0 && budget <= 0.01 {
+            return p;
+        }
         for (_, e) in due.iter().filter(|(_, e)| e.level <= RECENT_LEVEL).take(2) {
             p.recent.push(e.key);
             let size = cat.size(e.key, e.to);
@@ -855,7 +869,7 @@ impl Hifz {
             let size = cat.size(e.key, e.to);
             // The first old part always fits: a long one must come up some
             // day even when it is longer than the budget.
-            if budget - size < -0.01 && !p.old.is_empty() {
+            if budget - size < -0.01 && (!p.old.is_empty() || spent > 0.0) {
                 break;
             }
             p.old.push(e.key);
@@ -909,6 +923,8 @@ impl Hifz {
         let _ = writeln!(out, "hifz_set={},{},{}", self.first, self.last, if self.downward { "down" } else { "up" });
         let _ = writeln!(out, "hifz_review={}", self.budget);
         let _ = writeln!(out, "hifz_week={}", self.week_target);
+        let _ = writeln!(out, "hifz_checked={}", if self.listener { "listener" } else { "self" });
+        let _ = writeln!(out, "hifz_setup={}", if self.setup { "done" } else { "new" });
         match self.goal {
             Some((a, b)) => {
                 let _ = writeln!(out, "hifz_goal={a},{b}");
@@ -965,6 +981,8 @@ impl Hifz {
             // The first build counted the review in ayat: back to the default.
             "hifz_budget" => {}
             "hifz_week" => self.week_target = v.parse::<u8>().map(|w| w.clamp(1, 7)).unwrap_or(5),
+            "hifz_checked" => self.listener = v.trim() == "listener",
+            "hifz_setup" => self.setup = v.trim() == "done",
             "hifz_goal" => {
                 let f: Vec<Day> = v.split(',').filter_map(day).collect();
                 self.goal = match f[..] {

@@ -574,8 +574,13 @@ fn main() -> Result<()> {
             ("hifz_item", Screen::HifzItem { surah: 112, from: 1, cursor: 0 }),
             ("hifz_lesson", Screen::HifzLesson { surah: 104, from: 1, to: 3, cursor: 0 }),
             ("hifz_goal", Screen::HifzGoal { cursor: 0 }),
-            ("hifz_known", Screen::HifzKnown { cursor: 0, picked: (1 << 29) | (1 << 28) }),
+            ("hifz_known", Screen::HifzKnown { cursor: 0, picked: (1 << 29) | (1 << 28), setup: false }),
             ("hifz_celebrate", Screen::HifzCelebrate { surah: 105, from: 1 }),
+            ("hifz_done", Screen::HifzDone),
+            ("hifz_rewards", Screen::HifzRewards { cursor: 0 }),
+            ("hifz_setup_set", Screen::HifzSetup { step: 0, cursor: 0 }),
+            ("hifz_setup_finish", Screen::HifzSetup { step: 2, cursor: 2 }),
+            ("hifz_setup_done", Screen::HifzSetup { step: 6, cursor: 0 }),
         ];
         sim.app.now = Some(now_unix());
         let catalog = quran_core::hifz::Catalog::from_pack(&PackIndex::parse(&sim.idx_bytes)?);

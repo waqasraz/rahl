@@ -169,14 +169,30 @@ set and its order: Juz Amma from An-Nas back (the default, as most
 children begin) or from An-Naba on, Juz 29-30, or the whole Quran from
 Al-Baqarah on or from An-Nas back.
 
-The dashboard keeps Settings & goals, the lesson, Start next review, the
-surah/page library, Choose / change lesson, and Progress map in fixed
-positions. Start next review shows the remaining scheduled count; when none
-are scheduled, the same row opens the library for optional practice.
+The dashboard keeps the lesson, Start next review, the surah/page library,
+Choose / change lesson, Progress map and Settings & goals in fixed
+positions, the day's work first. Start next review shows the remaining
+scheduled count; when none are scheduled, the same row opens the library
+for optional practice. After a review the cursor waits on the next one, and
+the day's last review ends on a "Done for today" screen. What is reviewed
+today comes off the Daily review amount, so the day does finish even with a
+backlog.
 
-To set up, choose What to memorize, optionally set Finish by, choose the
-Daily review amount and Practice days per week, then add anything Already
-memorized. Settings save immediately. Tap the left/right half of a setting
+Settings & goals → Reviews checked by says who checks the day's reviews: the
+learner alone (the words hidden, an ayah shown at each tap, then "how did it
+go?", the cursor waiting on the middle answer), or a listener (a parent or
+teacher: Start next review opens the full text, and the slips tapped grade
+the review).
+
+The first time Memorize is opened it starts the Setup guide, a question a
+screen: what to memorize, what is known already, a deadline (each with the
+pace it needs), the review each day, the practice days, who checks the
+reviews; it ends on the first lesson. The guide stays on the dashboard
+(Setup guide) to go through again, and Back steps back.
+
+To set up by hand in Settings & goals, choose What to memorize, optionally set Finish by, choose the
+Daily review amount, Practice days per week and who checks the reviews, then
+add anything Already memorized (what is memorized already stays ticked). Settings save immediately. Tap the left/right half of a setting
 to step backward/forward; with buttons, use Up/Down to select and Prev/Next
 to change. The selected setting has an explanation below the rows. The
 weekly target counts practice days in the last seven days, not fixed weekdays.
@@ -204,13 +220,15 @@ reviewed all the same.
 - Practice runs on the page itself. Recite from memory hides the surah's
   words (a line where each was, the ayah rings left as anchors, the rest
   of the page faint); each tap shows the next ayah to check against and
-  the page follows the surah. With first words leaves each ayah's first
+  the page follows the surah. Recite with hints leaves each ayah's first
   word as a prompt; Read it shows the part with everything else faint.
   The band at the top ends it, then the learner says how it went.
 - Review with a listener is for a parent or teacher: the full text, and a tap on
   each word that slips boxes it. Done → stamp it memorized (or not yet).
   Only a stamp makes a surah memorized; the learner's own "I know it" makes
-  it ready to be heard. Caught words are kept per surah as words to watch.
+  it ready to be heard. Caught words are kept per surah as words to watch:
+  thinly boxed on the page wherever they show in practice and at the next
+  listening. With more than two slips, "Not yet" is the answer offered first.
 - I prayed with it today keeps a surah fresh without moving it up.
 - The mountain shows the set as stones climbed in learning order, each in
   the gray its freshness has: black just reviewed, then dark gray, then an
@@ -222,8 +240,10 @@ reviewed all the same.
   progress map, the week (days with work
   against a target of days a week, so a missed day does not break
   anything) and the next reward.
-- Rewards and the learner's name are lines in the state file for now
-  (`hifz_reward=5,Bike ride with Baba`, `hifz_name=Yusuf`).
+- Settings & goals → Name & rewards sets the learner's name and the rewards
+  with the on-screen keyboard; a reward's row moves the count it is earned
+  at (below 1 takes it off). They are the state file's
+  `hifz_reward=5,Bike ride with Baba` and `hifz_name=Yusuf` lines.
 
 `cargo run -p quran-sim --example hifz_preview` renders the sleep screen
 for the X4, the Mini and the Glo HD; `--demo-screens` includes the

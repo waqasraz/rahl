@@ -445,13 +445,20 @@ pub enum Screen {
     /// What a learner knows from before, ticked (`picked`, a bit a row:
     /// the set's surahs when it is all short surahs, else the 30 juz) and
     /// then added to the reviews.
-    HifzKnown { cursor: u16, picked: u64 },
+    /// `setup`: opened from the setup guide, which it goes back to.
+    HifzKnown { cursor: u16, picked: u64, setup: bool },
     /// After reciting from memory: how it went.
     HifzGrade { cursor: u8 },
     /// After listening: stamp it memorized, or not yet.
     HifzStamp { cursor: u8 },
     /// A part just stamped, full screen, until any input.
     HifzCelebrate { surah: u8, from: u16 },
+    /// The day's reviews are all done, full screen, until any input.
+    HifzDone,
+    /// The learner's name and the rewards: set, add, move, remove.
+    HifzRewards { cursor: u8 },
+    /// The setup guide: one question a screen (`step`), each answer a row.
+    HifzSetup { step: u8, cursor: u8 },
 }
 
 /// The line magnified on the reading screen (double tap; see
@@ -798,7 +805,7 @@ impl App {
     /// to one from another screen deserves a full refresh, as going back to
     /// the page does.
     pub fn full_view(&self) -> bool {
-        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest | Screen::HifzMap | Screen::HifzCelebrate { .. })
+        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest | Screen::HifzMap | Screen::HifzCelebrate { .. } | Screen::HifzDone)
     }
 
     pub fn page(&self) -> u16 {
@@ -860,6 +867,8 @@ impl App {
                 | Screen::HifzItem { .. }
                 | Screen::HifzLesson { .. }
                 | Screen::HifzGoal { .. }
+                | Screen::HifzRewards { .. }
+                | Screen::HifzSetup { .. }
                 | Screen::HifzGrade { .. }
                 | Screen::HifzStamp { .. }
         ) {
@@ -1495,7 +1504,7 @@ impl App {
                 self.screen = Screen::JuzList { cursor: cur - 1 };
             }
             MenuId::Bookmarks => self.screen = Screen::Bookmarks { cursor: 0 },
-            MenuId::Hifz => self.screen = Screen::Hifz { cursor: 0 },
+            MenuId::Hifz => self.screen = self.hifz_entry(),
             MenuId::Progress => self.screen = Screen::Progress { cursor: 0 },
             MenuId::Settings => self.screen = Screen::Settings { cursor: 0 },
             MenuId::Clock => self.screen = Screen::ClockSettings { cursor: 0 },
@@ -1797,7 +1806,10 @@ impl App {
             | Screen::HifzKnown { .. }
             | Screen::HifzGrade { .. }
             | Screen::HifzStamp { .. }
-            | Screen::HifzCelebrate { .. } => {}
+            | Screen::HifzCelebrate { .. }
+            | Screen::HifzDone
+            | Screen::HifzRewards { .. }
+            | Screen::HifzSetup { .. } => {}
         }
         Ok(())
     }
@@ -2083,6 +2095,12 @@ impl<'a> Ui<'a> {
     }
 
     fn preference_row(&mut self, r: u16, label: &str, value: &str) {
+        self.value_row(r, label, value, true);
+    }
+
+    /// A label over its value; `chevron` for a row that opens a screen
+    /// (a row stepped in place has none: its value says `< … >`).
+    fn value_row(&mut self, r: u16, label: &str, value: &str, chevron: bool) {
         let (x, y, w, h) = self.row_rect(r);
         let tall = self.row_h >= 58.0;
         let size = if tall { UI_ZOOM } else { UI_ZOOM - 1 };
@@ -2093,7 +2111,9 @@ impl<'a> Ui<'a> {
         let vx = if tall { x + 18 } else { x + w - 36 - crate::uifont::text_width(&text, 2) as i32 };
         let vy = if tall { y + h - 22 } else { ly };
         crate::uifont::draw_text(self.canvas, &text, vx, vy, 2, 255);
-        crate::uifont::chevron(self.canvas, x + w - 20, y + h / 2, 7, true, 255);
+        if chevron {
+            crate::uifont::chevron(self.canvas, x + w - 20, y + h / 2, 7, true, 255);
+        }
     }
 
     /// Paging controls under the rows, only when the list has more than one page.
