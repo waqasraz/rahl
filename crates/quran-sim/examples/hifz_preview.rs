@@ -46,6 +46,10 @@ fn learner(cat: &Catalog, quran: bool) -> Hifz {
     }
     h.days = vec![TODAY - 6, TODAY - 5, TODAY - 3, TODAY - 1];
     h.rewards.push(Reward { at: 12, text: "Bike ride with Baba".into() });
+    // A near goal set five days ago: three surahs, or five pages, in three weeks.
+    if let Some(s) = h.stretches(cat).get(if quran { 3 } else { 2 }) {
+        h.set_target(s, TODAY - 5, 21);
+    }
     h
 }
 

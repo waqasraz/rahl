@@ -179,13 +179,26 @@ children begin) or from An-Naba on, Juz 29-30, or the whole Quran from
 Al-Baqarah on or from An-Nas back.
 
 The dashboard keeps the lesson, Start next review, the surah/page library,
-Choose / change lesson, Progress map and Settings & goals in fixed
+Choose / change lesson, Progress map, Next goal and Settings & goals in fixed
 positions, the day's work first. Start next review shows the remaining
 scheduled count; when none are scheduled, the same row opens the library
 for optional practice. After a review the cursor waits on the next one, and
 the day's last review ends on a "Done for today" screen. What is reviewed
 today comes off the Daily review amount, so the day does finish even with a
 backlog.
+
+Next goal sets a near goal, where Finish by is for the whole set. It asks
+how far to get from the first part not yet memorized (the next surah or
+page, 2, 3, 5 or 10 of them, the rest of a long surah, the rest of the juz)
+and then by when (a week to a year, only the days that suit the stretch,
+each with the pace it asks for: "a surah every 4 days"). The dashboard row
+shows the goal, its day and the count ("At-Takathur by Sat 21 Nov: 1 of 3
+surahs"), a note under the rows says what is left and whether the learner is
+on pace, and the Done for today and sleep screens carry it too. The stamp
+that reaches the goal says so on the celebration screen (and how many days
+early), and the next tap opens Next goal to choose another. It is the state
+file's `hifz_target=start,end,surah,ayah,surah,ayah` line (the days, and the
+first ayah of its first and last parts), or `hifz_target=off`.
 
 Settings & goals → Reviews checked by says who checks the day's reviews: the
 learner alone (the words hidden, an ayah shown at each tap, then "how did it
@@ -245,7 +258,8 @@ reviewed all the same.
   drawn as its juz, each filling as its pages are memorized; a tap on one
   lists its pages. Chosen as the sleep screen (Settings & goals, or Clock &
   sleep) it shows the lesson, completed and remaining reviews, the next review's
-  surah/ayat/page, the goal deadline and required weekly pace, a labeled
+  surah/ayat/page, the near goal (else the whole set's deadline and required
+  weekly pace), a labeled
   progress map, the week (days with work
   against a target of days a week, so a missed day does not break
   anything) and the next reward.

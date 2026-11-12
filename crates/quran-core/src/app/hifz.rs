@@ -10,6 +10,10 @@
 //! - **A part** (`Screen::HifzItem`): practise it, have it heard, say it
 //!   was prayed with, start over. A part is a short surah, or a page of a
 //!   long one ([`crate::hifz::Part`]).
+//! - **Next goal** (`Screen::HifzTarget`): a near goal, a few surahs or
+//!   pages (or the rest of the juz) by a day a few weeks off, where the
+//!   deadline in Settings & goals is for the whole set. Reaching it is
+//!   celebrated and leads to choosing the next.
 //! - **Already memorized** (`Screen::HifzKnown`): the juz a learner knows
 //!   from before, added to the reviews spread over the coming weeks.
 //! - **Sessions** run on the reading screen itself, so the page is drawn,
@@ -32,7 +36,7 @@ use super::{Action, App, Confirm, Event, Keyboard, KeyboardPurpose, MenuId, Scre
 use crate::cache::GlyphCache;
 use crate::canvas::Canvas;
 use crate::fonts::FontSource;
-use crate::hifz::{ayah_count, Catalog, Entry, Grade, Hifz, Part, PartKey, Reward, Shade, Stage, WordRef, BUDGETS, REWARDS_KEPT, SETS, SHAKY_MISTAKES};
+use crate::hifz::{ayah_count, Catalog, Day, Entry, Grade, Hifz, Part, PartKey, Reward, Shade, Stage, Stretch, TargetStatus, WordRef, BUDGETS, REWARDS_KEPT, SETS, SHAKY_MISTAKES};
 use crate::layout::{LayoutConfig, PageLayout};
 use crate::time;
 use crate::uifont;
@@ -180,6 +184,7 @@ fn is_hifz(screen: &Screen) -> bool {
             | Screen::HifzDone
             | Screen::HifzRewards { .. }
             | Screen::HifzSetup { .. }
+            | Screen::HifzTarget { .. }
     )
 }
 
@@ -193,6 +198,8 @@ enum HomeRow {
     Map,
     Surahs,
     SetLesson,
+    /// The near goal.
+    Target,
     Goal,
     /// The setup guide.
     Setup,
@@ -242,6 +249,92 @@ const SETUP_BUDGETS: [u16; 6] = [2, 4, 8, 20, 40, 80];
 const SETUP_DAYS: [u8; 5] = [3, 4, 5, 6, 7];
 /// Months to the goal offered, in turn (0: no goal).
 const GOAL_MONTHS: [i32; 10] = [0, 1, 2, 3, 4, 6, 9, 12, 18, 24];
+
+/// Days to a near goal, and what each is called; [`target_days`] offers
+/// the ones that suit a stretch.
+const TARGET_DAYS: [(i32, &str); 10] = [(7, "1 week"), (14, "2 weeks"), (21, "3 weeks"), (30, "1 month"), (42, "6 weeks"), (61, "2 months"), (91, "3 months"), (183, "6 months"), (274, "9 months"), (365, "1 year")];
+/// The most of them offered at once (a screen of rows and its notes).
+const TARGET_DAYS_SHOWN: usize = 8;
+/// Days a page a near goal's "by when" opens on: a gentle pace, there to
+/// be changed.
+const TARGET_DAYS_A_PAGE: f32 = 14.0;
+/// The slowest pace offered, in days a page, and the fastest, in pages a
+/// week: three surahs are not offered six months, nor a juz one week.
+const TARGET_SLOWEST: f32 = 42.0;
+const TARGET_FASTEST: f32 = 14.0;
+
+/// The days to offer for a stretch of `pages` pages: those between the
+/// fastest and the slowest pace (the first three weeks always, however
+/// short the stretch), the longer ones kept when there are too many.
+fn target_days(pages: f32) -> Vec<(i32, &'static str)> {
+    let longest = (pages * TARGET_SLOWEST).max(21.0);
+    let mut days: Vec<(i32, &'static str)> = TARGET_DAYS.iter().copied().filter(|&(d, _)| d as f32 <= longest && pages * 7.0 / d as f32 <= TARGET_FASTEST).collect();
+    let extra = days.len().saturating_sub(TARGET_DAYS_SHOWN);
+    days.drain(..extra);
+    days
+}
+
+/// What a stretch of parts is counted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    /// Whole surahs, each one.
+    Surahs,
+    /// Pages of long surahs, each one (whatever share of its page it has).
+    Pages,
+    /// Some of each: by their length in pages.
+    Mixed,
+}
+
+impl Unit {
+    /// What `parts` are counted in.
+    fn of(parts: &[&Part]) -> Unit {
+        if parts.iter().all(|p| p.whole()) {
+            Unit::Surahs
+        } else if parts.iter().all(|p| !p.whole()) {
+            Unit::Pages
+        } else {
+            Unit::Mixed
+        }
+    }
+}
+
+/// The near goal as the screens word it.
+struct TargetView {
+    /// What reaching it is called: "Al-Fil", "Juz 30", "page 12".
+    name: String,
+    unit: Unit,
+    end: Day,
+    /// How it stands today (None without the clock).
+    status: Option<TargetStatus>,
+}
+
+impl TargetView {
+    /// "2 of 5 surahs", "3 of 20 pages".
+    fn count(&self, s: &TargetStatus) -> String {
+        let pages = |n: u32| if n == 1 { "page" } else { "pages" };
+        match self.unit {
+            Unit::Surahs => format!("{} of {} {}", s.parts, s.of, if s.of == 1 { "surah" } else { "surahs" }),
+            Unit::Pages => format!("{} of {} {}", s.parts, s.of, pages(s.of as u32)),
+            Unit::Mixed => {
+                let total = (libm::roundf(s.pace.total) as u32).max(1);
+                format!("{} of {total} {}", (libm::roundf(s.pace.done) as u32).min(total), pages(total))
+            }
+        }
+    }
+
+    /// One line on where it stands: reached, the day passed, or the day
+    /// and the count. None without the clock.
+    fn line(&self, today: Day) -> Option<String> {
+        let s = self.status?;
+        Some(if s.reached() {
+            format!("Goal reached: {}", self.name)
+        } else if s.pace.days_left < 0 {
+            format!("Goal: {}, {}", self.name, self.count(&s))
+        } else {
+            format!("Goal: {} by {}, {}", self.name, short_date(self.end, today), self.count(&s))
+        })
+    }
+}
 
 /// What a row screen's event came to.
 enum Picked {
@@ -647,6 +740,18 @@ impl App {
                     Picked::Moved(a) => a,
                 }
             }
+            Screen::HifzTarget { step, cursor, pick } => {
+                let n = self.target_rows(idx, &cat, step, pick).len() as u8;
+                match self.rows_event(ev, cursor, n, |c| Screen::HifzTarget { step, cursor: c, pick }) {
+                    Picked::Row(r) => self.target_pick(&cat, step, pick, r),
+                    Picked::Back if step == 0 => self.back_home(&cat, HomeRow::Target),
+                    Picked::Back => {
+                        self.screen = Screen::HifzTarget { step: 0, cursor: pick, pick: 0 };
+                        Action::Redraw { full: false }
+                    }
+                    Picked::Moved(a) => a,
+                }
+            }
             Screen::HifzKnown { cursor, picked, setup } => self.handle_known(ev, &cat, cursor, picked, setup),
             Screen::HifzGrade { cursor } => match self.rows_event(ev, cursor, 4, |c| Screen::HifzGrade { cursor: c }) {
                 Picked::Row(r) => self.grade(&cat, r),
@@ -663,6 +768,11 @@ impl App {
             }
             Screen::HifzCelebrate { .. } | Screen::HifzDone => match ev {
                 Event::Bookmark => Action::None,
+                // The stamp that reached the near goal: on to the next one.
+                _ if matches!(screen, Screen::HifzCelebrate { surah, from } if self.target_reached_by(&cat, surah, from)) => {
+                    self.screen = Screen::HifzTarget { step: 0, cursor: 0, pick: 0 };
+                    Action::Redraw { full: true }
+                }
                 _ => {
                     self.screen = Screen::Hifz { cursor: 0 };
                     Action::Redraw { full: true }
@@ -716,7 +826,7 @@ impl App {
     }
 
     /// Stable shortcuts, the day's work first: lesson, next review, library,
-    /// lesson editor, map, settings.
+    /// lesson editor, map, the near goal, settings.
     fn home_rows(&self, cat: &Catalog) -> Vec<HomeRow> {
         let plan = self.state.hifz.plan(cat, self.today());
         let review = plan.reviews().next().map(HomeRow::Review).unwrap_or(HomeRow::Done);
@@ -726,6 +836,7 @@ impl App {
             HomeRow::Surahs,
             HomeRow::SetLesson,
             HomeRow::Map,
+            HomeRow::Target,
             HomeRow::Goal,
             HomeRow::Setup,
         ]
@@ -795,7 +906,7 @@ impl App {
             SETUP_BUDGET => SETUP_BUDGETS.iter().map(|&b| capitalized(&pages_text(b))).collect(),
             SETUP_WEEK => SETUP_DAYS.iter().map(|d| if *d == 7 { String::from("Every day") } else { format!("{d} days a week") }).collect(),
             SETUP_CHECK => alloc::vec![String::from("Me, on my own"), String::from("A listener (parent, teacher)")],
-            _ => alloc::vec![String::from(if h.lesson.is_some() { "Go to the lesson" } else { "Choose the first lesson" }), String::from("Name & rewards"), String::from("Go to Memorize")],
+            _ => alloc::vec![String::from(if h.lesson.is_some() { "Go to the lesson" } else { "Choose the first lesson" }), String::from("Name & rewards"), String::from("Choose a first goal"), String::from("Go to Memorize")],
         }
     }
 
@@ -839,6 +950,7 @@ impl App {
                         }
                     },
                     1 => Screen::HifzRewards { cursor: 0 },
+                    2 => self.target_screen(),
                     _ => Screen::Hifz { cursor: 0 },
                 };
                 return Action::Save;
@@ -927,6 +1039,10 @@ impl App {
                     None => self.next_lesson(cat),
                 };
                 self.screen = Screen::HifzLesson { surah, from, to, cursor: 0 };
+                Action::Redraw { full: false }
+            }
+            HomeRow::Target => {
+                self.screen = self.target_screen();
                 Action::Redraw { full: false }
             }
             HomeRow::Goal => {
@@ -1184,6 +1300,168 @@ impl App {
         Action::Save
     }
 
+    // ------------------------------------------------------------ the near goal
+
+    /// What Next goal opens: its first question, or (a goal needs the
+    /// date) a notice while the clock is not set.
+    fn target_screen(&self) -> Screen {
+        if self.today().is_none() {
+            return Screen::Notice {
+                title: String::from("Set the clock first"),
+                lines: alloc::vec![String::from("A goal needs the date: join Wi-Fi in Wi-Fi & updates and the clock sets itself.")],
+                back: alloc::boxed::Box::new(Screen::Hifz { cursor: 0 }),
+            };
+        }
+        Screen::HifzTarget { step: 0, cursor: 0, pick: 0 }
+    }
+
+    /// `to` is the last part of its juz in the learning order.
+    fn ends_juz(&self, cat: &Catalog, to: &Part) -> bool {
+        let order = self.state.hifz.order(cat);
+        let next = order.iter().position(|p| p.key() == to.key()).and_then(|i| order.get(i + 1));
+        !next.is_some_and(|n| n.juz == to.juz)
+    }
+
+    /// What reaching `to` is called: its juz when it ends one (and the
+    /// stretch is `many` parts), its surah when it ends that, else its page.
+    fn reach_name(&self, idx: &PackIndex<'_>, cat: &Catalog, to: &Part, many: bool) -> String {
+        if many && self.ends_juz(cat, to) {
+            format!("Juz {}", to.juz)
+        } else if to.to == ayah_count(to.surah) {
+            Self::surah_name(idx, to.surah)
+        } else if to.page > 0 {
+            format!("page {}", to.page)
+        } else {
+            Self::part_name(idx, to)
+        }
+    }
+
+    /// The near goal in the screens' words. None when there is none, or it
+    /// is not in the set being memorized.
+    fn target_view(&self, idx: &PackIndex<'_>, cat: &Catalog) -> Option<TargetView> {
+        let h = &self.state.hifz;
+        let t = h.target?;
+        let parts = h.target_parts(cat)?;
+        Some(TargetView {
+            name: self.reach_name(idx, cat, parts.last()?, parts.len() > 1),
+            unit: Unit::of(&parts),
+            end: t.end,
+            status: self.today().and_then(|d| h.target_status(cat, d)),
+        })
+    }
+
+    /// The stamp of the part at (`surah`, `from`) reached the near goal.
+    fn target_reached_by(&self, cat: &Catalog, surah: u8, from: u16) -> bool {
+        let h = &self.state.hifz;
+        self.today().and_then(|t| h.target_status(cat, t)).is_some_and(|s| s.reached()) && h.target_parts(cat).is_some_and(|ps| ps.iter().any(|p| p.surah == surah && p.from == from))
+    }
+
+    /// The Memorize row's second line on the near goal.
+    fn target_value(&self, idx: &PackIndex<'_>, cat: &Catalog) -> String {
+        let Some(v) = self.target_view(idx, cat) else {
+            return String::from(if self.state.hifz.target.is_some() { "Not in this set. Tap to choose another" } else { "A few surahs or pages, by a day you choose" });
+        };
+        let name = capitalized(&v.name);
+        match (v.status, self.today()) {
+            (Some(s), _) if s.reached() => format!("{name} reached! Tap to choose the next"),
+            (Some(s), _) if s.pace.days_left < 0 => format!("{name}: {}. Tap for a new day", v.count(&s)),
+            (Some(s), Some(t)) => format!("{name} by {}: {}", short_date(v.end, t), v.count(&s)),
+            _ => format!("{name}: set the clock to follow it"),
+        }
+    }
+
+    /// A note on the near goal's pace while it is running: what is left,
+    /// the days, the pace that takes, and whether the learner is on it.
+    fn target_note(&self, idx: &PackIndex<'_>, cat: &Catalog) -> Option<String> {
+        let v = self.target_view(idx, cat)?;
+        let s = v.status.filter(|s| !s.reached() && s.pace.days_left >= 0)?;
+        let (parts, pages) = (s.of - s.parts, s.pace.total - s.pace.done);
+        let when = match s.pace.days_left {
+            0 => String::from("by today"),
+            1 => String::from("by tomorrow"),
+            n => format!("in {n} days"),
+        };
+        let rate = rate_text(v.unit, parts, pages, s.pace.days_left).map(|r| format!(", {r}")).unwrap_or_default();
+        // A tenth of the stretch either way is on pace.
+        let slack = s.pace.total * 0.1;
+        let pace = match s.pace.ahead() {
+            a if a > slack => "Ahead of pace",
+            a if a < -slack => "A little behind",
+            _ => "On pace",
+        };
+        Some(format!("Goal: {} to go {when}{rate}. {pace}.", amount(v.unit, parts, pages)))
+    }
+
+    /// The rows of Next goal, each a label and a line under it. Step 0:
+    /// the stretches on offer and "No goal for now"; step 1: the days on
+    /// offer for stretch `pick`, each with the pace it asks for.
+    fn target_rows(&self, idx: &PackIndex<'_>, cat: &Catalog, step: u8, pick: u8) -> Vec<(String, String)> {
+        let h = &self.state.hifz;
+        let stretches = h.stretches(cat);
+        if step == 0 {
+            let mut rows: Vec<(String, String)> = stretches.iter().filter_map(|s| self.stretch_row(idx, cat, s)).collect();
+            rows.push((String::from("No goal for now"), String::from(if h.target.is_some() { "Take the goal off" } else { "Learn at your own pace" })));
+            return rows;
+        }
+        let (Some(s), Some(today)) = (stretches.get(pick as usize), self.today()) else { return Vec::new() };
+        let unit = h.span(cat, s.from, s.to).map_or(Unit::Mixed, |ps| Unit::of(&ps));
+        target_days(s.pages)
+            .into_iter()
+            .map(|(days, label)| {
+                let rate = rate_text(unit, s.parts, s.pages, days).map(|r| format!(": {r}")).unwrap_or_default();
+                (String::from(label), format!("by {}{rate}", short_date(today + days, today)))
+            })
+            .collect()
+    }
+
+    /// A stretch as a row of Next goal: "3 surahs / up to Al-Ikhlas",
+    /// "Finish Juz 30 / 35 surahs, up to An-Naba", "5 pages / up to page 7".
+    fn stretch_row(&self, idx: &PackIndex<'_>, cat: &Catalog, s: &Stretch) -> Option<(String, String)> {
+        let parts = self.state.hifz.span(cat, s.from, s.to)?;
+        let to = *parts.last()?;
+        let unit = Unit::of(&parts);
+        let many = s.parts > 1;
+        let size = amount(unit, s.parts, s.pages);
+        let ends_surah = to.to == ayah_count(to.surah);
+        let end = if ends_surah { Self::surah_name(idx, to.surah) } else { format!("page {}", to.page) };
+        Some(if many && self.ends_juz(cat, to) {
+            (format!("Finish Juz {}", to.juz), format!("{size}, up to {end}"))
+        } else if many && ends_surah && !to.whole() {
+            (format!("Finish {}", Self::surah_name(idx, to.surah)), format!("{size}, up to page {}", to.page))
+        } else if to.whole() && !many {
+            (String::from("Next surah"), format!("{}, {}", Self::surah_name(idx, to.surah), ayat(to.ayat())))
+        } else if !many {
+            (String::from("Next page"), format!("{}, page {}", Self::part_name(idx, to), to.page))
+        } else {
+            (capitalized(&size), format!("up to {end}"))
+        })
+    }
+
+    /// Row `r` of Next goal picked. Step 0: a stretch leads to "by when"
+    /// (the cursor on a gentle pace), the last row takes the goal off;
+    /// step 1 sets the goal from today.
+    fn target_pick(&mut self, cat: &Catalog, step: u8, pick: u8, r: u8) -> Action {
+        let stretches = self.state.hifz.stretches(cat);
+        if step == 0 {
+            let Some(s) = stretches.get(r as usize) else {
+                self.state.hifz.target = None;
+                self.back_home(cat, HomeRow::Target);
+                return Action::Save;
+            };
+            let gentle = (s.pages * TARGET_DAYS_A_PAGE) as i32;
+            let days = target_days(s.pages);
+            let cursor = (0..days.len()).min_by_key(|&i| (days[i].0 - gentle).abs()).unwrap_or(0) as u8;
+            self.screen = Screen::HifzTarget { step: 1, cursor, pick: r };
+            return Action::Redraw { full: false };
+        }
+        let (Some(s), Some(today)) = (stretches.get(pick as usize), self.today()) else { return self.back_home(cat, HomeRow::Target) };
+        let offered = target_days(s.pages);
+        let Some(&(days, _)) = offered.get((r as usize).min(offered.len().saturating_sub(1))) else { return self.back_home(cat, HomeRow::Target) };
+        self.state.hifz.set_target(s, today, days);
+        self.back_home(cat, HomeRow::Target);
+        Action::Save
+    }
+
     /// The rows of Name & rewards: the name, each reward, and "Add a
     /// reward" while there is room for one.
     fn reward_rows(&self) -> u8 {
@@ -1425,9 +1703,10 @@ impl App {
                 Some(p) => self.render_celebrate(idx, &cat, p, fonts, canvas, cache),
                 None => return false,
             },
-            Screen::HifzDone => self.render_done(&cat, canvas),
+            Screen::HifzDone => self.render_done(idx, &cat, canvas),
             Screen::HifzRewards { cursor } => self.render_rewards(&cat, *cursor, fonts, canvas, cache),
             Screen::HifzSetup { step, cursor } => self.render_setup(&cat, *step, *cursor, fonts, canvas, cache),
+            Screen::HifzTarget { step, cursor, pick } => self.render_target(idx, &cat, *step, *cursor, *pick, fonts, canvas, cache),
             _ => return false,
         }
         true
@@ -1461,6 +1740,8 @@ impl App {
     fn render_home(&self, idx: &PackIndex<'_>, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let rows = self.home_rows(cat);
         let h = &self.state.hifz;
+        let target = self.target_value(idx, cat);
+        let goal = self.target_note(idx, cat);
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Memorize");
         for (i, row) in rows.iter().enumerate() {
@@ -1490,6 +1771,7 @@ impl App {
                     };
                     ui.preference_row(r, "Choose / change lesson", &v);
                 }
+                HomeRow::Target => ui.preference_row(r, "Next goal", &target),
                 HomeRow::Goal => {
                     let v = match (h.goal, self.today()) {
                         (Some((_, end)), Some(t)) => format!("finish by {}", short_date(end, t)),
@@ -1506,6 +1788,9 @@ impl App {
             let days = h.week(t).iter().filter(|&&d| d).count();
             notes.push(format!("This week: {days} of {} days.", h.week_target));
         }
+        // The near goal's pace takes the place of the how-to line below.
+        let running = goal.is_some();
+        notes.extend(goal);
         if let Some((r, left)) = h.next_reward(cat) {
             notes.push(format!("{} more {} to: {}", left, self.unit(cat, left), r.text));
         }
@@ -1515,11 +1800,13 @@ impl App {
             let plan = h.plan(cat, self.today());
             let left = plan.reviews().count();
             notes.push(if left == 0 && !plan.done.is_empty() { format!("Reviews today: all {} done.", plan.done.len()) } else { format!("Reviews today: {} done, {left} left.", plan.done.len()) });
-            notes.push(String::from(if h.listener {
-                "Review: recite to your listener, who taps each word that slips, then Done."
-            } else {
-                "Review: recite from memory, tap to reveal each ayah, then say how it went."
-            }));
+            if !running {
+                notes.push(String::from(if h.listener {
+                    "Review: recite to your listener, who taps each word that slips, then Done."
+                } else {
+                    "Review: recite from memory, tap to reveal each ayah, then say how it went."
+                }));
+            }
         }
         let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
         ui.notes(n, &refs);
@@ -1670,7 +1957,7 @@ impl App {
         let mut notes: Vec<String> = Vec::new();
         notes.push(String::from(match cursor {
             GOAL_SET => "Your learning set. What you have memorized is kept when you change it.",
-            GOAL_FINISH => "An optional deadline, in months from today. No deadline: learn at your own pace.",
+            GOAL_FINISH => "An optional deadline for the whole set, in months from today. For a nearer one, see Next goal on Memorize.",
             GOAL_BUDGET => "About this much to review each day. A whole part may be a little more.",
             GOAL_WEEK => "Days of practice to aim for in any seven days. A missed day breaks nothing.",
             GOAL_CHECK => "A listener follows the text and taps the words that slip; on your own, you recite and check each ayah.",
@@ -1753,6 +2040,39 @@ impl App {
         ui.notes(rows.len() as u16, &refs);
     }
 
+    /// Next goal: how far to get, then by when; each answer a row with a
+    /// line under it, and notes on the goal in effect.
+    #[allow(clippy::too_many_arguments)]
+    fn render_target(&self, idx: &PackIndex<'_>, cat: &Catalog, step: u8, cursor: u8, pick: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+        let h = &self.state.hifz;
+        let rows = self.target_rows(idx, cat, step, pick);
+        let view = self.target_view(idx, cat);
+        let today = self.today();
+        let mut notes: Vec<String> = Vec::new();
+        if step == 0 {
+            match (&view, view.as_ref().and_then(|v| v.status), today) {
+                (Some(v), Some(s), _) if s.reached() => notes.push(format!("{} reached, masha'Allah! Choose the next goal.", capitalized(&v.name))),
+                (Some(v), Some(s), _) if s.pace.days_left < 0 => notes.push(format!("The day for {} has passed with {}. Choose it again with a new day, or another.", v.name, v.count(&s))),
+                (Some(v), Some(s), Some(t)) => notes.push(format!("Now: {} by {}, {}. A new choice starts from today.", v.name, short_date(v.end, t), v.count(&s))),
+                _ => {}
+            }
+            notes.push(String::from(if rows.len() > 1 { "A goal you can reach soon: choose how far to get, then the day to get there by." } else { "The whole set is memorized: nothing is left to aim for here." }));
+        } else if let Some(s) = h.stretches(cat).get(pick as usize) {
+            let unit = h.span(cat, s.from, s.to).map_or(Unit::Mixed, |ps| Unit::of(&ps));
+            let size = capitalized(&amount(unit, s.parts, s.pages));
+            notes.push(if unit == Unit::Surahs { format!("{size} to memorize, {} in all.", amount(Unit::Mixed, s.parts, s.pages)) } else { format!("{size} to memorize.") });
+            notes.push(String::from("Choose a day you can keep. Memorize and the sleep screen show the pace, and it can be changed whenever you like."));
+        }
+        let mut ui = Ui::new(self, fonts, canvas, cache);
+        ui.title(if step == 0 { "Next goal" } else { "By when?" });
+        for (i, (label, value)) in rows.iter().enumerate() {
+            ui.preference_outline(i as u16, i as u8 == cursor);
+            ui.preference_row(i as u16, label, value);
+        }
+        let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
+        ui.notes(rows.len() as u16, &refs);
+    }
+
     /// Name & rewards: the learner's name, each reward with the count it
     /// is earned at, and a row to add one.
     fn render_rewards(&self, cat: &Catalog, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
@@ -1784,7 +2104,7 @@ impl App {
 
     /// The day's reviews all done, full screen: how many, the week, the
     /// tally and the next reward.
-    fn render_done(&self, cat: &Catalog, canvas: &mut Canvas) {
+    fn render_done(&self, idx: &PackIndex<'_>, cat: &Catalog, canvas: &mut Canvas) {
         let c = self.ui_cfg();
         let h = &self.state.hifz;
         let today = self.today();
@@ -1826,6 +2146,10 @@ impl App {
         }
         centred(canvas, &format!("{} memorized", self.tally_text(cat)), cx, y, mid, 255);
         y += mid * 1.8;
+        if let Some(line) = today.and_then(|t| self.target_view(idx, cat)?.line(t)) {
+            centred(canvas, &line, cx, y, small, 200);
+            y += small * 1.8;
+        }
         if let Some((r, left)) = h.next_reward(cat) {
             for line in wrap(&format!("{} more {} to: {}", left, self.unit(cat, left), r.text), small, (w - 2 * m - 60) as f32).into_iter().take(2) {
                 centred(canvas, &line, cx, y, small, 200);
@@ -2238,7 +2562,13 @@ impl App {
         }
         uifont::draw_text_px(canvas, &format!("{} memorized", self.tally_text(&cat)), left, y, px(17.0), 255);
         y += px(30.0);
-        if let Some((_, end)) = h.goal {
+        // The near goal when there is one, else the whole set's deadline.
+        if let Some(line) = today.and_then(|t| self.target_view(idx, &cat)?.line(t)) {
+            for part in wrap(&line, px(15.0), room).into_iter().take(2) {
+                uifont::draw_text_px(canvas, &part, left, y, px(15.0), 255);
+                y += px(22.0);
+            }
+        } else if let Some((_, end)) = h.goal {
             if let Some(t) = today {
                 let status = h.goal_status(&cat, t).unwrap();
                 let text = if status.done >= status.total {
@@ -2254,7 +2584,7 @@ impl App {
                 }
             }
         } else {
-            uifont::draw_text_px(canvas, "Set a deadline in Memorize > Settings & goals", left, y, px(14.0), 200);
+            uifont::draw_text_px(canvas, "Set a goal in Memorize > Next goal", left, y, px(14.0), 200);
             y += px(24.0);
         }
         if let Some((r, left_n)) = h.next_reward(&cat) {
@@ -2297,6 +2627,17 @@ impl App {
         }
         centred(canvas, &self.tally_text(cat), cx, y, mid, 255);
         y += mid * 1.8;
+        if self.target_reached_by(cat, p.surah, p.from) {
+            if let Some(v) = self.target_view(idx, cat) {
+                let early = match v.status.map_or(0, |s| s.pace.days_left) {
+                    i32::MIN..=0 => String::new(),
+                    1 => String::from(", a day early"),
+                    n => format!(", {n} days early"),
+                };
+                centred(canvas, &format!("Goal reached: {}{early}!", v.name), cx, y, mid, 255);
+                y += mid * 1.8;
+            }
+        }
         let have = h.tally(cat).parts;
         if let Some(r) = h.last_reward(cat).filter(|r| r.at == have) {
             centred(canvas, &format!("Reward earned: {}", r.text), cx, y, mid, 255);
@@ -2485,6 +2826,35 @@ fn pages_text(quarters: u16) -> String {
     }
 }
 
+/// How much a stretch is: "3 surahs", "5 pages" (a page of a surah
+/// each), or for some of each their length, to the whole page from one up
+/// and the quarter below ("12 pages", "half a page").
+fn amount(unit: Unit, parts: u16, pages: f32) -> String {
+    match unit {
+        Unit::Surahs => format!("{parts} {}", if parts == 1 { "surah" } else { "surahs" }),
+        Unit::Pages => format!("{parts} {}", if parts == 1 { "page" } else { "pages" }),
+        Unit::Mixed if pages >= 1.0 => pages_text(libm::roundf(pages) as u16 * 4),
+        Unit::Mixed => pages_text((libm::roundf(pages * 4.0) as u16).max(1)),
+    }
+}
+
+/// The pace `parts` parts (`pages` pages) in `days` days ask for: "a surah
+/// every 4 days", "about half a page a week". None for a single surah,
+/// which has no pace but its day.
+fn rate_text(unit: Unit, parts: u16, pages: f32, days: i32) -> Option<String> {
+    let days = days.max(1);
+    if unit == Unit::Surahs {
+        return match (parts, days / parts.max(1) as i32) {
+            (0 | 1, _) => None,
+            (n, 0) => Some(format!("{} surahs a day", (n as i32 + days - 1) / days)),
+            (_, 1) => Some(String::from("a surah a day")),
+            (_, each) => Some(format!("a surah every {each} days")),
+        };
+    }
+    let quarters = |pages: f32| pages_text((libm::ceilf(pages * 4.0) as u16).max(1));
+    Some(if days < 7 { format!("about {} a day", quarters(pages / days as f32)) } else { format!("about {} a week", quarters(pages * 7.0 / days as f32)) })
+}
+
 /// "3 months", "1 year", "18 months", "2 years".
 fn months_text(m: i32) -> String {
     match m {
@@ -2622,9 +2992,9 @@ mod tests {
         let cat = Catalog::from_pack(&idx);
         let mut a = app(&idx);
         let rows = a.home_rows(&cat);
-        assert_eq!(rows.len(), 7);
-        // The day's work first, the settings and the guide last.
-        assert_eq!((rows[0], rows[5], rows[6]), (HomeRow::Lesson, HomeRow::Goal, HomeRow::Setup));
+        assert_eq!(rows.len(), 8);
+        // The day's work first; the goals, the settings and the guide last.
+        assert_eq!((rows[0], rows[5], rows[6], rows[7]), (HomeRow::Lesson, HomeRow::Target, HomeRow::Goal, HomeRow::Setup));
         let HomeRow::Review(key) = rows[1] else { panic!("expected review") };
         a.home_activate(&idx, &cat, rows[1]);
         assert_eq!(a.session.as_ref().unwrap().surah, key.surah);
@@ -2766,6 +3136,95 @@ mod tests {
         // Without the clock the deadline is skipped.
         a.now = None;
         assert_eq!(a.setup_next(SETUP_KNOWN), SETUP_BUDGET);
+    }
+
+    /// Next goal: how far, then by when; the stamp that reaches it leads
+    /// to choosing the next; the last row takes it off.
+    #[test]
+    fn a_near_goal_is_chosen_followed_and_renewed() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        let mut a = app(&idx);
+        let part = |s: u8| *cat.containing(s, 1).unwrap();
+        assert_eq!(a.target_value(&idx, &cat), "A few surahs or pages, by a day you choose");
+        a.back_home(&cat, HomeRow::Target);
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::HifzTarget { step: 0, cursor: 0, pick: 0 });
+        // From An-Nas: the next surah, 2, 3, 5, 10 of them, the juz; and
+        // "No goal for now".
+        let rows = a.target_rows(&idx, &cat, 0, 0);
+        let labels: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(labels, ["Next surah", "2 surahs", "3 surahs", "5 surahs", "10 surahs", "Finish Juz 30", "No goal for now"]);
+        assert_eq!((rows[0].1.as_str(), rows[2].1.as_str(), rows[5].1.as_str()), ("S114, 6 ayat", "up to S112", "37 surahs, up to S78"));
+        // Three surahs, in two weeks.
+        a.handle(Event::Down, &idx);
+        a.handle(Event::Down, &idx);
+        a.handle(Event::Select, &idx);
+        assert!(matches!(a.screen, Screen::HifzTarget { step: 1, pick: 2, .. }));
+        let when = a.target_rows(&idx, &cat, 1, 2);
+        // Three short surahs: up to three weeks, no further.
+        assert_eq!(when.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(), ["1 week", "2 weeks", "3 weeks"]);
+        // A juz: three weeks to a year.
+        let juz = target_days(20.0);
+        assert_eq!((juz.len(), juz[0].1, juz[7].1), (8, "3 weeks", "1 year"));
+        assert!(when[1].1.ends_with(": a surah every 4 days"), "{}", when[1].1);
+        a.screen = Screen::HifzTarget { step: 1, cursor: 1, pick: 2 };
+        assert_eq!(a.handle(Event::Select, &idx), Action::Save);
+        let t = a.state.hifz.target.unwrap();
+        assert_eq!((t.start, t.end, t.from.surah, t.to.surah), (DAY, DAY + 14, 114, 112));
+        assert_eq!(a.screen, Screen::Hifz { cursor: 5 });
+        assert!(a.target_value(&idx, &cat).ends_with(": 0 of 3 surahs"));
+        assert_eq!(a.target_note(&idx, &cat).as_deref(), Some("Goal: 3 surahs to go in 14 days, a surah every 4 days. On pace."));
+        // The state file carries it.
+        assert_eq!(Persisted::from_text(&a.state.to_text()).hifz.target, Some(t));
+        // A stamp inside the goal goes back to Memorize; the one that
+        // reaches it goes on to the next goal.
+        a.state.hifz.listened(&part(114), &[], true, Some(DAY));
+        a.screen = Screen::HifzCelebrate { surah: 114, from: 1 };
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::Hifz { cursor: 0 });
+        for s in [113, 112] {
+            a.state.hifz.listened(&part(s), &[], true, Some(DAY));
+        }
+        assert_eq!(a.target_value(&idx, &cat), "S112 reached! Tap to choose the next");
+        assert_eq!(a.target_note(&idx, &cat), None);
+        a.screen = Screen::HifzCelebrate { surah: 112, from: 1 };
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::HifzTarget { step: 0, cursor: 0, pick: 0 });
+        // The next ones start after it.
+        assert_eq!(a.target_rows(&idx, &cat, 0, 0)[0].1, "S111, 5 ayat");
+        // Back from "by when" is "how far"; the last row takes the goal off.
+        a.screen = Screen::HifzTarget { step: 1, cursor: 0, pick: 3 };
+        a.handle(Event::Back, &idx);
+        assert_eq!(a.screen, Screen::HifzTarget { step: 0, cursor: 3, pick: 0 });
+        a.screen = Screen::HifzTarget { step: 0, cursor: 6, pick: 0 };
+        assert_eq!(a.handle(Event::Select, &idx), Action::Save);
+        assert_eq!(a.state.hifz.target, None);
+        // Without the clock there is no day to set.
+        a.now = None;
+        a.home_activate(&idx, &cat, HomeRow::Target);
+        assert!(matches!(a.screen, Screen::Notice { .. }));
+    }
+
+    /// A set learned page by page is offered pages, and its goal counts them.
+    #[test]
+    fn a_near_goal_of_a_paged_set_counts_pages() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        let mut a = app(&idx);
+        (a.state.hifz.first, a.state.hifz.last, a.state.hifz.downward) = (1, 114, false);
+        a.state.hifz.add_known(&[cat.containing(1, 1).unwrap()], Some(DAY));
+        let rows = a.target_rows(&idx, &cat, 0, 0);
+        let labels: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+        assert_eq!(labels, ["Next page", "2 pages", "3 pages", "5 pages", "10 pages", "Finish Juz 1", "Finish S2", "No goal for now"], "{rows:?}");
+        let five = labels.iter().position(|l| *l == "5 pages").unwrap() as u8;
+        a.target_pick(&cat, 0, 0, five);
+        a.target_pick(&cat, 1, five, 3);
+        assert!(a.target_value(&idx, &cat).ends_with(": 0 of 5 pages"), "{}", a.target_value(&idx, &cat));
+        let note = a.target_note(&idx, &cat).unwrap();
+        assert!(note.starts_with("Goal: 5 pages to go in 30 days, about ") && note.ends_with(" a week. On pace."), "{note}");
     }
 
     /// Name & rewards: the keyboard sets the name and adds a reward; a
