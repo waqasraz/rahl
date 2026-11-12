@@ -591,6 +591,17 @@ fn main() -> Result<()> {
             save_png(&dir.join(format!("{name}.png")), sim.canvas.width, sim.canvas.height, lum)?;
             eprintln!("{name}: {ms:.2} ms");
         }
+        // The page with the header's bar on the daily goal, three pages in.
+        let today = sim.app.today();
+        sim.app.state.settings.header_progress = quran_core::app::HeaderProgress::Goal;
+        sim.app.state.progress.goal = 5;
+        sim.app.state.progress.start_khatam(page, today);
+        for p in page..page + 3 {
+            sim.app.state.progress.read(p, today);
+        }
+        sim.app.screen = Screen::Reading;
+        let (lum, _) = sim.render()?;
+        save_png(&dir.join("reading_goal.png"), sim.canvas.width, sim.canvas.height, lum)?;
         return Ok(());
     }
 

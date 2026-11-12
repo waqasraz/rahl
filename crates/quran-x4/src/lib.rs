@@ -766,6 +766,7 @@ impl Reader {
         tmp.screen = Screen::Reading;
         let (before, third) = (tmp.page(), tmp.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        tmp.assume_read();
         tmp.handle_page(ev, &idx, page);
         let page = self.skipped(before, tmp.page());
         Self::land(&mut tmp, before, third, page);
@@ -1077,6 +1078,7 @@ impl Reader {
         let faces = self.fonts.faces();
         card.draw(&faces, &mut self.canvas, &mut self.cache);
         drop(faces);
+        self.app.draw_sleep_battery(&mut self.canvas, &card);
         Ok(self.finish())
     }
 }
@@ -1412,6 +1414,10 @@ pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     let sideways = k.sideways.map(|left| 1 + left as u8).unwrap_or(0);
     let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2], k.header_progress as u8];
     h = fnv64(h, &looks);
+    // The day's pages in the header's daily-goal bar.
+    let (done, goal) = k.goal.map(|(d, g)| (d + 1, g)).unwrap_or((0, 0));
+    h = fnv64(h, &done.to_le_bytes());
+    h = fnv64(h, &goal.to_le_bytes());
     h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
     h = fnv64(h, &reader.pack_hash.to_le_bytes());
     h = fnv64(h, &reader.cfg_hash.to_le_bytes());

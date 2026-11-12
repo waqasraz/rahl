@@ -312,6 +312,7 @@ impl Reader {
         tmp.screen = Screen::Reading;
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         let before = tmp.page();
+        tmp.assume_read();
         // With a line magnified, the next or previous line.
         tmp.handle_page(ev, &idx, page_data(&idx, &self.pages_bin, before).as_ref());
         tmp.state.page = self.landed(before, tmp.page());
@@ -513,6 +514,7 @@ impl Reader {
         canvas.clear();
         let faces = fonts.faces();
         card.draw(&faces, canvas, cache);
+        app.draw_sleep_battery(canvas, &card);
         Ok(finish(canvas, curve, app.state.settings.ink, false, 0))
     }
 
@@ -1138,6 +1140,8 @@ fn sleep_cycle_lit(
     online: &mut Online,
 ) {
     log.line(&format!("{why}: sleeping"));
+    // For the sleep screen, which shows it.
+    reader.app.battery = sys::battery_percent();
     let asleep_at = Instant::now();
     let battery_before = if log.dev() { sys::battery_percent() } else { None };
     log.dev_line(|| sys::vitals("sleep"));

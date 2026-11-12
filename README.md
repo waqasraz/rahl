@@ -108,6 +108,9 @@ sheets of the Mode B reflow.
 
 ## Clock, Wi-Fi and updates
 
+Every sleep screen (hadith, clock, reading progress, Memorize) shows the
+battery level as the device went to sleep, when the device reports one.
+
 The sleep screen can show a clock instead of a hadith (Menu → Clock &
 sleep): the time inside a pointed arch on a tiled wall of eight-pointed
 stars, the day in Arabic and English, the Hijri date (Umm al-Qura, with a
@@ -145,6 +148,12 @@ A daily goal (Reading progress → Daily goal: none, or 1 to 40 pages a
 day) is shown with how long the khatam would take at each choice and the
 day it would be complete. Only khatam pages count toward it; review is
 extra.
+
+The page's running header has a small bar between the juz and the surah
+name (Settings → Progress bar): the pages left in the surah, in the juz,
+or the day's pages toward the goal ("3 of 5 today", then "goal met"). The
+goal's bar shows the surah's while there is no goal, khatam or date to
+count by.
 
 Chosen as the sleep screen (Clock & sleep, or Reading progress → Sleep
 screen), it shows the khatam as a ring of the 30 juz on the clock's star
