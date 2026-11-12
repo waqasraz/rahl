@@ -70,6 +70,10 @@ pub const BUDGETS: [u16; 9] = [2, 4, 6, 8, 12, 20, 40, 80, 160];
 /// The review a day to begin with: two pages (about 50 ayat of Juz Amma).
 pub const DEFAULT_BUDGET: u16 = 8;
 
+/// How many parts ahead a near goal offers to reach (see
+/// [`Hifz::stretches`]).
+pub const STRETCH_PARTS: [usize; 5] = [1, 2, 3, 5, 10];
+
 /// Juz Amma: An-Naba (78) to An-Nas (114).
 pub const JUZ_AMMA: (u8, u8) = (78, 114);
 
@@ -478,9 +482,60 @@ pub struct GoalStatus {
 }
 
 impl GoalStatus {
+    /// `done` of `total` pages on `today`, against an even pace from
+    /// `start` to `end`.
+    fn even(done: f32, total: f32, start: Day, end: Day, today: Day) -> GoalStatus {
+        let span = (end - start).max(1);
+        let gone = (today - start).clamp(0, span);
+        let expected = total * gone as f32 / span as f32;
+        let days_left = end - today;
+        let left = (total - done).max(0.0);
+        let per_week = if days_left > 0 { left * 7.0 / days_left as f32 } else { left };
+        GoalStatus { done, total, expected, days_left, per_week }
+    }
+
     /// Pages ahead of the even pace (negative: behind).
     pub fn ahead(&self) -> f32 {
         self.done - self.expected
+    }
+}
+
+/// A near goal: a stretch of the learning order (its parts from `from`
+/// to `to`) memorized between two days. "Up to Al-Fil by the 27th", where
+/// [`Hifz::goal`] is the whole set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub start: Day,
+    pub end: Day,
+    pub from: PartKey,
+    pub to: PartKey,
+}
+
+/// A stretch of the learning order a near goal can cover, from the first
+/// part not yet memorized.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stretch {
+    pub from: PartKey,
+    pub to: PartKey,
+    /// Parts in it still to memorize, and their pages.
+    pub parts: u16,
+    pub pages: f32,
+}
+
+/// How the near goal stands on a day.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetStatus {
+    /// Parts of the stretch memorized, and in it.
+    pub parts: u16,
+    pub of: u16,
+    /// The same in pages, against an even pace.
+    pub pace: GoalStatus,
+}
+
+impl TargetStatus {
+    /// Every part of the stretch is memorized.
+    pub fn reached(&self) -> bool {
+        self.parts >= self.of
     }
 }
 
@@ -511,6 +566,8 @@ pub struct Hifz {
     pub budget: u16,
     /// The goal: the whole set memorized between these days.
     pub goal: Option<(Day, Day)>,
+    /// The near goal: a stretch of the set by a day.
+    pub target: Option<Target>,
     /// Days with hifz work, oldest first, the last [`DAYS_KEPT`].
     pub days: Vec<Day>,
     /// Days of work a week the learner aims for (a forgiving streak).
@@ -537,6 +594,7 @@ impl Default for Hifz {
             lesson: None,
             budget: DEFAULT_BUDGET,
             goal: None,
+            target: None,
             days: Vec::new(),
             week_target: 5,
             rewards: Vec::new(),
@@ -593,7 +651,7 @@ impl Hifz {
         let order = self.order(cat);
         let mut t = Tally { parts: 0, of: order.len() as u16, pages: 0.0, ayat: 0 };
         for p in order {
-            if self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized) {
+            if self.memorized(p) {
                 t.parts += 1;
                 t.pages += p.size;
                 t.ayat += p.ayat() as u32;
@@ -738,7 +796,7 @@ impl Hifz {
     /// whose interval holds them at the review budget, so a day's share of
     /// them fits it.
     pub fn add_known(&mut self, parts: &[&Part], today: Option<Day>) {
-        let fresh: Vec<&Part> = parts.iter().copied().filter(|p| !self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized)).collect();
+        let fresh: Vec<&Part> = parts.iter().copied().filter(|p| !self.memorized(p)).collect();
         if fresh.is_empty() {
             return;
         }
@@ -895,14 +953,74 @@ impl Hifz {
     pub fn goal_status(&self, cat: &Catalog, today: Day) -> Option<GoalStatus> {
         let (start, end) = self.goal?;
         let total: f32 = self.order(cat).iter().map(|p| p.size).sum();
-        let done = self.tally(cat).pages;
-        let span = (end - start).max(1);
-        let gone = (today - start).clamp(0, span);
-        let expected = total * gone as f32 / span as f32;
-        let days_left = end - today;
-        let left = (total - done).max(0.0);
-        let per_week = if days_left > 0 { left * 7.0 / days_left as f32 } else { left };
-        Some(GoalStatus { done, total, expected, days_left, per_week })
+        Some(GoalStatus::even(self.tally(cat).pages, total, start, end, today))
+    }
+
+    /// `p` is memorized.
+    fn memorized(&self, p: &Part) -> bool {
+        self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized)
+    }
+
+    /// The stretches a near goal can cover, shortest first, each from the
+    /// first part not yet memorized: the next 1, 2, 3, 5 and 10 parts still
+    /// to memorize ([`STRETCH_PARTS`]), the rest of the surah being
+    /// learned, and the rest of its juz. Empty once the set is memorized.
+    pub fn stretches(&self, cat: &Catalog) -> Vec<Stretch> {
+        let order = self.order(cat);
+        let todo: Vec<usize> = (0..order.len()).filter(|&i| !self.memorized(order[i])).collect();
+        let Some(&i0) = todo.first() else { return Vec::new() };
+        let first = order[i0];
+        // The last part to memorize of the run from `i0` that `same` holds for.
+        let run = |same: &dyn Fn(&Part) -> bool| {
+            let end = i0 + order[i0..].iter().take_while(|p| same(p)).count();
+            todo.iter().copied().take_while(|&i| i < end).last().unwrap_or(i0)
+        };
+        let mut ends: Vec<usize> = STRETCH_PARTS.iter().filter_map(|&n| todo.get(n - 1).copied()).collect();
+        ends.push(run(&|p| p.surah == first.surah));
+        ends.push(run(&|p| p.juz == first.juz));
+        ends.sort_unstable();
+        ends.dedup();
+        ends.into_iter()
+            .map(|end| {
+                let left = todo.iter().take_while(|&&i| i <= end);
+                Stretch { from: first.key(), to: order[end].key(), parts: left.clone().count() as u16, pages: left.map(|&i| order[i].size).sum() }
+            })
+            .collect()
+    }
+
+    /// Make `s` the near goal, from `today` to `days` later.
+    pub fn set_target(&mut self, s: &Stretch, today: Day, days: i32) {
+        self.target = Some(Target { start: today, end: today + days.max(1), from: s.from, to: s.to });
+    }
+
+    /// The parts of the learning order from `from`'s to `to`'s. None when
+    /// they are not in the set in that order.
+    pub fn span<'a>(&self, cat: &'a Catalog, from: PartKey, to: PartKey) -> Option<Vec<&'a Part>> {
+        let order = self.order(cat);
+        // By the ayah a key begins at, so a pack cut on other pages finds it.
+        let at = |k: PartKey| {
+            let p = cat.containing(k.surah, k.from)?;
+            order.iter().position(|q| q.key() == p.key())
+        };
+        let (a, b) = (at(from)?, at(to)?);
+        (a <= b).then(|| order[a..=b].to_vec())
+    }
+
+    /// The near goal's parts in learning order. None when there is none, or
+    /// its parts are not in the set (the set was changed since).
+    pub fn target_parts<'a>(&self, cat: &'a Catalog) -> Option<Vec<&'a Part>> {
+        let t = self.target?;
+        self.span(cat, t.from, t.to)
+    }
+
+    /// How the near goal stands on `today`.
+    pub fn target_status(&self, cat: &Catalog, today: Day) -> Option<TargetStatus> {
+        let t = self.target?;
+        let parts = self.target_parts(cat)?;
+        let total: f32 = parts.iter().map(|p| p.size).sum();
+        let have: Vec<&&Part> = parts.iter().filter(|p| self.memorized(p)).collect();
+        let done: f32 = have.iter().map(|p| p.size).sum();
+        Some(TargetStatus { parts: have.len() as u16, of: parts.len() as u16, pace: GoalStatus::even(done, total, t.start, t.end, today) })
     }
 
     /// The next reward not yet earned, and parts still to go for it.
@@ -931,6 +1049,14 @@ impl Hifz {
             }
             None => {
                 let _ = writeln!(out, "hifz_goal=off");
+            }
+        }
+        match self.target {
+            Some(t) => {
+                let _ = writeln!(out, "hifz_target={},{},{},{},{},{}", t.start, t.end, t.from.surah, t.from.from, t.to.surah, t.to.from);
+            }
+            None => {
+                let _ = writeln!(out, "hifz_target=off");
             }
         }
         match self.lesson {
@@ -987,6 +1113,14 @@ impl Hifz {
                 let f: Vec<Day> = v.split(',').filter_map(day).collect();
                 self.goal = match f[..] {
                     [a, b] if b > a => Some((a, b)),
+                    _ => None,
+                };
+            }
+            "hifz_target" => {
+                let f: Vec<i32> = v.split(',').filter_map(day).collect();
+                let key = |s: i32, a: i32| ((1..=114).contains(&s) && (1..=286).contains(&a)).then_some(PartKey { surah: s as u8, from: a as u16 });
+                self.target = match f[..] {
+                    [start, end, fs, fa, ts, ta] if end > start => key(fs, fa).zip(key(ts, ta)).map(|(from, to)| Target { start, end, from, to }),
                     _ => None,
                 };
             }
@@ -1419,6 +1553,72 @@ mod tests {
         assert!(Hifz::default().goal_status(&c, D).is_none());
     }
 
+    /// A near goal is offered from the first part not yet memorized: the
+    /// next few surahs, and the rest of the juz.
+    #[test]
+    fn near_goals_reach_a_few_parts_ahead() {
+        let c = cat();
+        let mut h = Hifz::default();
+        // An-Nas and Al-Ikhlas are known; Al-Falaq (113) is the first to go.
+        for s in [114, 112] {
+            memorized(&mut h, &c, s, 1, 0);
+        }
+        let st = h.stretches(&c);
+        let ends: Vec<(u8, u16)> = st.iter().map(|s| (s.to.surah, s.parts)).collect();
+        // 1, 2, 3, 5, 10 surahs still to learn (112 is passed over), then
+        // the 35 left of Juz Amma.
+        assert_eq!(ends, vec![(113, 1), (111, 2), (110, 3), (108, 5), (103, 10), (78, 35)]);
+        assert!(st.iter().all(|s| s.from == PartKey { surah: 113, from: 1 }));
+        assert!(st.windows(2).all(|w| w[0].pages < w[1].pages));
+        // Three surahs in three weeks.
+        h.set_target(&st[2], D, 21);
+        let t = h.target_status(&c, D).unwrap();
+        // Al-Ikhlas, inside the stretch, already counts.
+        assert_eq!((t.parts, t.of, t.pace.days_left, t.reached()), (1, 4, 21, false));
+        for s in [113, 111] {
+            memorized(&mut h, &c, s, 1, 0);
+        }
+        let t = h.target_status(&c, D + 7).unwrap();
+        assert_eq!((t.parts, t.of, t.pace.days_left), (3, 4, 14));
+        assert!(t.pace.ahead() > 0.0);
+        memorized(&mut h, &c, 110, 1, 0);
+        assert!(h.target_status(&c, D + 30).unwrap().reached());
+        // The next ones begin after it.
+        assert_eq!(h.stretches(&c)[0].to.surah, 109);
+        // Another set does not have these parts in a row from its start:
+        // the goal waits, and is back with the set.
+        let juz_amma = (h.first, h.last, h.downward);
+        (h.first, h.last, h.downward) = (1, 20, false);
+        assert!(h.target_status(&c, D).is_none());
+        (h.first, h.last, h.downward) = juz_amma;
+        assert!(h.target_status(&c, D).is_some());
+        // Nothing to offer once the set is memorized.
+        let all: Vec<&Part> = h.order(&c);
+        h.add_known(&all, Some(D));
+        assert!(h.stretches(&c).is_empty());
+        assert!(Hifz::default().target_status(&c, D).is_none());
+    }
+
+    /// A set learned page by page offers pages, the surah and the juz.
+    #[test]
+    fn near_goals_of_a_paged_set_end_on_the_surah_and_the_juz() {
+        let c = cat();
+        let mut h = Hifz { first: 1, last: 114, downward: false, ..Hifz::default() };
+        let st = h.stretches(&c);
+        // Al-Fatihah, pages of Al-Baqarah after it, and the first juz whole.
+        assert_eq!((st[0].to.surah, st[0].parts), (1, 1));
+        assert_eq!((st[1].to.surah, st[1].parts), (2, 2));
+        let juz = c.find(st.last().unwrap().to).unwrap();
+        assert_eq!((juz.juz, juz_of(2, juz.to + 1)), (1, 2));
+        // With Al-Fatihah known the surah being learned is Al-Baqarah: its
+        // end is offered too, past the juz.
+        h.add_known(&[c.containing(1, 1).unwrap()], Some(D));
+        let st = h.stretches(&c);
+        let last = c.find(st.last().unwrap().to).unwrap();
+        assert_eq!((last.surah, last.to), (2, 286));
+        assert_eq!(c.find(st[st.len() - 2].to).unwrap().juz, 1);
+    }
+
     /// Rewards count memorized parts.
     #[test]
     fn rewards_count_memorized_parts() {
@@ -1437,6 +1637,7 @@ mod tests {
     fn state_lines_round_trip() {
         let c = cat();
         let mut h = Hifz { goal: Some((D, D + 200)), budget: 12, week_target: 4, name: "Yusuf".into(), ..Hifz::default() };
+        h.target = Some(Target { start: D, end: D + 14, from: PartKey { surah: 113, from: 1 }, to: PartKey { surah: 110, from: 1 } });
         let p = part(&c, 114);
         h.mark_ready(&p, Some(D));
         h.listened(&p, &[WordRef { ayah: 2, word: 1 }, WordRef { ayah: 5, word: 3 }], true, Some(D + 1));

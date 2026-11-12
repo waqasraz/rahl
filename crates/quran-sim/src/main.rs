@@ -581,6 +581,8 @@ fn main() -> Result<()> {
             ("hifz_setup_set", Screen::HifzSetup { step: 0, cursor: 0 }),
             ("hifz_setup_finish", Screen::HifzSetup { step: 2, cursor: 2 }),
             ("hifz_setup_done", Screen::HifzSetup { step: 6, cursor: 0 }),
+            ("hifz_target", Screen::HifzTarget { step: 0, cursor: 2, pick: 0 }),
+            ("hifz_target_when", Screen::HifzTarget { step: 1, cursor: 1, pick: 2 }),
         ];
         sim.app.now = Some(now_unix());
         let catalog = quran_core::hifz::Catalog::from_pack(&PackIndex::parse(&sim.idx_bytes)?);
@@ -931,5 +933,9 @@ pub fn demo_hifz(cat: &quran_core::hifz::Catalog, today: i32) -> quran_core::hif
     h.days = vec![today - 6, today - 5, today - 3, today - 1, today];
     h.rewards.push(Reward { at: 12, text: "Bike ride with Baba".into() });
     h.rewards.push(Reward { at: 20, text: "Trip to the lake".into() });
+    // A near goal set five days ago: the next three surahs in two weeks.
+    if let Some(s) = h.stretches(cat).get(2) {
+        h.set_target(s, today - 5, 14);
+    }
     h
 }

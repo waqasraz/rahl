@@ -463,6 +463,9 @@ pub enum Screen {
     HifzRewards { cursor: u8 },
     /// The setup guide: one question a screen (`step`), each answer a row.
     HifzSetup { step: u8, cursor: u8 },
+    /// The near goal: how far to get (`step` 0, a stretch a row), then by
+    /// when (`step` 1, for stretch `pick`).
+    HifzTarget { step: u8, cursor: u8, pick: u8 },
 }
 
 /// The line magnified on the reading screen (double tap; see
@@ -875,6 +878,7 @@ impl App {
                 | Screen::HifzGoal { .. }
                 | Screen::HifzRewards { .. }
                 | Screen::HifzSetup { .. }
+                | Screen::HifzTarget { .. }
                 | Screen::HifzGrade { .. }
                 | Screen::HifzStamp { .. }
         ) {
@@ -1837,7 +1841,8 @@ impl App {
             | Screen::HifzCelebrate { .. }
             | Screen::HifzDone
             | Screen::HifzRewards { .. }
-            | Screen::HifzSetup { .. } => {}
+            | Screen::HifzSetup { .. }
+            | Screen::HifzTarget { .. } => {}
         }
         Ok(())
     }
