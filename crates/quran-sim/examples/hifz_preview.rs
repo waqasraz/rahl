@@ -70,6 +70,7 @@ fn main() {
         let mut app = App::new(state);
         // Noon UTC on TODAY.
         app.now = Some(TODAY as i64 * 86_400 + 43_200);
+        app.battery = Some(64);
         for (name, cfg) in [("x4", LayoutConfig::x4_full()), ("mini", LayoutConfig::kobo_mini()), ("glohd", LayoutConfig::kobo_glohd())] {
             app.cfg = cfg;
             let (w, h) = (cfg.width as usize, cfg.height as usize);

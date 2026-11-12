@@ -22,6 +22,7 @@ pub use screens::{Confirm, UPKEEP_EVERY_S, UPKEEP_RETRY_S, ZONE_AUTO};
 use screens::Origin;
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -53,6 +54,9 @@ pub enum HeaderProgress {
     Surah,
     /// Pages left until the next juz begins.
     Juz,
+    /// The khatam's pages read today out of the daily goal (the surah's
+    /// bar while there is no goal, khatam or date to count by).
+    Goal,
     Off,
 }
 
@@ -242,7 +246,7 @@ impl Persisted {
         let _ = writeln!(out, "warmth={}", s.warmth);
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
-        let _ = writeln!(out, "header_progress={}", match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" });
+        let _ = writeln!(out, "header_progress={}", match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Goal => "goal", HeaderProgress::Off => "off" });
         let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
         let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress", SleepScreen::Hifz => "memorize" });
         let _ = writeln!(out, "clock_24h={}", s.clock_24h as u8);
@@ -303,7 +307,7 @@ impl Persisted {
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
                 "frame" => p.settings.frame = match v { "ornate" => Frame::Ornate, "plain" => Frame::Plain, _ => Frame::Off },
-                "header_progress" => p.settings.header_progress = match v { "juz" => HeaderProgress::Juz, "off" => HeaderProgress::Off, _ => HeaderProgress::Surah },
+                "header_progress" => p.settings.header_progress = match v { "juz" => HeaderProgress::Juz, "goal" => HeaderProgress::Goal, "off" => HeaderProgress::Off, _ => HeaderProgress::Surah },
                 "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
                 "sleep_screen" => {
                     p.settings.sleep_screen = match v {
@@ -490,6 +494,8 @@ pub struct FrameKey {
     pub frame: Frame,
     pub ink: Ink,
     pub header_progress: HeaderProgress,
+    /// The day's pages and the daily goal, when the header shows them.
+    pub goal: Option<(u16, u16)>,
     /// The magnified line, if one is.
     pub zoom: Option<Zoom>,
     pub bookmarked: bool,
@@ -931,6 +937,27 @@ impl App {
         self.state.bookmarks.binary_search(&self.state.page).is_ok()
     }
 
+    /// What the header's daily-goal bar shows: the khatam's pages read
+    /// today and the goal. None when the bar measures something else, or
+    /// there is no goal, khatam or date to count by.
+    fn header_goal(&self) -> Option<(u16, u16)> {
+        let p = &self.state.progress;
+        if self.state.settings.header_progress != HeaderProgress::Goal || p.goal == 0 || p.khatam.is_none() {
+            return None;
+        }
+        Some((p.on(self.today()?).khatam, p.goal))
+    }
+
+    /// For a frontend drawing the next page ahead of the turn: take the
+    /// page on screen as read by then, so the frame drawn ahead carries
+    /// the count the header will show (it only matters to the daily-goal
+    /// bar; a page flipped past in seconds is drawn again).
+    pub fn assume_read(&mut self) {
+        if self.state.settings.header_progress == HeaderProgress::Goal {
+            self.arrived = None;
+        }
+    }
+
     /// The key of the reading screen this app draws (see [`FrameKey`]).
     pub fn frame_key(&self) -> FrameKey {
         let s = &self.state.settings;
@@ -943,6 +970,7 @@ impl App {
             frame: self.frame(),
             ink: s.ink,
             header_progress: s.header_progress,
+            goal: self.header_goal(),
             zoom: self.zoom,
             bookmarked: self.is_bookmarked(),
             hifz: self.session_key(),
@@ -1548,7 +1576,7 @@ impl App {
             SettingId::FrontLight => s.brightness = (s.brightness / 10 * 10 + 10) % 110,
             SettingId::Warmth => s.warmth = (s.warmth / 10 * 10 + 10) % 110,
             SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
-            SettingId::HeaderProgress => s.header_progress = match s.header_progress { HeaderProgress::Surah => HeaderProgress::Juz, HeaderProgress::Juz => HeaderProgress::Off, HeaderProgress::Off => HeaderProgress::Surah },
+            SettingId::HeaderProgress => s.header_progress = match s.header_progress { HeaderProgress::Surah => HeaderProgress::Juz, HeaderProgress::Juz => HeaderProgress::Goal, HeaderProgress::Goal => HeaderProgress::Off, HeaderProgress::Off => HeaderProgress::Surah },
             SettingId::Ink => s.ink = match s.ink { Ink::Normal => Ink::Dark, Ink::Dark => Ink::Bold, Ink::Bold => Ink::Normal },
         }
         Action::Save
@@ -1764,7 +1792,7 @@ impl App {
                         SettingId::FrontLight => &bright,
                         SettingId::Warmth => &warm,
                         SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
-                        SettingId::HeaderProgress => match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" },
+                        SettingId::HeaderProgress => match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Goal => "daily goal", HeaderProgress::Off => "off" },
                         SettingId::Ink => match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" },
                         SettingId::GrayTest => "measure the panel's grays",
                     }
@@ -1881,13 +1909,20 @@ impl App {
             }
             crate::uifont::draw_text(canvas, &s.name, pen - name_w, ty, zoom, 255);
             let mid = band_top + band_h / 2 - 2;
-            let span = match self.state.settings.header_progress {
-                HeaderProgress::Surah => span_pages(idx.surah(surah).ok().map(|x| x.first_page), if surah < idx.surah_count() { idx.surah(surah + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page),
-                HeaderProgress::Juz => span_pages(idx.juz(juz).ok().map(|x| x.first_page), if juz < idx.juz_count() { idx.juz(juz + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page),
+            let surah_span = || span_pages(idx.surah(surah).ok().map(|x| x.first_page), if surah < idx.surah_count() { idx.surah(surah + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page);
+            let left_label = |(done, total, left): (u16, u16, u16)| (format!("{left} {} left", if left == 1 { "page" } else { "pages" }), done + 1, total);
+            // (label, part of the bar filled, out of)
+            let bar = match self.state.settings.header_progress {
+                HeaderProgress::Surah => surah_span().map(left_label),
+                HeaderProgress::Juz => span_pages(idx.juz(juz).ok().map(|x| x.first_page), if juz < idx.juz_count() { idx.juz(juz + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page).map(left_label),
+                HeaderProgress::Goal => match self.header_goal() {
+                    Some((done, goal)) => Some((goal_label(done, goal), done, goal)),
+                    None => surah_span().map(left_label),
+                },
                 HeaderProgress::Off => None,
             };
-            if let Some(span) = span {
-                draw_header_progress(canvas, span, self.state.settings.header_progress == HeaderProgress::Juz, left + juz_w, pen - name_w, mid);
+            if let Some((label, part, of)) = bar {
+                draw_header_progress(canvas, &label, (part, of), self.state.settings.header_progress == HeaderProgress::Juz, left + juz_w, pen - name_w, mid);
             }
         }
     }
@@ -1934,15 +1969,28 @@ fn span_pages(first: Option<u16>, next: Option<u16>, page: u16) -> Option<(u16, 
     Some((page - first, (next - first).max(1), next - page))
 }
 
-/// The running header's progress bar (a [`span_pages`] result), centred in
+/// The daily-goal bar's label: the khatam's pages read today out of the
+/// goal, or that the goal is met (and by how much it is passed).
+fn goal_label(done: u16, goal: u16) -> String {
+    if done > goal {
+        format!("goal met, +{}", done - goal)
+    } else if done == goal {
+        String::from("goal met")
+    } else {
+        format!("{done} of {goal} today")
+    }
+}
+
+/// The running header's progress bar, centred in
 /// the empty stretch between the juz (ending at `x0`) and the surah name
 /// (starting at `x1`), on the header's midline `mid`: a short hairline with
-/// the part read drawn thicker, and "N pages left" until the next one. The
+/// `part` of `of` drawn thicker, and its `label` ("N pages left" until the
+/// next surah or juz, the day's pages out of the goal). The
 /// bar sits on the side of what it measures (`at_juz`: the juz's, else the
 /// surah name's) and fills from that side. Drawn in black (a gray would
 /// fade in a moment after every turn); the label is dropped when the
 /// stretch is too narrow, and everything when even the bar does not fit.
-fn draw_header_progress(canvas: &mut Canvas, (done, total, left): (u16, u16, u16), at_juz: bool, x0: i32, x1: i32, mid: i32) {
+fn draw_header_progress(canvas: &mut Canvas, label: &str, (part, of): (u16, u16), at_juz: bool, x0: i32, x1: i32, mid: i32) {
     const PAD: i32 = 18; // clear of the juz and the name
     const BAR_MIN: i32 = 28;
     const BAR_MAX: i32 = 64;
@@ -1952,22 +2000,22 @@ fn draw_header_progress(canvas: &mut Canvas, (done, total, left): (u16, u16, u16
     if room < BAR_MIN {
         return;
     }
-    let mut label = String::new();
-    let _ = write!(label, "{left} {} left", if left == 1 { "page" } else { "pages" });
-    let label_w = crate::raster::ceil_i32(crate::uifont::text_width_px(&label, SIZE));
+    let label_w = crate::raster::ceil_i32(crate::uifont::text_width_px(label, SIZE));
     let show_label = room >= BAR_MIN + GAP + label_w;
     let bar_w = if show_label { (room - GAP - label_w).min(BAR_MAX) } else { room.min(BAR_MAX) };
     let w = bar_w + if show_label { GAP + label_w } else { 0 };
     let gx = x0 + PAD + (room - w) / 2;
     let (bx, lx) = if at_juz { (gx, gx + bar_w + GAP) } else { (gx + w - bar_w, gx) };
     if show_label {
-        crate::uifont::draw_text_px(canvas, &label, lx as f32, mid as f32 - SIZE / 2.0 - 1.0, SIZE, 255);
+        crate::uifont::draw_text_px(canvas, label, lx as f32, mid as f32 - SIZE / 2.0 - 1.0, SIZE, 255);
     }
-    // Track: 1 px; the part read (this page included, so a first page
-    // already shows a mark): 3 px.
+    // Track: 1 px; the part read (for a surah or juz this page included,
+    // so a first page already shows a mark): 3 px.
     canvas.fill_rect(bx, mid, bar_w, 1, 255);
-    let read = ((done + 1) as i32 * bar_w / total as i32).clamp(3, bar_w);
-    canvas.fill_rect(if at_juz { bx } else { bx + bar_w - read }, mid - 1, read, 3, 255);
+    if part > 0 {
+        let read = (part as i32 * bar_w / of.max(1) as i32).clamp(3, bar_w);
+        canvas.fill_rect(if at_juz { bx } else { bx + bar_w - read }, mid - 1, read, 3, 255);
+    }
 }
 
 /// The surah being read on `page`: the last one that starts on or before it.
@@ -2294,7 +2342,7 @@ mod tests {
 
     #[test]
     fn header_progress_setting_persists() {
-        for hp in [HeaderProgress::Surah, HeaderProgress::Juz, HeaderProgress::Off] {
+        for hp in [HeaderProgress::Surah, HeaderProgress::Juz, HeaderProgress::Goal, HeaderProgress::Off] {
             let mut p = Persisted::default();
             p.settings.header_progress = hp;
             assert_eq!(Persisted::from_text(&p.to_text()).settings.header_progress, hp);
