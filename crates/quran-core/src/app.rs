@@ -443,6 +443,8 @@ pub enum Screen {
     HifzItem { surah: u8, from: u16, cursor: u8 },
     /// The lesson from class: ayat `from..=to` of `surah`.
     HifzLesson { surah: u8, from: u16, to: u16, cursor: u8 },
+    /// Paged choices for a lesson field; the draft is retained on cancel.
+    HifzLessonPick { surah: u8, from: u16, to: u16, field: u8, cursor: u16 },
     /// The set, the goal, the review a day, days a week, what is known
     /// already, the sleep screen.
     HifzGoal { cursor: u8 },
@@ -875,6 +877,7 @@ impl App {
                 | Screen::Hifz { .. }
                 | Screen::HifzItem { .. }
                 | Screen::HifzLesson { .. }
+                | Screen::HifzLessonPick { .. }
                 | Screen::HifzGoal { .. }
                 | Screen::HifzRewards { .. }
                 | Screen::HifzSetup { .. }
@@ -1834,6 +1837,7 @@ impl App {
             | Screen::HifzSurahs { .. }
             | Screen::HifzItem { .. }
             | Screen::HifzLesson { .. }
+                | Screen::HifzLessonPick { .. }
             | Screen::HifzGoal { .. }
             | Screen::HifzKnown { .. }
             | Screen::HifzGrade { .. }
