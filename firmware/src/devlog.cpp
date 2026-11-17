@@ -45,6 +45,14 @@ struct SleepNote {
 };
 RTC_NOINIT_ATTR SleepNote gSleep;
 
+// Why the run before restarted itself to get out of a hang.
+constexpr uint32_t kRescueMagic = 0x43534552;  // "RESC"
+struct RescueNote {
+  uint32_t magic;
+  char why[48];
+};
+RTC_NOINIT_ATTR RescueNote gRescue;
+
 bool ringValid() { return gRing.magic == kRingMagic && gRing.len <= sizeof gRing.buf && gRing.head < sizeof gRing.buf; }
 
 void ringReset() {
@@ -88,8 +96,8 @@ bool crashed(esp_reset_reason_t r) {
   }
 }
 
-void breadcrumbs(esp_reset_reason_t r) {
-  if (!crashed(r) || !ringValid() || gRing.len == 0) return;
+void breadcrumbs(esp_reset_reason_t r, bool rescued) {
+  if ((!crashed(r) && !rescued) || !ringValid() || gRing.len == 0) return;
   // midad_logf feeds the ring, so copy the previous run's tail out first
   // and start this run's ring empty.
   static char tail[sizeof gRing.buf];
@@ -97,7 +105,8 @@ void breadcrumbs(esp_reset_reason_t r) {
   const uint32_t start = (gRing.head + sizeof gRing.buf - len) % sizeof gRing.buf;
   for (uint32_t i = 0; i < len; i++) tail[i] = gRing.buf[(start + i) % sizeof gRing.buf];
   ringReset();
-  midad_logf("crash: %s reset; the last %lu bytes the previous run logged:", resetName(r), static_cast<unsigned long>(len));
+  midad_logf("%s: %s reset; the last %lu bytes the previous run logged:", rescued ? "rescue" : "crash",
+             rescued ? "software" : resetName(r), static_cast<unsigned long>(len));
   char line[200];
   size_t n = 0;
   for (uint32_t i = 0; i < len; i++) {
@@ -242,8 +251,14 @@ size_t stamp(char* out, size_t cap) {
 
 void bootReport(int64_t now, int batteryPct) {
   const esp_reset_reason_t r = esp_reset_reason();
+  const bool rescued = gRescue.magic == kRescueMagic && r == ESP_RST_SW;
+  if (rescued) {
+    gRescue.why[sizeof gRescue.why - 1] = 0;
+    midad_logf("rescue restart: %s", gRescue.why);
+  }
+  gRescue.magic = 0;
   if (gOn) {
-    breadcrumbs(r);
+    breadcrumbs(r, rescued);
     coreDumpReport();
     if (gSleep.magic == kSleepMagic && r == ESP_RST_DEEPSLEEP) {
       char cost[40] = {0};
@@ -261,6 +276,12 @@ void bootReport(int64_t now, int batteryPct) {
   }
   ringReset();
   gSleep.magic = 0;
+}
+
+void noteRescue(const char* why) {
+  gRescue.magic = kRescueMagic;
+  strncpy(gRescue.why, why ? why : "", sizeof gRescue.why - 1);
+  gRescue.why[sizeof gRescue.why - 1] = 0;
 }
 
 void noteSleep(int64_t now, int batteryPct) {

@@ -292,6 +292,54 @@ static void logf(const char* fmt, ...) {
   x4_log(reinterpret_cast<const uint8_t*>(buf), n < 0 ? 0 : (n >= static_cast<int>(sizeof buf) ? sizeof buf - 1 : n));
 }
 
+// ------------------------------------------------------------- rescue
+//
+// A hang must not leave the reader dead until the battery runs out. Seen
+// 2026-11-16 on the X4 Pro: after a fast gray refresh the UC8179 never
+// released BUSY, and the SDK waits for it with no limit (by design: writing
+// while it is busy loses data), so the loop stopped with it: no taps, no
+// keys, no sleep, for 2.5 hours until a USB reset. Two ways out, both a
+// restart with the board kept on its battery: a panel wait far past any
+// real refresh (panelWaitSlice), and the power key held 10 s (inputPoll),
+// which the loop never sees that long when it is alive (one second sends
+// it to sleep, which pauses the input task).
+
+static constexpr uint32_t kPanelStuckMs = 20000;  // a full gray refresh is ~3.5 s
+static constexpr uint32_t kPowerRescueMs = 10000;
+
+[[noreturn]] static void rescueRestart(const char* why) {
+  devlog::noteRescue(why);
+  logf("rescue: %s; restarting", why);
+  // The card only when nobody else is on it: the loop may be the one that
+  // is stuck, holding the lock (the RTC tail keeps the lines then).
+  if (readerLock) {
+    if (xSemaphoreGetMutexHolder(readerLock) == xTaskGetCurrentTaskHandle()) {
+      midad_log_flush(true);
+    } else if (xSemaphoreTake(readerLock, pdMS_TO_TICKS(500)) == pdTRUE) {
+      midad_log_flush(true);
+      xSemaphoreGive(readerLock);
+    }
+  }
+  holdPowerLatch();  // or on battery the restart is a power-off
+  esp_restart();
+}
+
+// The SDK's busy-wait hooks (UltraChip panels only: the SSD1677 paths have
+// their own 30 s limits). The slice hook runs in the waiting task.
+static volatile bool panelWaiting = false;
+static volatile uint32_t panelWaitSince = 0;
+static void panelWaitBegin() {
+  panelWaitSince = millis();
+  panelWaiting = true;
+}
+static void panelWaitEnd() { panelWaiting = false; }
+static bool panelWaitSlice(int8_t, uint8_t) {
+  if (panelWaiting && static_cast<int32_t>(millis() - panelWaitSince) > static_cast<int32_t>(kPanelStuckMs)) {
+    rescueRestart("panel busy for 20 s");
+  }
+  return false;  // the SDK's own 1 ms delay
+}
+
 // Developer log (devlog.h): when each stage of the boot was done, logged
 // once the page is up.
 struct BootMarks {
@@ -515,6 +563,8 @@ static volatile bool inputPaused = false;
 static volatile uint32_t inputActivity = 0;      // counts polls that saw input
 static volatile uint32_t inputDropped = 0;       // frames lost to a full queue
 static volatile uint8_t inputLiveDown = 0;       // buttons down at the last poll
+static bool powerHeld = false;                   // input task: power down since powerHeldSince
+static uint32_t powerHeldSince = 0;
 
 static void inputPoll() {
   input.update();
@@ -541,6 +591,17 @@ static void inputPoll() {
   if (f.pressed || f.released) inputActivity = inputActivity + 1;
   if (any && xQueueSend(inputQueue, &f, 0) != pdTRUE) inputDropped = inputDropped + 1;
   inputLiveDown = f.down;  // after the frame is queued
+  // Power held 10 s: the loop is not listening (see rescueRestart).
+  if (f.down & (1u << InputManager::BTN_POWER)) {
+    if (!powerHeld) {
+      powerHeld = true;
+      powerHeldSince = f.ms;
+    } else if (static_cast<int32_t>(f.ms - powerHeldSince) >= static_cast<int32_t>(kPowerRescueMs)) {
+      rescueRestart("power key held 10 s");
+    }
+  } else {
+    powerHeld = false;
+  }
 }
 
 static void inputTaskFn(void*) {
@@ -574,6 +635,7 @@ static void inputResume() {
   if (!inputTask) return;
   xSemaphoreTake(inputGate, portMAX_DELAY);
   xQueueReset(inputQueue);
+  powerHeld = false;  // a hold that began before the pause starts over
   inputPaused = false;
   xSemaphoreGive(inputGate);
 }
@@ -1530,7 +1592,12 @@ void setup() {
 
   // Resolve the panel controller (SSD1677 / UC8179 / UC8279 by batch) before
   // the display driver claims the SPI pins.
-  if (freeink::applyXteinkDisplayController()) logf("panel controller: UltraChip variant");
+  if (freeink::applyXteinkDisplayController()) {
+    logf("panel controller: UltraChip variant");
+    // Its BUSY wait has no limit of its own (see rescueRestart).
+    display.setBusyWaitHooks(panelWaitBegin, panelWaitEnd);
+    display.setBusyWaitSliceHook(panelWaitSlice);
+  }
   const auto& diag = freeink::getXteinkDisplayProbeDiag();
   logf("panel probe: ver %02x %02x %02x %02x %02x flg %02x verdict %u", diag.ver[0], diag.ver[1], diag.ver[2], diag.ver[3],
        diag.ver[4], diag.flg, diag.verdict);
