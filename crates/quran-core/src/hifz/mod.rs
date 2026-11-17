@@ -1011,9 +1011,10 @@ impl Hifz {
         Some(GoalStatus::even(self.tally(cat).pages, total, start, end, today))
     }
 
-    /// `p` is memorized.
+    /// `p` is memorized: a record of all of it (a record kept from a pack
+    /// with other pages can share its key but end sooner).
     fn memorized(&self, p: &Part) -> bool {
-        self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized)
+        self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized && e.to == p.to)
     }
 
     /// The stretches a near goal can cover, shortest first, each from the
@@ -1611,6 +1612,20 @@ mod tests {
         h.review(bq.key(), Grade::Good, Some(D));
         let p = h.plan(&c, Some(D));
         assert!(p.recent.is_empty() && p.old.is_empty(), "done for today");
+    }
+
+    /// A memorized record that ends before its catalog part (kept from a
+    /// pack with other pages) does not make the whole part memorized.
+    #[test]
+    fn a_short_record_is_not_the_whole_part() {
+        let c = cat();
+        let bq = *c.containing(2, 1).unwrap();
+        let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
+        h.entries.push(Entry { key: bq.key(), to: bq.from + 4, stage: Stage::Memorized, learned: bq.from + 4, level: 2, ..Entry::default() });
+        assert!(!h.memorized(&bq));
+        assert_eq!(h.tally(&c).parts, 0);
+        h.entries[0].to = bq.to;
+        assert!(h.memorized(&bq));
     }
 
     /// A record that is not its catalog part counts by its own ayat.

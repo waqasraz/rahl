@@ -308,18 +308,21 @@ static constexpr uint32_t kPanelStuckMs = 20000;  // a full gray refresh is ~3.5
 static constexpr uint32_t kPowerRescueMs = 10000;
 
 [[noreturn]] static void rescueRestart(const char* why) {
-  devlog::noteRescue(why);
-  logf("rescue: %s; restarting", why);
+  devlog::noteRescue(why);  // the next boot logs it, whatever happens here
+  char line[80];
+  snprintf(line, sizeof line, "rescue: %s; restarting", why);
   // The card only when nobody else is on it: the loop may be the one that
-  // is stuck, holding the lock (the RTC tail keeps the lines then).
+  // is stuck, holding the reader lock or the log's. Each wait is bounded.
+  bool took = false, card = false;
   if (readerLock) {
     if (xSemaphoreGetMutexHolder(readerLock) == xTaskGetCurrentTaskHandle()) {
-      midad_log_flush(true);
+      card = true;
     } else if (xSemaphoreTake(readerLock, pdMS_TO_TICKS(500)) == pdTRUE) {
-      midad_log_flush(true);
-      xSemaphoreGive(readerLock);
+      card = took = true;
     }
   }
+  midad_log_rescue(line, card, 500);
+  if (took) xSemaphoreGive(readerLock);
   holdPowerLatch();  // or on battery the restart is a power-off
   esp_restart();
 }
@@ -333,6 +336,20 @@ static void panelWaitBegin() {
   panelWaiting = true;
 }
 static void panelWaitEnd() { panelWaiting = false; }
+static bool panelWaitSlice(int8_t, uint8_t);
+
+// Resolve the panel controller (SSD1677 / UC8179 / UC8279 by batch) before
+// the display driver claims the SPI pins; on an UltraChip panel, whose BUSY
+// wait has no limit of its own, install the rescue hooks. Every path that
+// drives the panel calls this first (the clock's minute wakes as well as
+// the full boot). True on an UltraChip panel.
+static bool setUpPanelController() {
+  if (!freeink::applyXteinkDisplayController()) return false;
+  display.setBusyWaitHooks(panelWaitBegin, panelWaitEnd);
+  display.setBusyWaitSliceHook(panelWaitSlice);
+  return true;
+}
+
 static bool panelWaitSlice(int8_t, uint8_t) {
   if (panelWaiting && static_cast<int32_t>(millis() - panelWaitSince) > static_cast<int32_t>(kPanelStuckMs)) {
     rescueRestart("panel busy for 20 s");
@@ -1386,7 +1403,7 @@ static void clockWake() {
     planeMsb = static_cast<uint8_t*>(heap_caps_malloc(EInkDisplay::MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM));
     uint8_t* oldBase = static_cast<uint8_t*>(heap_caps_malloc(EInkDisplay::MAX_BUFFER_SIZE, MALLOC_CAP_SPIRAM));
     if (!planeBase || !planeLsb || !planeMsb || !oldBase) return;  // a full boot sorts it out
-    freeink::applyXteinkDisplayController();
+    setUpPanelController();
     display.begin();
     const bool full = st.ticks >= 59 || midad_clock_needs_full(st.blob, st.blobLen, st.shown, minute) != 0;
     if (full) {
@@ -1592,12 +1609,7 @@ void setup() {
 
   // Resolve the panel controller (SSD1677 / UC8179 / UC8279 by batch) before
   // the display driver claims the SPI pins.
-  if (freeink::applyXteinkDisplayController()) {
-    logf("panel controller: UltraChip variant");
-    // Its BUSY wait has no limit of its own (see rescueRestart).
-    display.setBusyWaitHooks(panelWaitBegin, panelWaitEnd);
-    display.setBusyWaitSliceHook(panelWaitSlice);
-  }
+  if (setUpPanelController()) logf("panel controller: UltraChip variant");
   const auto& diag = freeink::getXteinkDisplayProbeDiag();
   logf("panel probe: ver %02x %02x %02x %02x %02x flg %02x verdict %u", diag.ver[0], diag.ver[1], diag.ver[2], diag.ver[3],
        diag.ver[4], diag.flg, diag.verdict);
