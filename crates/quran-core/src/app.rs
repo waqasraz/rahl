@@ -457,8 +457,9 @@ pub enum Screen {
     HifzGrade { cursor: u8 },
     /// After listening: stamp it memorized, or not yet.
     HifzStamp { cursor: u8 },
-    /// A part just stamped, full screen, until any input.
-    HifzCelebrate { surah: u8, from: u16 },
+    /// A part just stamped, full screen, until any input; `day_done` when
+    /// that stamp was the day's last review ("Done for today" comes next).
+    HifzCelebrate { surah: u8, from: u16, day_done: bool },
     /// The day's reviews are all done, full screen, until any input.
     HifzDone,
     /// The learner's name and the rewards: set, add, move, remove.

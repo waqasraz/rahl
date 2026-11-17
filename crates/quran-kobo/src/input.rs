@@ -35,7 +35,13 @@ pub const KEY_COVER: u16 = 59;
 /// A key event that asks to wake: the power button pressed, or the sleep
 /// cover opened.
 pub fn wakes(e: &RawEvent) -> bool {
-    e.kind == EV_KEY && ((e.code == KEY_POWER && e.value != 0) || (e.code == KEY_COVER && e.value == 0))
+    e.kind == EV_KEY && ((e.code == KEY_POWER && e.value != 0) || cover_opened(e))
+}
+
+/// The sleep cover opened: always the user's (the kernel's own key events
+/// after a resume are power presses).
+pub fn cover_opened(e: &RawEvent) -> bool {
+    e.kind == EV_KEY && e.code == KEY_COVER && e.value == 0
 }
 
 /// `struct input_event` on 32-bit ARM with a 32-bit `timeval`.

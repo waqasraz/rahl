@@ -257,8 +257,11 @@ impl Catalog {
 
     /// The size in pages of a record's part (its ayat at about 15 a page
     /// when the catalog does not have it).
+    /// The size of the record `key..=to`: its catalog part's when it is
+    /// one (same first and last ayah), else by its own ayat (a record kept
+    /// for a surah the pack has not every page of).
     fn size(&self, key: PartKey, to: u16) -> f32 {
-        self.find(key).map_or((to - key.from + 1) as f32 / 15.0, |p| p.size)
+        self.find(key).filter(|p| p.to == to).map_or((to - key.from + 1) as f32 / 15.0, |p| p.size)
     }
 }
 
@@ -581,6 +584,16 @@ pub struct Hifz {
     /// The setup guide has been through (or left): Memorize opens on its
     /// own screen, not the guide.
     pub setup: bool,
+    /// Parts that became ready on `readied_on` by learning (the lesson's
+    /// last ayah, or "ready to be heard"): dated so their first review
+    /// comes tomorrow, but not review work, so they leave the day's review
+    /// budget alone. A review of one that day takes it off.
+    pub readied: Vec<PartKey>,
+    pub readied_on: Option<Day>,
+    /// The last day a part past the recent rungs (an old one) was
+    /// reviewed: until then the day's plan keeps its one old review even
+    /// when recent ones have used the budget.
+    pub old_reviewed_on: Option<Day>,
 }
 
 impl Default for Hifz {
@@ -601,6 +614,9 @@ impl Default for Hifz {
             name: String::new(),
             listener: false,
             setup: false,
+            readied: Vec::new(),
+            readied_on: None,
+            old_reviewed_on: None,
         }
     }
 }
@@ -718,8 +734,31 @@ impl Hifz {
                 e.stage = Stage::Ready;
                 e.level = 0;
                 e.last = today;
+                self.note_readied(p.key(), today);
             }
         }
+    }
+
+    /// `key` became ready on `today` by learning (see [`Hifz::readied`]).
+    fn note_readied(&mut self, key: PartKey, today: Option<Day>) {
+        let Some(t) = today else { return };
+        if self.readied_on != Some(t) {
+            self.readied.clear();
+            self.readied_on = Some(t);
+        }
+        if !self.readied.contains(&key) {
+            self.readied.push(key);
+        }
+    }
+
+    /// `key` was reviewed: from now on today's date on it is review work.
+    fn note_reviewed(&mut self, key: PartKey) {
+        self.readied.retain(|&k| k != key);
+    }
+
+    /// `e` was dated today by learning only, not by a review.
+    fn readied_today(&self, e: &Entry, today: Day) -> bool {
+        self.readied_on == Some(today) && self.readied.contains(&e.key)
     }
 
     /// The learner practised the whole of `p` and says it is ready to be
@@ -735,6 +774,7 @@ impl Hifz {
             e.learned = p.to;
             e.level = 0;
             e.last = today;
+            self.note_readied(p.key(), today);
         }
     }
 
@@ -744,10 +784,14 @@ impl Hifz {
     pub fn review(&mut self, key: PartKey, grade: Grade, today: Option<Day>) {
         self.worked(today);
         let Ok(i) = self.entries.binary_search_by_key(&key, |e| e.key) else { return };
-        let e = &mut self.entries[i];
-        if !e.stage.reviewed() {
+        if !self.entries[i].stage.reviewed() {
             return;
         }
+        self.note_reviewed(key);
+        if self.entries[i].level > RECENT_LEVEL && today.is_some() {
+            self.old_reviewed_on = today;
+        }
+        let e = &mut self.entries[i];
         e.level = match grade {
             Grade::Good => (e.level + 1).min(MAX_LEVEL),
             Grade::Shaky => e.level,
@@ -762,9 +806,12 @@ impl Hifz {
     pub fn prayed(&mut self, key: PartKey, today: Option<Day>) {
         self.worked(today);
         if let Ok(i) = self.entries.binary_search_by_key(&key, |e| e.key) {
-            let e = &mut self.entries[i];
-            if e.stage.reviewed() {
-                e.last = today.or(e.last);
+            if self.entries[i].stage.reviewed() {
+                self.entries[i].last = today.or(self.entries[i].last);
+                self.note_reviewed(key);
+                if self.entries[i].level > RECENT_LEVEL && today.is_some() {
+                    self.old_reviewed_on = today;
+                }
             }
         }
     }
@@ -785,6 +832,7 @@ impl Hifz {
             e.stamped = today.or(e.stamped);
             e.level = e.level.max(1);
             e.last = today.or(e.last);
+            self.note_reviewed(p.key());
         } else if e.stage.reviewed() {
             self.review(p.key(), grade, today);
         }
@@ -903,7 +951,10 @@ impl Hifz {
         let mut due: Vec<(f32, &Entry)> = Vec::new();
         for e in &self.entries {
             if e.stage.reviewed() && e.last == Some(t) {
-                p.done.push(e.key);
+                // Ready today by learning: no review to show or to count.
+                if !self.readied_today(e, t) {
+                    p.done.push(e.key);
+                }
             } else if e.due(t) {
                 due.push((e.overdue(t), e));
             }
@@ -913,11 +964,15 @@ impl Hifz {
         // What was reviewed today comes off the day's review: once the
         // day's share is done the plan is empty, whatever else is overdue.
         let spent: f32 = self.entries.iter().filter(|e| p.done.contains(&e.key)).map(|e| cat.size(e.key, e.to)).sum();
+        // The day's one old review stays in the plan until an old part is
+        // reviewed, though recent ones done first used up the budget.
+        let old_done = self.old_reviewed_on == Some(t);
         let mut budget = self.budget as f32 / 4.0 - spent;
-        if spent > 0.0 && budget <= 0.01 {
+        if spent > 0.0 && budget <= 0.01 && old_done {
             return p;
         }
-        for (_, e) in due.iter().filter(|(_, e)| e.level <= RECENT_LEVEL).take(2) {
+        let recent_room = spent == 0.0 || budget > 0.01;
+        for (_, e) in due.iter().filter(|(_, e)| recent_room && e.level <= RECENT_LEVEL).take(2) {
             p.recent.push(e.key);
             let size = cat.size(e.key, e.to);
             budget -= size;
@@ -927,7 +982,7 @@ impl Hifz {
             let size = cat.size(e.key, e.to);
             // The first old part always fits: a long one must come up some
             // day even when it is longer than the budget.
-            if budget - size < -0.01 && (!p.old.is_empty() || spent > 0.0) {
+            if budget - size < -0.01 && (!p.old.is_empty() || old_done) {
                 break;
             }
             p.old.push(e.key);
@@ -1084,6 +1139,16 @@ impl Hifz {
             let _ = writeln!(out, "hifz_reward={},{}", r.at, one_line(&r.text));
         }
         let _ = writeln!(out, "hifz_name={}", one_line(&self.name));
+        if let Some(d) = self.readied_on {
+            let _ = write!(out, "hifz_readied={d},");
+            for (i, k) in self.readied.iter().enumerate() {
+                let _ = write!(out, "{}{}:{}", if i > 0 { " " } else { "" }, k.surah, k.from);
+            }
+            let _ = writeln!(out);
+        }
+        if let Some(d) = self.old_reviewed_on {
+            let _ = writeln!(out, "hifz_old_done={d}");
+        }
     }
 
     /// Take one line of the state file; false when the key is not one of
@@ -1171,6 +1236,20 @@ impl Hifz {
                 }
             }
             "hifz_name" => self.name = String::from(v.trim()),
+            "hifz_readied" => {
+                if let Some((d, keys)) = v.split_once(',') {
+                    if let Some(d) = day(d) {
+                        self.readied_on = Some(d);
+                        self.readied = keys
+                            .split_whitespace()
+                            .filter_map(|k| k.split_once(':'))
+                            .filter_map(|(s, a)| Some(PartKey { surah: s.parse().ok()?, from: a.parse().ok()? }))
+                            .take(64)
+                            .collect();
+                    }
+                }
+            }
+            "hifz_old_done" => self.old_reviewed_on = day(v),
             _ => return false,
         }
         true
@@ -1469,7 +1548,8 @@ mod tests {
         let key = |s: u8| part(&c, s).key();
         assert_eq!(p.lesson.map(|l| l.surah), Some(107));
         assert_eq!(p.recent, vec![key(109)]);
-        assert_eq!(p.done, vec![key(108)]);
+        // 108 became ready by learning today: no review done, none spent.
+        assert!(p.done.is_empty(), "{:?}", p.done);
         // Most overdue first (112, twice its interval), as far as a page
         // goes: the short surahs are a fraction of a page each.
         assert_eq!(p.old.first(), Some(&key(112)));
@@ -1488,6 +1568,59 @@ mod tests {
         h.add_known(&[&bq], Some(D - 100));
         assert_eq!(h.entry_of(&bq).interval(), 7, "known parts are manzil");
         assert_eq!(h.plan(&c, Some(D)).old, vec![bq.key()]);
+    }
+
+    /// Finishing a lesson (the part becomes ready) is learning, not review:
+    /// it leaves the day's review budget whole.
+    #[test]
+    fn a_finished_lesson_leaves_the_review_budget() {
+        let c = cat();
+        let mut h = Hifz { budget: 4, ..Hifz::default() };
+        for s in [114, 113, 112] {
+            memorized(&mut h, &c, s, 5, 60);
+        }
+        let before = h.plan(&c, Some(D));
+        assert!(!before.old.is_empty());
+        h.set_lesson(&c, 111, 1, ayah_count(111), Some(D));
+        h.lesson_learned(&c, Some(D));
+        assert_eq!(h.entry_of(&part(&c, 111)).stage, Stage::Ready);
+        let after = h.plan(&c, Some(D));
+        assert_eq!(after.old, before.old);
+        assert!(after.done.is_empty());
+        // Heard the same day, it is review work after all.
+        h.review(part(&c, 111).key(), Grade::Good, Some(D));
+        assert_eq!(h.plan(&c, Some(D)).done, vec![part(&c, 111).key()]);
+    }
+
+    /// Recent parts reviewed first do not push the day's old review out.
+    #[test]
+    fn the_old_review_stays_after_the_recent_ones() {
+        let c = cat();
+        // Half a page a day: the recent part and the old one overrun it.
+        let mut h = Hifz { budget: 2, first: 1, last: 114, downward: false, ..Hifz::default() };
+        let bq = *c.containing(2, 1).unwrap();
+        h.add_known(&[&bq], Some(D - 100));
+        memorized(&mut h, &c, 108, 1, 2);
+        let p = h.plan(&c, Some(D));
+        assert_eq!(p.recent, vec![part(&c, 108).key()]);
+        assert_eq!(p.old, vec![bq.key()]);
+        h.review(part(&c, 108).key(), Grade::Good, Some(D));
+        let p = h.plan(&c, Some(D));
+        assert!(p.recent.is_empty());
+        assert_eq!(p.old, vec![bq.key()], "still the day's old review");
+        h.review(bq.key(), Grade::Good, Some(D));
+        let p = h.plan(&c, Some(D));
+        assert!(p.recent.is_empty() && p.old.is_empty(), "done for today");
+    }
+
+    /// A record that is not its catalog part counts by its own ayat.
+    #[test]
+    fn a_record_counts_its_own_size() {
+        let c = cat();
+        let bq = *c.containing(2, 1).unwrap();
+        assert!(bq.to > bq.from);
+        assert_eq!(c.size(bq.key(), bq.to), bq.size);
+        assert_eq!(c.size(bq.key(), bq.from), 1.0 / 15.0);
     }
 
     /// Known juz come due a day's share at a time over their first interval.
@@ -1646,6 +1779,8 @@ mod tests {
         let bq = *c.containing(2, 30).unwrap();
         h.add_known(&[&bq], Some(D));
         h.rewards.push(Reward { at: 5, text: "Bike ride, with Baba".into() });
+        h.mark_ready(&part(&c, 111), Some(D + 2));
+        h.old_reviewed_on = Some(D + 2);
         let mut out = String::new();
         h.write(&mut out);
         assert_eq!(read(&out), h);

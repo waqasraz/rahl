@@ -238,6 +238,9 @@ struct Reader {
     /// The front light level last set (the kernel keeps none to read
     /// back); `None` before the first.
     light: Option<u8>,
+    /// A front light write that failed: the level and when, so it is tried
+    /// again, but not on every call.
+    light_failed: Option<(u8, Instant)>,
 }
 
 /// Page `p`'s record, `None` when the pack lacks it.
@@ -579,12 +582,21 @@ impl Reader {
         if self.light == Some(want) {
             return;
         }
+        // A failed write is tried again after a while (the light stays as
+        // it was meanwhile, and `light` keeps the last level that took).
+        if let Some((level, at)) = self.light_failed {
+            if level == want && at.elapsed() < Duration::from_secs(10) {
+                return;
+            }
+        }
         match sys::set_frontlight(want) {
-            Ok(()) => self.light = Some(want),
+            Ok(()) => {
+                self.light = Some(want);
+                self.light_failed = None;
+            }
             Err(e) => {
                 log.line(&format!("front light {want}%: {e}"));
-                // Not again until the setting changes.
-                self.light = Some(want);
+                self.light_failed = Some((want, Instant::now()));
             }
         }
     }
@@ -792,8 +804,9 @@ const POLL_BAD: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wake {
     None,
-    /// Power-switch press, `after_ms` into the wait.
-    Switch { after_ms: u32 },
+    /// Power-switch press or the sleep cover opened (`cover`), `after_ms`
+    /// into the wait.
+    Switch { after_ms: u32, cover: bool },
     /// A line from udev (USB plug/unplug) is waiting in `status_lines`.
     Status,
     /// External power appeared or went away.
@@ -852,7 +865,8 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
                     // Presses only: the release of the slide that put the
                     // device to sleep can arrive late and must not abort it.
                     if raw.iter().any(input::wakes) {
-                        return Wake::Switch { after_ms: started.elapsed().as_millis() as u32 };
+                        let cover = raw.iter().any(input::cover_opened);
+                        return Wake::Switch { after_ms: started.elapsed().as_millis() as u32, cover };
                     }
                 }
             }
@@ -892,7 +906,7 @@ fn wake_pending(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines
                 raw.clear();
                 k.read_events(&mut raw);
                 if raw.iter().any(input::wakes) {
-                    return Wake::Switch { after_ms: 0 };
+                    return Wake::Switch { after_ms: 0, cover: raw.iter().any(input::cover_opened) };
                 }
             }
         }
@@ -1193,8 +1207,9 @@ fn sleep_cycle_lit(
             if woke == Wake::None {
                 let w = wake_pending(keys, fifo, status_lines, powered_before);
                 // A press in the first two seconds is the slide that asked
-                // for sleep (its events can trail), as in the main loop.
-                if !(matches!(w, Wake::Switch { .. }) && asleep_at.elapsed() < Duration::from_secs(2)) {
+                // for sleep (its events can trail), as in the main loop;
+                // the cover opening is the user's at any time.
+                if !(matches!(w, Wake::Switch { cover: false, .. }) && asleep_at.elapsed() < Duration::from_secs(2)) {
                     woke = w;
                 }
             }
@@ -1269,7 +1284,7 @@ fn sleep_cycle_lit(
         if chatty && settle > Duration::from_millis(2500) {
             log.line(&format!("waiting {:.1} s for the panel's power to settle", settle.as_secs_f64()));
         }
-        let wait_ms = settle.as_millis().clamp(2500, 15_000) as i32;
+        let wait_ms = settle.as_millis().clamp(2500, 30_000) as i32; // suspend_settle_ms is capped at 30 s
         let reason = wait_wake(keys, fifo, status_lines, powered_before, wait_ms, None);
         if reason != Wake::None {
             log.line(&format!("{reason:?} while preparing to sleep: staying awake"));
@@ -1346,10 +1361,12 @@ fn sleep_cycle_lit(
                 // in the wait is the user's, however short the sleep was;
                 // treating it as noise made the switch look dead. A cable
                 // or a power change is always real. After the clock's alarm
-                // a press at once is that queued one, not the user's.
+                // a press at once is that queued one, not the user's. The
+                // cover opening is never synthetic, whenever it comes.
                 let genuine = match reason {
                     Wake::None => false,
-                    Wake::Switch { after_ms } => after_ms > 400 || (!alarm && slept_ms >= 5000),
+                    Wake::Switch { cover: true, .. } => true,
+                    Wake::Switch { after_ms, .. } => after_ms > 400 || (!alarm && slept_ms >= 5000),
                     Wake::Status | Wake::Power => true,
                 };
                 if genuine {
@@ -1890,6 +1907,7 @@ fn main() {
         fonts_for: None,
         fonts_tried: Vec::new(),
         light: None,
+        light_failed: None,
     };
     reader.apply_light(&log);
     let waveform = waveform_from(&cfg.get("waveform", "gc16"));
@@ -2342,6 +2360,7 @@ mod tests {
             fonts_for: None,
             fonts_tried: Vec::new(),
             light: None,
+            light_failed: None,
         })
     }
 

@@ -397,9 +397,21 @@ impl App {
         }
     }
 
-    /// The session's key for the reading frame.
+    /// The session's key for the reading frame: with the words to watch it
+    /// outlines (`mask_session`), so a word noted since changes the frame.
     pub(super) fn session_key(&self) -> Option<SessionKey> {
-        self.session.as_ref().map(Session::key)
+        let s = self.session.as_ref()?;
+        let mut k = s.key();
+        let mut h = k.marks;
+        for e in self.state.hifz.entries.iter().filter(|e| e.key.surah == s.surah) {
+            for w in e.weak.iter().filter(|w| s.covers(w.ayah)) {
+                for b in w.ayah.to_le_bytes().into_iter().chain(w.word.to_le_bytes()).chain([0xff]) {
+                    h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+                }
+            }
+        }
+        k.marks = h;
+        Some(k)
     }
 
     /// A listening session is on the page: taps on words matter, and the
@@ -771,8 +783,13 @@ impl App {
             Screen::HifzCelebrate { .. } | Screen::HifzDone => match ev {
                 Event::Bookmark => Action::None,
                 // The stamp that reached the near goal: on to the next one.
-                _ if matches!(screen, Screen::HifzCelebrate { surah, from } if self.target_reached_by(&cat, surah, from)) => {
+                _ if matches!(screen, Screen::HifzCelebrate { surah, from, .. } if self.target_reached_by(&cat, surah, from)) => {
                     self.screen = Screen::HifzTarget { step: 0, cursor: 0, pick: 0 };
+                    Action::Redraw { full: true }
+                }
+                // The stamp was the day's last review: the day's end next.
+                _ if matches!(screen, Screen::HifzCelebrate { day_done: true, .. }) => {
+                    self.screen = Screen::HifzDone;
                     Action::Redraw { full: true }
                 }
                 _ => {
@@ -1528,10 +1545,17 @@ impl App {
             }
             Picked::Row(r) if r <= n => self.reward_step(r, !matches!(ev, Event::Tap { x, .. } if x < self.ui_cfg().width as u16 / 2)),
             Picked::Row(_) => {
-                // The next one a few past the last (or past what is memorized).
+                // The next one a few past the last (or past what is memorized),
+                // but within the set: none when every part of it is memorized.
                 let h = &self.state.hifz;
-                let base = h.rewards.iter().map(|r| r.at).max().unwrap_or(0).max(h.tally(cat).parts);
-                self.screen = Screen::Keyboard(Keyboard::new(KeyboardPurpose::Reward { at: base + 5 }, String::new()));
+                let t = h.tally(cat);
+                let (have, total) = (t.parts, t.of.min(999));
+                let base = h.rewards.iter().map(|r| r.at).max().unwrap_or(0).max(have);
+                let at = (base + 5).min(total);
+                if at <= have {
+                    return Action::None;
+                }
+                self.screen = Screen::Keyboard(Keyboard::new(KeyboardPurpose::Reward { at }, String::new()));
                 Action::Redraw { full: false }
             }
             Picked::Back => {
@@ -1701,8 +1725,10 @@ impl App {
         let item = Screen::HifzItem { surah: s.surah, from: s.from, cursor: 0 };
         match (row, part) {
             (StampRow::Stamp, Some(p)) => {
+                let due_before = self.state.hifz.plan(cat, today).reviews().count();
                 self.state.hifz.listened(&p, &s.marks, true, today);
-                self.end_session(Screen::HifzCelebrate { surah: p.surah, from: p.from })
+                let day_done = due_before > 0 && self.state.hifz.plan(cat, today).reviews().count() == 0;
+                self.end_session(Screen::HifzCelebrate { surah: p.surah, from: p.from, day_done })
             }
             (StampRow::NotYet, Some(p)) => {
                 // Words caught in a lesson's ayat are kept with their part.
@@ -1741,7 +1767,7 @@ impl App {
             Screen::HifzKnown { cursor, picked, .. } => self.render_known(idx, &cat, *cursor, *picked, fonts, canvas, cache),
             Screen::HifzGrade { cursor } => self.render_grade(idx, *cursor, fonts, canvas, cache),
             Screen::HifzStamp { cursor } => self.render_stamp(idx, &cat, *cursor, fonts, canvas, cache),
-            Screen::HifzCelebrate { surah, from } => match cat.containing(*surah, *from) {
+            Screen::HifzCelebrate { surah, from, .. } => match cat.containing(*surah, *from) {
                 Some(p) => self.render_celebrate(idx, &cat, p, fonts, canvas, cache),
                 None => return false,
             },
@@ -2224,7 +2250,8 @@ impl App {
         if h.lesson.is_some() {
             centred(canvas, "The lesson is waiting on Memorize.", cx, y + small, small, 200);
         }
-        centred(canvas, "Tap to go on", cx, (hh - c.margin_bottom as i32) as f32 - small * 3.0, small, 160);
+        let go_on = if self.caps.buttons_only { "Press Select to go on" } else { "Tap to go on" };
+        centred(canvas, go_on, cx, (hh - c.margin_bottom as i32) as f32 - small * 3.0, small, 160);
     }
 
     /// "Already memorized": the rows to tick, each with how much of it is
@@ -2715,7 +2742,8 @@ impl App {
             let sx = cx + (i - 2) * (big as i32);
             crate::vector::star8(sx as f32, y + big * 0.6, big * 0.28, 0.0).fill(canvas, if i == 2 { 255 } else { 170 }, crate::vector::Mode::Over);
         }
-        centred(canvas, "Tap to go on", cx, (hh - c.margin_bottom as i32) as f32 - small * 3.0, small, 160);
+        let go_on = if self.caps.buttons_only { "Press Select to go on" } else { "Tap to go on" };
+        centred(canvas, go_on, cx, (hh - c.margin_bottom as i32) as f32 - small * 3.0, small, 160);
     }
 }
 
@@ -3246,7 +3274,7 @@ mod tests {
         // A stamp inside the goal goes back to Memorize; the one that
         // reaches it goes on to the next goal.
         a.state.hifz.listened(&part(114), &[], true, Some(DAY));
-        a.screen = Screen::HifzCelebrate { surah: 114, from: 1 };
+        a.screen = Screen::HifzCelebrate { surah: 114, from: 1, day_done: false };
         a.handle(Event::Select, &idx);
         assert_eq!(a.screen, Screen::Hifz { cursor: 0 });
         for s in [113, 112] {
@@ -3254,7 +3282,7 @@ mod tests {
         }
         assert_eq!(a.target_value(&idx, &cat), "S112 reached! Tap to choose the next");
         assert_eq!(a.target_note(&idx, &cat), None);
-        a.screen = Screen::HifzCelebrate { surah: 112, from: 1 };
+        a.screen = Screen::HifzCelebrate { surah: 112, from: 1, day_done: false };
         a.handle(Event::Select, &idx);
         assert_eq!(a.screen, Screen::HifzTarget { step: 0, cursor: 0, pick: 0 });
         // The next ones start after it.
@@ -3418,6 +3446,42 @@ mod tests {
         assert_eq!(a.state.hifz.entry_of(&fil(&idx)).level, 0);
     }
 
+    /// A new reward is never past the set's last part, and none is offered
+    /// once the whole set is memorized.
+    #[test]
+    fn a_new_reward_stays_within_the_set() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        let mut a = app(&idx);
+        let t = a.state.hifz.tally(&cat);
+        a.state.hifz.rewards.push(Reward { at: t.of, text: "Trip".into() });
+        a.screen = Screen::HifzRewards { cursor: 2 };
+        a.handle(Event::Select, &idx);
+        assert!(matches!(&a.screen, Screen::Keyboard(k) if k.purpose == KeyboardPurpose::Reward { at: t.of }), "{:?}", a.screen);
+        let parts: Vec<Part> = a.state.hifz.order(&cat).into_iter().copied().collect();
+        let refs: Vec<&Part> = parts.iter().collect();
+        a.state.hifz.add_known(&refs, Some(DAY));
+        a.screen = Screen::HifzRewards { cursor: 2 };
+        assert_eq!(a.handle(Event::Select, &idx), Action::None);
+        assert_eq!(a.screen, Screen::HifzRewards { cursor: 2 });
+    }
+
+    /// A word to watch noted since changes the session's frame key.
+    #[test]
+    fn the_session_key_follows_the_words_to_watch() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        let fil = fil(&idx);
+        let listen = a.item_rows(&fil).iter().position(|r| r.0 == ItemRow::Listen).unwrap() as u8;
+        a.screen = Screen::HifzItem { surah: 105, from: 1, cursor: listen };
+        a.handle(Event::Select, &idx);
+        let before = a.session_key();
+        a.state.hifz.listened(&fil, &[WordRef { ayah: 2, word: 1 }], false, Some(DAY));
+        assert_ne!(a.session_key(), before);
+    }
+
     /// Listen & stamp: word taps mark and unmark slips, the stamp memorizes the part and keeps the slips.
     #[test]
     fn a_listener_marks_words_and_stamps_the_part() {
@@ -3444,10 +3508,13 @@ mod tests {
         let cat = Catalog::from_pack(&idx);
         assert_eq!(a.stamp_rows(&cat)[0].0, StampRow::Stamp);
         a.handle(Event::Select, &idx);
-        assert_eq!((a.screen.clone(), a.page()), (Screen::HifzCelebrate { surah: 105, from: 1 }, 50));
+        // It was the day's one review: the celebration, then the day's end.
+        assert_eq!((a.screen.clone(), a.page()), (Screen::HifzCelebrate { surah: 105, from: 1, day_done: true }, 50));
         let e = a.state.hifz.entry_of(&fil);
         assert_eq!((e.stage, e.stamped), (Stage::Memorized, Some(DAY)));
         assert_eq!(e.weak, vec![WordRef { ayah: 2, word: 2 }]);
+        a.handle(Event::Tap { x: 10, y: 10 }, &idx);
+        assert_eq!(a.screen, Screen::HifzDone);
         // Any input goes on to Memorize.
         a.handle(Event::Tap { x: 10, y: 10 }, &idx);
         assert_eq!(a.screen, Screen::Hifz { cursor: 0 });
