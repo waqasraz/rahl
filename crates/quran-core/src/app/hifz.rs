@@ -176,6 +176,7 @@ fn is_hifz(screen: &Screen) -> bool {
             | Screen::HifzSurahs { .. }
             | Screen::HifzItem { .. }
             | Screen::HifzLesson { .. }
+            | Screen::HifzLessonPick { .. }
             | Screen::HifzGoal { .. }
             | Screen::HifzKnown { .. }
             | Screen::HifzGrade { .. }
@@ -724,6 +725,7 @@ impl App {
                     Picked::Moved(a) => a,
                 }
             }
+            Screen::HifzLessonPick { surah, from, to, field, cursor } => self.handle_lesson_picker(ev, &cat, surah, from, to, field, cursor),
             Screen::HifzLesson { surah, from, to, cursor } => self.handle_lesson(ev, &cat, surah, from, to, cursor),
             Screen::HifzGoal { cursor } if matches!(ev, Event::Next | Event::Prev) => self.goal_step(&cat, cursor, ev == Event::Next),
             Screen::HifzGoal { cursor } => match self.rows_event(ev, cursor, GOAL_ROWS.len() as u8, |c| Screen::HifzGoal { cursor: c }) {
@@ -1150,8 +1152,8 @@ impl App {
         Action::Save
     }
 
-    /// Events on the lesson screen: rows 0-2 step the surah and the ayat (a
-    /// tap's side says which way), row 3 sets the lesson, row 4 clears it.
+    /// Tap or select a field to browse choices; physical Next/Prev still
+    /// allow fine adjustment. The final rows save or clear the lesson.
     #[allow(clippy::too_many_arguments)]
     fn handle_lesson(&mut self, ev: Event, cat: &Catalog, surah: u8, from: u16, to: u16, cursor: u8) -> Action {
         const N: u8 = 5;
@@ -1198,14 +1200,13 @@ impl App {
                 self.screen = mk(surah, from, to, if ev == Event::Next { (cursor + 1) % N } else { (cursor + N - 1) % N });
                 Action::Redraw { full: false }
             }
-            Event::Tap { x, y } => {
+            Event::Tap { y, .. } => {
                 let row = self.row_at(y);
                 if row == u16::MAX {
                     return self.back_home(cat, HomeRow::SetLesson);
                 }
                 if row < 3 {
-                    let mid = self.ui_cfg().width as u16 / 2;
-                    return step(self, row as u8, x >= mid);
+                    return self.open_lesson_picker(surah, from, to, row as u8);
                 }
                 match row {
                     3 => self.lesson_pick(cat, true, surah, from, to),
@@ -1216,11 +1217,51 @@ impl App {
             Event::Select => match cursor {
                 3 => self.lesson_pick(cat, true, surah, from, to),
                 4 => self.lesson_pick(cat, false, surah, from, to),
-                r => step(self, r, true),
+                r => self.open_lesson_picker(surah, from, to, r),
             },
             Event::Back | Event::Menu | Event::Swipe { .. } => self.back_home(cat, HomeRow::SetLesson),
             _ => Action::None,
         }
+    }
+
+    fn open_lesson_picker(&mut self, surah: u8, from: u16, to: u16, field: u8) -> Action {
+        let cursor = match field {
+            0 => self.state.hifz.surahs().position(|s| s == surah).unwrap_or(0) as u16,
+            1 => from - 1,
+            _ => to - from,
+        };
+        self.screen = Screen::HifzLessonPick { surah, from, to, field, cursor };
+        Action::Redraw { full: false }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_lesson_picker(&mut self, ev: Event, cat: &Catalog, surah: u8, from: u16, to: u16, field: u8, cursor: u16) -> Action {
+        if matches!(ev, Event::Back | Event::Menu) || matches!(ev, Event::Tap { y, .. } if self.row_at(y) == u16::MAX) {
+            self.screen = Screen::HifzLesson { surah, from, to, cursor: field };
+            return Action::Redraw { full: false };
+        }
+        // Numeric input on a picker must not open the reader's Go to page.
+        if matches!(ev, Event::Digit(_)) {
+            return Action::None;
+        }
+        let order: Vec<u8> = self.state.hifz.surahs().collect();
+        let len = match field { 0 => order.len() as u16, 1 => ayah_count(surah), _ => ayah_count(surah) - from + 1 };
+        self.handle_list(ev, cursor, len, |app, i| {
+            let (s, f, t) = match field {
+                0 if order[i as usize] == surah => (surah, from, to),
+                0 => {
+                    let s = order[i as usize];
+                    let h = &app.state.hifz;
+                    let p = cat.of_surah(s).find(|p| !h.entry_of(p).stage.reviewed()).or_else(|| cat.of_surah(s).next());
+                    let f = p.map_or(1, |p| (h.entry_of(p).learned + 1).clamp(p.from, p.to));
+                    (s, f, p.map_or(ayah_count(s), |p| (f + 2).min(p.to)))
+                }
+                1 => (surah, i + 1, to.max(i + 1)),
+                _ => (surah, from, from + i),
+            };
+            app.screen = Screen::HifzLesson { surah: s, from: f, to: t, cursor: field };
+            Action::Redraw { full: false }
+        }, |cursor| Screen::HifzLessonPick { surah, from, to, field, cursor })
     }
 
     /// Set the lesson (`set`) or clear it, then back to Memorize.
@@ -1694,6 +1735,7 @@ impl App {
                 Some(p) => self.render_item(idx, p, *cursor, fonts, canvas, cache),
                 None => return false,
             },
+            Screen::HifzLessonPick { surah, from, to, field, cursor } => self.render_lesson_picker(idx, *surah, *from, *to, *field, *cursor, fonts, canvas, cache),
             Screen::HifzLesson { surah, from, to, cursor } => self.render_lesson(idx, *surah, *from, *to, *cursor, fonts, canvas, cache),
             Screen::HifzGoal { cursor } => self.render_goal(&cat, *cursor, fonts, canvas, cache),
             Screen::HifzKnown { cursor, picked, .. } => self.render_known(idx, &cat, *cursor, *picked, fonts, canvas, cache),
@@ -1904,8 +1946,8 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn render_lesson(&self, idx: &PackIndex<'_>, s: u8, from: u16, to: u16, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let mut ui = Ui::new(self, fonts, canvas, cache);
-        ui.title("Choose / change lesson");
-        let values = [format!("< {} >", Self::surah_name(idx, s)), format!("< {from} >"), format!("< {to} >")];
+        ui.title("Choose lesson");
+        let values = [format!("{} >", Self::surah_name(idx, s)), format!("{from} >"), format!("{to} >")];
         for (i, (label, v)) in ["Surah", "From ayah", "To ayah"].iter().zip(values.iter()).enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.label_row(i as u16, label, Some(v.as_str()));
@@ -1915,7 +1957,30 @@ impl App {
         ui.preference_outline(4, cursor == 4);
         ui.menu_row(4, "No lesson", false);
         let first = format!("{} has {}; this lesson is {}.", Self::surah_name(idx, s), ayat(ayah_count(s)), ayat(to - from + 1));
-        ui.notes(5, &[first.as_str(), "Tap the left of a row for less, the right for more. The lesson comes first on Memorize until it is learned."]);
+        ui.notes(5, &[first.as_str(), "Tap a field to choose from a list. Set this lesson when ready; it comes first on Memorize."]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_lesson_picker(&self, idx: &PackIndex<'_>, surah: u8, from: u16, to: u16, field: u8, cursor: u16, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
+        let order: Vec<u8> = self.state.hifz.surahs().collect();
+        let len = match field { 0 => order.len() as u16, 1 => ayah_count(surah), _ => ayah_count(surah) - from + 1 };
+        let mut ui = Ui::new(self, fonts, canvas, cache);
+        ui.title(match field { 0 => "Choose surah", 1 => "Choose first ayah", _ => "Choose last ayah" });
+        let rows = self.rows();
+        let first = cursor - cursor % rows;
+        for r in 0..rows.min(len - first) {
+            let i = first + r;
+            let (label, detail) = if field == 0 {
+                let s = order[i as usize];
+                (format!("{}. {}", s, Self::surah_name(idx, s)), if s == surah { String::from("Current surah") } else { ayat(ayah_count(s)) })
+            } else {
+                let a = i + if field == 1 { 1 } else { from };
+                (format!("Ayah {a}"), if a == if field == 1 { from } else { to } { String::from("Current selection") } else { Self::surah_name(idx, surah) })
+            };
+            ui.preference_outline(r, i == cursor);
+            ui.label_row(r, &label, Some(&detail));
+        }
+        ui.footer(first, len);
     }
 
     /// Settings & goals: the set, the finish date, the review a day, days a
@@ -3404,6 +3469,47 @@ mod tests {
         assert_eq!(a.home_rows(&cat)[0], HomeRow::Lesson);
         let p = *cat.containing(104, 1).unwrap();
         assert_eq!(a.item_rows(&p)[1].0, ItemRow::TestLesson);
+    }
+
+    #[test]
+    fn lesson_picker_pages_selects_and_cancels_without_saving() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        let draft = Screen::HifzLesson { surah: 104, from: 2, to: 4, cursor: 0 };
+        a.screen = draft.clone();
+        let saved = a.state.hifz.lesson;
+        a.handle(Event::Select, &idx);
+        let original = a.screen.clone();
+        assert!(matches!(original, Screen::HifzLessonPick { field: 0, .. }));
+        a.handle(Event::Scroll { forward: true }, &idx);
+        assert_ne!(a.screen, original);
+        a.handle(Event::Back, &idx);
+        assert_eq!(a.screen, draft);
+        a.handle(Event::Select, &idx);
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, draft, "reselecting a surah preserves the draft range");
+        a.handle(Event::Select, &idx);
+        a.screen = Screen::HifzLessonPick { surah: 104, from: 2, to: 4, field: 0, cursor: 0 };
+        a.handle(Event::Select, &idx);
+        assert!(matches!(a.screen, Screen::HifzLesson { surah: 114, from: 1, to: 3, .. }));
+        assert_eq!(a.state.hifz.lesson, saved);
+    }
+
+    #[test]
+    fn lesson_ayah_picker_keeps_the_range_valid() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        a.screen = Screen::HifzLessonPick { surah: 2, from: 1, to: 3, field: 1, cursor: 285 };
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::HifzLesson { surah: 2, from: 286, to: 286, cursor: 1 });
+        a.handle(Event::Down, &idx);
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::HifzLessonPick { surah: 2, from: 286, to: 286, field: 2, cursor: 0 });
+        a.handle(Event::Scroll { forward: true }, &idx);
+        a.handle(Event::Select, &idx);
+        assert_eq!(a.screen, Screen::HifzLesson { surah: 2, from: 286, to: 286, cursor: 2 });
     }
 
     /// Memorize opens from the menu and goes back to it.
