@@ -532,7 +532,10 @@ impl Reader {
             None
         };
         let state_path = format!("{BASE_DIR}/state.txt");
-        let mut state = read_whole(&state_path, 64 * 1024)
+        // Memorize keeps a line per part (up to 24 words to watch each):
+        // a whole Quran's worth is ~150-200 KB. Too small a cap here reads
+        // as no state, and the next save would write the defaults over it.
+        let mut state = read_whole(&state_path, 512 * 1024)
             .and_then(|b| String::from_utf8(b).ok())
             .map(|t| Persisted::from_text(&t))
             .unwrap_or_default();
@@ -1404,7 +1407,9 @@ pub unsafe extern "C" fn midad_save(r: *mut Reader) {
 #[no_mangle]
 pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     let Some(reader) = r.as_ref() else { return 0 };
-    if reader.app.screen != Screen::Reading {
+    // A memorization session draws the page masked; it is not persisted, so
+    // its frame must not come back at the next wake.
+    if reader.app.screen != Screen::Reading || reader.app.session.is_some() {
         return 0;
     }
     let k = reader.app.frame_key();

@@ -577,7 +577,7 @@ fn main() -> Result<()> {
             ("hifz_lesson_ayah", Screen::HifzLessonPick { surah: 2, from: 1, to: 3, field: 1, cursor: 100 }),
             ("hifz_goal", Screen::HifzGoal { cursor: 0 }),
             ("hifz_known", Screen::HifzKnown { cursor: 0, picked: (1 << 29) | (1 << 28), setup: false }),
-            ("hifz_celebrate", Screen::HifzCelebrate { surah: 105, from: 1 }),
+            ("hifz_celebrate", Screen::HifzCelebrate { surah: 105, from: 1, day_done: false }),
             ("hifz_done", Screen::HifzDone),
             ("hifz_rewards", Screen::HifzRewards { cursor: 0 }),
             ("hifz_setup_set", Screen::HifzSetup { step: 0, cursor: 0 }),
