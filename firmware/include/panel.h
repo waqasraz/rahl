@@ -30,3 +30,8 @@ void midad_devlogf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void midad_log_setup(bool enabled, bool dev, uint32_t stallMs);
 void midad_log_pause(bool paused);
 void midad_log_flush(bool force);
+// The rescue restart's last line (main.cpp rescueRestart): to the serial
+// port at once, then into the log (and, with `toCard`, the card) only if
+// the log is free within `waitMs`. Never blocks longer than that, so a task
+// stuck holding the log cannot keep the restart from happening.
+void midad_log_rescue(const char* line, bool toCard, uint32_t waitMs);

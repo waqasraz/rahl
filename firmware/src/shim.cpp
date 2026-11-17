@@ -187,6 +187,15 @@ void midad_devlogf(const char* fmt, ...) {
 
 void midad_log_pause(bool paused) { logPaused = paused; }
 
+void midad_log_rescue(const char* line, bool toCard, uint32_t waitMs) {
+  Serial.printf("%s\n", line);
+  if (xSemaphoreTakeRecursive(logLock, pdMS_TO_TICKS(waitMs)) != pdTRUE) return;
+  // Held here, the nested takes in x4_log and the flush cannot wait.
+  x4_log(reinterpret_cast<const uint8_t*>(line), strlen(line));
+  if (toCard) midad_log_flush(true);
+  xSemaphoreGiveRecursive(logLock);
+}
+
 // Append the buffered lines to /midad/midad.log. The file is capped (256 KB,
 // 1 MB with the developer log): past that it moves to midad.1.log, which
 // replaces the one before, so the last cap's worth is always there and a
