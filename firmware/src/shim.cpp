@@ -28,7 +28,9 @@ void x4_free(void* p) { heap_caps_free(p); }
 
 int64_t x4_file_size(const char* path) {
   FsFile f = SdMan.open(path, O_RDONLY);
-  if (!f) return -1;
+  // -1 only for a file that is not there: one that is (or may be) but does
+  // not open is -2, so the state file is never taken for a first run.
+  if (!f) return SdMan.exists(path) ? -2 : -1;
   const int64_t n = static_cast<int64_t>(f.fileSize());
   f.close();
   return n;

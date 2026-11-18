@@ -78,6 +78,13 @@ pub struct Session {
     pub back_page: u16,
 }
 
+/// A planned review this pack can open and grade: its record is a whole
+/// part of the catalog. A record kept from a pack with other pages stays in
+/// the plan for a pack that has them, but is not offered here.
+fn openable(h: &Hifz, cat: &Catalog, k: PartKey) -> bool {
+    cat.find(k).is_some_and(|p| h.record(k).is_some_and(|e| e.to == p.to))
+}
+
 impl Session {
     /// Ayat in the session.
     fn total(&self) -> u16 {
@@ -430,8 +437,11 @@ impl App {
         let (x, y) = (x as f32, y as f32);
         let slack = cfg.line_pitch() * 0.15;
         let boxes = word_boxes(&layout, fonts);
-        // Inside a word's box (grown a little), else the nearest on the line.
-        let hit = boxes.iter().find(|w| x >= w.x0 - slack && x <= w.x1 + slack && y >= w.top - slack && y <= w.bottom + slack).or_else(|| {
+        // Inside a word's box, else inside one grown a little (a word's
+        // own box wins over a neighbour's grown one), else the nearest on
+        // the line.
+        let inside = |w: &&WordBox, m: f32| x >= w.x0 - m && x <= w.x1 + m && y >= w.top - m && y <= w.bottom + m;
+        let hit = boxes.iter().find(|w| inside(w, 0.0)).or_else(|| boxes.iter().find(|w| inside(w, slack))).or_else(|| {
             boxes
                 .iter()
                 .filter(|w| (y - w.base).abs() < cfg.line_pitch() * 0.6)
@@ -848,7 +858,7 @@ impl App {
     /// lesson editor, map, the near goal, settings.
     fn home_rows(&self, cat: &Catalog) -> Vec<HomeRow> {
         let plan = self.state.hifz.plan(cat, self.today());
-        let review = plan.reviews().next().map(HomeRow::Review).unwrap_or(HomeRow::Done);
+        let review = plan.reviews().find(|&k| openable(&self.state.hifz, cat, k)).map(HomeRow::Review).unwrap_or(HomeRow::Done);
         alloc::vec![
             HomeRow::Lesson,
             review,
@@ -1004,7 +1014,7 @@ impl App {
     /// row on Memorize, or, when it was the day's last (`due_before`
     /// reviews were left, none are now), to "Done for today".
     fn after_review(&mut self, cat: &Catalog, due_before: usize) -> Action {
-        let left = self.state.hifz.plan(cat, self.today()).reviews().count();
+        let left = self.state.hifz.plan(cat, self.today()).reviews().filter(|&k| openable(&self.state.hifz, cat, k)).count();
         let next = if due_before > 0 && left == 0 { Screen::HifzDone } else { Screen::Hifz { cursor: self.review_cursor(cat) } };
         self.end_session(next)
     }
@@ -1626,7 +1636,7 @@ impl App {
             Known::Surah(s) => p.surah == s,
             Known::Juz(j) => p.juz == j,
         });
-        parts.all(|p| self.state.hifz.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized))
+        parts.all(|p| self.state.hifz.memorized(p))
     }
 
     /// Events on "Already memorized": the rows to tick, then a row that
@@ -1686,7 +1696,7 @@ impl App {
             _ => None,
         };
         let part = cat.containing(s.surah, s.from).copied().filter(|p| s.is_part(p));
-        let due_before = self.state.hifz.plan(cat, today).reviews().count();
+        let due_before = self.state.hifz.plan(cat, today).reviews().filter(|&k| openable(&self.state.hifz, cat, k)).count();
         let h = &mut self.state.hifz;
         let lesson = h.lesson.filter(|l| l.surah == s.surah && l.from == s.from && l.to == s.to);
         match (grade, lesson, part) {
@@ -1734,14 +1744,14 @@ impl App {
         let item = Screen::HifzItem { surah: s.surah, from: s.from, cursor: 0 };
         match (row, part) {
             (StampRow::Stamp, Some(p)) => {
-                let due_before = self.state.hifz.plan(cat, today).reviews().count();
+                let due_before = self.state.hifz.plan(cat, today).reviews().filter(|&k| openable(&self.state.hifz, cat, k)).count();
                 self.state.hifz.listened(&p, &s.marks, true, today);
-                let day_done = due_before > 0 && self.state.hifz.plan(cat, today).reviews().count() == 0;
+                let day_done = due_before > 0 && self.state.hifz.plan(cat, today).reviews().filter(|&k| openable(&self.state.hifz, cat, k)).count() == 0;
                 self.end_session(Screen::HifzCelebrate { surah: p.surah, from: p.from, day_done })
             }
             (StampRow::NotYet, Some(p)) => {
                 // Words caught in a lesson's ayat are kept with their part.
-                let due_before = self.state.hifz.plan(cat, today).reviews().count();
+                let due_before = self.state.hifz.plan(cat, today).reviews().filter(|&k| openable(&self.state.hifz, cat, k)).count();
                 let review = s.is_part(&p) && self.state.hifz.entry_of(&p).stage.reviewed();
                 self.state.hifz.listened(&p, &s.marks, false, today);
                 if review {
@@ -1830,7 +1840,7 @@ impl App {
                     ui.preference_row(r, if h.lesson.is_some() { "Continue lesson" } else { "Start a lesson" }, &v);
                 }
                 HomeRow::Review(k) => {
-                    let remaining = h.plan(cat, self.today()).reviews().count();
+                    let remaining = h.plan(cat, self.today()).reviews().filter(|&k| openable(h, cat, k)).count();
                     let ayat_n = cat.find(k).map_or(0, |p| p.ayat());
                     ui.preference_row(r, "Start next review", &format!("{remaining} left: {}, {}", Self::key_name(idx, cat, k), ayat(ayat_n)));
                 }
@@ -1875,7 +1885,7 @@ impl App {
             notes.push(String::from("New here? The Setup guide asks what to memorize, what you know and your goal, then starts a lesson."));
         } else {
             let plan = h.plan(cat, self.today());
-            let left = plan.reviews().count();
+            let left = plan.reviews().filter(|&k| openable(h, cat, k)).count();
             notes.push(if left == 0 && !plan.done.is_empty() { format!("Reviews today: all {} done.", plan.done.len()) } else { format!("Reviews today: {} done, {left} left.", plan.done.len()) });
             if !running {
                 notes.push(String::from(if h.listener {
@@ -2551,9 +2561,9 @@ impl App {
         if let Some(l) = plan.lesson {
             lines.push(format!("New lesson: {}, {}", Self::surah_name(idx, l.surah), ayah_range(l.from, l.to)));
         }
-        let remaining = plan.reviews().count();
+        let remaining = plan.reviews().filter(|&k| openable(h, &cat, k)).count();
         lines.push(format!("Reviews: {} completed today, {remaining} left", plan.done.len()));
-        if let Some(k) = plan.reviews().next() {
+        if let Some(k) = plan.reviews().find(|&k| openable(h, &cat, k)) {
             if let Some(p) = cat.find(k) {
                 lines.push(format!("Next: {}, {} (p. {})", Self::surah_name(idx, p.surah), ayah_range(p.from, p.to), p.page));
             }
@@ -3149,6 +3159,22 @@ mod tests {
         a.goal_step(&cat, GOAL_FINISH, true);
         assert!(matches!(a.screen, Screen::Notice { .. }));
         assert_eq!(a.state.hifz.goal, None);
+    }
+
+    /// A due record the pack cannot open as a part (kept from a pack with
+    /// other pages) is not offered as the next review.
+    #[test]
+    fn a_review_that_cannot_open_is_not_offered() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let cat = Catalog::from_pack(&idx);
+        let mut a = app(&idx);
+        a.state.hifz.entries.clear();
+        let key = PartKey { surah: 2, from: 40 };
+        assert!(cat.find(key).is_none());
+        a.state.hifz.entries.push(Entry { key, to: 50, stage: Stage::Memorized, learned: 50, level: 3, last: Some(DAY - 60), ..Entry::default() });
+        assert!(a.state.hifz.plan(&cat, a.today()).reviews().any(|k| k == key));
+        assert_eq!(a.home_rows(&cat)[1], HomeRow::Done);
     }
 
     /// Reviews checked by a listener open with the full text; saving the

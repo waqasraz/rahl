@@ -731,6 +731,17 @@ impl Hifz {
             if e.stage == Stage::New {
                 e.stage = Stage::Learning;
             }
+            // A short record (kept from a pack with other pages) that the
+            // lesson goes past grows to the part, which is then still being
+            // learned: what it held stays learned, and the part is Ready
+            // only once learned to its end.
+            if e.to < p.to && l.to > e.to {
+                if e.stage.reviewed() {
+                    e.learned = e.learned.max(e.to);
+                    e.stage = Stage::Learning;
+                }
+                e.to = p.to;
+            }
             e.learned = e.learned.max(l.to.min(p.to));
             if e.learned >= p.to && e.stage == Stage::Learning {
                 e.stage = Stage::Ready;
@@ -771,7 +782,9 @@ impl Hifz {
             self.lesson = None;
         }
         let e = self.entry_mut(p);
-        if matches!(e.stage, Stage::New | Stage::Learning) {
+        // A short record (kept from a pack with other pages) grows to the
+        // whole part the learner practised.
+        if matches!(e.stage, Stage::New | Stage::Learning) || e.to < p.to {
             e.stage = Stage::Ready;
             e.to = p.to;
             e.learned = p.to;
@@ -830,6 +843,12 @@ impl Hifz {
         let e = self.entry_mut(p);
         e.note_weak(mistakes);
         if stamp {
+            // A stamp on an old part is that part's review: it meets the
+            // day's old review as a graded one would.
+            if e.stage.reviewed() && e.level > RECENT_LEVEL && today.is_some() {
+                self.old_reviewed_on = today;
+            }
+            let e = self.entry_mut(p);
             e.stage = Stage::Memorized;
             e.to = p.to;
             e.learned = p.to;
@@ -1028,7 +1047,7 @@ impl Hifz {
 
     /// `p` is memorized: a record of all of it (a record kept from a pack
     /// with other pages can share its key but end sooner).
-    fn memorized(&self, p: &Part) -> bool {
+    pub fn memorized(&self, p: &Part) -> bool {
         self.record(p.key()).is_some_and(|e| e.stage == Stage::Memorized && e.to == p.to)
     }
 
@@ -1324,6 +1343,11 @@ mod tests {
     fn cat() -> Catalog {
         let juz_amma = global(78, 1);
         Catalog::build(|g| if g >= juz_amma { 582 + ((g - juz_amma) as u32 * 23 / 564) as u16 } else { 2 + (g as u32 * 580 / juz_amma as u32) as u16 })
+    }
+
+    /// A catalog with no pages known: every surah one whole part.
+    fn unpaged() -> Catalog {
+        Catalog::build(|_| 0)
     }
 
     /// Surah `s`'s first part.
@@ -1633,7 +1657,7 @@ mod tests {
     /// pack with other pages) does not make the whole part memorized.
     #[test]
     fn a_short_record_is_not_the_whole_part() {
-        let c = cat();
+        let c = unpaged();
         let bq = *c.containing(2, 1).unwrap();
         let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
         h.entries.push(Entry { key: bq.key(), to: bq.from + 4, stage: Stage::Memorized, learned: bq.from + 4, level: 2, ..Entry::default() });
@@ -1694,7 +1718,7 @@ mod tests {
     /// part, and the next part to learn passes a short record by.
     #[test]
     fn a_short_record_grows_to_the_part() {
-        let c = cat();
+        let c = unpaged();
         let bq = *c.containing(2, 1).unwrap();
         let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
         h.entries.push(Entry { key: bq.key(), to: bq.from + 4, stage: Stage::Memorized, learned: bq.from + 4, level: 2, ..Entry::default() });
@@ -1704,6 +1728,61 @@ mod tests {
         assert_eq!((e.to, e.learned), (bq.to, bq.to));
         assert!(h.memorized(&bq));
         assert_ne!(h.next_new(&c).map(|p| p.key()), Some(bq.key()));
+    }
+
+    /// A lesson past a short Ready record grows it to the part, still being
+    /// learned, and the progress survives a save: the next lesson starts
+    /// after it.
+    #[test]
+    fn a_lesson_past_a_short_record_keeps_its_progress() {
+        let c = unpaged();
+        let bq = *c.containing(2, 1).unwrap();
+        let five = bq.from + 4;
+        let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
+        h.entries.push(Entry { key: bq.key(), to: five, stage: Stage::Ready, learned: five, last: Some(D), ..Entry::default() });
+        assert_eq!(h.next_new(&c).map(|p| p.key()), Some(bq.key()));
+        h.set_lesson(&c, 2, five + 1, five + 3, Some(D + 1));
+        h.lesson_learned(&c, Some(D + 1));
+        let mut out = String::new();
+        h.write(&mut out);
+        let h = read(&out);
+        let e = h.entry_of(&bq);
+        assert_eq!((e.stage, e.to, e.learned), (Stage::Learning, bq.to, five + 3));
+        assert_eq!(e.learned + 1, five + 4, "the next lesson starts after the last");
+        assert!(!h.memorized(&bq));
+        assert_eq!(h.next_new(&c).map(|p| p.key()), Some(bq.key()));
+    }
+
+    /// Practising the whole part makes a short Ready record Ready for all of
+    /// it; one that already covers the part is left as it is.
+    #[test]
+    fn whole_part_practice_grows_a_short_ready_record() {
+        let c = unpaged();
+        let bq = *c.containing(2, 1).unwrap();
+        let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
+        h.entries.push(Entry { key: bq.key(), to: bq.from + 4, stage: Stage::Ready, learned: bq.from + 4, level: 1, last: Some(D), ..Entry::default() });
+        h.mark_ready(&bq, Some(D + 1));
+        let e = h.entry_of(&bq).clone();
+        assert_eq!((e.stage, e.to, e.learned, e.last), (Stage::Ready, bq.to, bq.to, Some(D + 1)));
+        assert_ne!(h.next_new(&c).map(|p| p.key()), Some(bq.key()));
+        h.entry_mut(&bq).level = 2;
+        h.mark_ready(&bq, Some(D + 2));
+        assert_eq!((h.entry_of(&bq).level, h.entry_of(&bq).last), (2, Some(D + 1)));
+    }
+
+    /// A listener's stamp on an old part meets the day's old review; one on
+    /// a recent part does not.
+    #[test]
+    fn a_stamp_on_an_old_part_is_the_old_review() {
+        let c = unpaged();
+        let bq = *c.containing(2, 1).unwrap();
+        let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
+        h.entries.push(Entry { key: bq.key(), to: bq.to, stage: Stage::Ready, learned: bq.to, level: RECENT_LEVEL, last: Some(D), ..Entry::default() });
+        h.listened(&bq, &[], true, Some(D + 9));
+        assert_eq!(h.old_reviewed_on, None);
+        h.entry_mut(&bq).level = RECENT_LEVEL + 1;
+        h.listened(&bq, &[], true, Some(D + 20));
+        assert_eq!(h.old_reviewed_on, Some(D + 20));
     }
 
     /// A record that is not its catalog part counts by its own ayat.

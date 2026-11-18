@@ -43,7 +43,12 @@ pub extern "C" fn x4_free(_ptr: *mut u8) {
 
 #[no_mangle]
 pub extern "C" fn x4_file_size(path: *const c_char) -> i64 {
-    map(path).and_then(|p| fs::metadata(p).ok()).map(|m| m.len() as i64).unwrap_or(-1)
+    let Some(p) = map(path) else { return -1 };
+    match fs::metadata(p) {
+        Ok(m) => m.len() as i64,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => -1,
+        Err(_) => -2,
+    }
 }
 
 #[no_mangle]

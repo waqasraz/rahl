@@ -2405,7 +2405,9 @@ mod tests {
                     assert!(Rc::ptr_eq(&r.frame().unwrap(), &first), "the page is kept");
                 }
             }
-            assert!(slices >= 2, "{slices} slices");
+            // Fonts load a slice each the first time; later the frames
+            // alone can fit one slice on a fast machine.
+            assert!(slices >= if look == 0 { 2 } else { 1 }, "{slices} slices, look {look}");
             assert!(r.fonts.contains(1) && r.fonts.contains(2) && r.fonts.contains(3));
             assert_eq!(r.frames.len(), 3);
             for ev in [Event::Next, Event::Prev] {
