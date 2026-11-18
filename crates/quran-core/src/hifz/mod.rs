@@ -979,7 +979,10 @@ impl Hifz {
                 if !self.readied_today(e, t) {
                     p.done.push(e.key);
                 }
-            } else if e.due(t) {
+            } else if e.due(t) && cat.find(e.key).is_some_and(|p| p.to == e.to) {
+                // Only a record that is a whole part of this catalog can be
+                // opened and graded: one kept from a pack with other pages
+                // waits for such a pack, and takes none of the budget.
                 due.push((e.overdue(t), e));
             }
         }
