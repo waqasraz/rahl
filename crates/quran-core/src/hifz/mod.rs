@@ -687,7 +687,9 @@ impl Hifz {
         if let Some(l) = self.lesson {
             return cat.containing(l.surah, l.from);
         }
-        self.order(cat).into_iter().find(|p| !self.record(p.key()).is_some_and(|e| e.stage.reviewed()))
+        // A short record (kept from a pack with other pages) leaves the rest
+        // of the part to learn.
+        self.order(cat).into_iter().find(|p| !self.record(p.key()).is_some_and(|e| e.stage.reviewed() && e.to == p.to))
     }
 
     /// Note `today` as a day with work (a lesson practised, part of a
@@ -771,6 +773,7 @@ impl Hifz {
         let e = self.entry_mut(p);
         if matches!(e.stage, Stage::New | Stage::Learning) {
             e.stage = Stage::Ready;
+            e.to = p.to;
             e.learned = p.to;
             e.level = 0;
             e.last = today;
@@ -828,6 +831,7 @@ impl Hifz {
         e.note_weak(mistakes);
         if stamp {
             e.stage = Stage::Memorized;
+            e.to = p.to;
             e.learned = p.to;
             e.stamped = today.or(e.stamped);
             e.level = e.level.max(1);
@@ -860,6 +864,7 @@ impl Hifz {
             let due_in = 1 + (i as i32 * (interval - 1)) / n.max(1);
             let e = self.entry_mut(p);
             e.stage = Stage::Memorized;
+            e.to = p.to;  // the whole part, though a short record had its key
             e.learned = p.to;
             e.level = level;
             e.last = today.map(|t| t + due_in - interval);
@@ -964,11 +969,14 @@ impl Hifz {
         // What was reviewed today comes off the day's review: once the
         // day's share is done the plan is empty, whatever else is overdue.
         let spent: f32 = self.entries.iter().filter(|e| p.done.contains(&e.key)).map(|e| cat.size(e.key, e.to)).sum();
-        // The day's one old review stays in the plan until an old part is
-        // reviewed, though recent ones done first used up the budget.
-        let old_done = self.old_reviewed_on == Some(t);
+        // The day's one old review (the most overdue part past the recent
+        // rungs) is owed whatever the budget: a long part must come up some
+        // day even when it is longer than the budget. It stays owed, though
+        // recent reviews done first used the budget, until an old part is
+        // reviewed today; with no old part due, nothing is owed.
+        let owed = if self.old_reviewed_on == Some(t) { None } else { due.iter().map(|(_, e)| *e).find(|e| e.level > RECENT_LEVEL) };
         let mut budget = self.budget as f32 / 4.0 - spent;
-        if spent > 0.0 && budget <= 0.01 && old_done {
+        if spent > 0.0 && budget <= 0.01 && owed.is_none() {
             return p;
         }
         let recent_room = spent == 0.0 || budget > 0.01;
@@ -978,19 +986,26 @@ impl Hifz {
             budget -= size;
             p.pages += size;
         }
-        for (_, e) in due.iter().filter(|(_, e)| !p.recent.contains(&e.key)) {
+        if let Some(e) = owed {
+            p.old.push(e.key);
             let size = cat.size(e.key, e.to);
-            // The first old part always fits: a long one must come up some
-            // day even when it is longer than the budget.
-            if budget - size < -0.01 && (!p.old.is_empty() || old_done) {
+            budget -= size;
+            p.pages += size;
+        }
+        // Then, most overdue first, whatever else the budget holds.
+        let owed_key = owed.map(|e| e.key);
+        let rest: Vec<&Entry> = due.iter().map(|(_, e)| *e).filter(|e| !p.recent.contains(&e.key) && Some(e.key) != owed_key).collect();
+        for e in rest {
+            if budget <= 0.01 {
+                break;
+            }
+            let size = cat.size(e.key, e.to);
+            if budget - size < -0.01 {
                 break;
             }
             p.old.push(e.key);
             budget -= size;
             p.pages += size;
-            if budget <= 0.01 {
-                break;
-            }
         }
         p
     }
@@ -1626,6 +1641,69 @@ mod tests {
         assert_eq!(h.tally(&c).parts, 0);
         h.entries[0].to = bq.to;
         assert!(h.memorized(&bq));
+    }
+
+    /// With only recent parts due, the budget holds: none of them takes the
+    /// old review's place, and the plan is empty once the budget is spent.
+    #[test]
+    fn recent_parts_alone_keep_to_the_budget() {
+        let c = cat();
+        // One page a day; four page-long parts of Al-Baqarah, all due.
+        let mut h = Hifz { budget: 4, first: 1, last: 114, downward: false, ..Hifz::default() };
+        let pages: Vec<Part> = c.of_surah(2).take(4).copied().collect();
+        for (i, p) in pages.iter().enumerate() {
+            h.mark_ready(p, None);
+            let e = h.entry_mut(p);
+            e.level = 1;
+            e.last = Some(D - 5 - i as Day);
+        }
+        let plan = h.plan(&c, Some(D));
+        assert_eq!(plan.recent.len(), 2);
+        assert!(plan.old.is_empty(), "{:?}", plan.old);
+        for k in plan.recent {
+            h.review(k, Grade::Good, Some(D));
+        }
+        let plan = h.plan(&c, Some(D));
+        assert!(plan.recent.is_empty() && plan.old.is_empty(), "{plan:?}");
+    }
+
+    /// Two recent parts due, the first review using the budget: the old
+    /// review keeps its place, and the second recent one does not take it.
+    #[test]
+    fn the_old_review_stays_after_two_recent_ones() {
+        let c = cat();
+        let mut h = Hifz { budget: 1, first: 1, last: 114, downward: false, ..Hifz::default() };
+        let bq = *c.containing(2, 1).unwrap();
+        h.add_known(&[&bq], Some(D - 100));
+        // Al-Baqarah just due; the recent ones more overdue, so they rank
+        // ahead of it.
+        let iv = h.entry_of(&bq).interval();
+        h.entry_mut(&bq).last = Some(D - iv);
+        memorized(&mut h, &c, 108, 1, 4);
+        memorized(&mut h, &c, 109, 1, 5);
+        let plan = h.plan(&c, Some(D));
+        assert_eq!(plan.recent.len(), 2);
+        assert_eq!(plan.old, vec![bq.key()]);
+        h.review(plan.recent[0], Grade::Good, Some(D));
+        let plan = h.plan(&c, Some(D));
+        assert_eq!(plan.old, vec![bq.key()], "{plan:?}");
+        assert!(plan.recent.is_empty(), "{plan:?}");
+    }
+
+    /// Adding a part as known makes a short record with its key the whole
+    /// part, and the next part to learn passes a short record by.
+    #[test]
+    fn a_short_record_grows_to_the_part() {
+        let c = cat();
+        let bq = *c.containing(2, 1).unwrap();
+        let mut h = Hifz { first: 2, last: 2, downward: false, ..Hifz::default() };
+        h.entries.push(Entry { key: bq.key(), to: bq.from + 4, stage: Stage::Memorized, learned: bq.from + 4, level: 2, ..Entry::default() });
+        assert_eq!(h.next_new(&c).map(|p| p.key()), Some(bq.key()));
+        h.add_known(&[&bq], Some(D));
+        let e = h.entry_of(&bq);
+        assert_eq!((e.to, e.learned), (bq.to, bq.to));
+        assert!(h.memorized(&bq));
+        assert_ne!(h.next_new(&c).map(|p| p.key()), Some(bq.key()));
     }
 
     /// A record that is not its catalog part counts by its own ayat.

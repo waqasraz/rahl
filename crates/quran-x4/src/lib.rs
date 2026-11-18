@@ -469,6 +469,10 @@ pub struct Reader {
     slice_ms: u32,
     cards: Option<SleepCards>,
     dirty: bool,
+    /// `state.txt` is on the card but could not be read (too big, an I/O
+    /// error, not UTF-8): the reader runs on defaults and never saves over
+    /// it, so the progress in it is not lost.
+    state_unreadable: bool,
     /// Update channel identity: this device's id and the pack it reads.
     device: String,
     pack_version: u16,
@@ -535,10 +539,14 @@ impl Reader {
         // Memorize keeps a line per part (up to 24 words to watch each):
         // a whole Quran's worth is ~150-200 KB. Too small a cap here reads
         // as no state, and the next save would write the defaults over it.
-        let mut state = read_whole(&state_path, 512 * 1024)
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|t| Persisted::from_text(&t))
-            .unwrap_or_default();
+        // A file that is there but does not read is not a first run.
+        let exists = file_size(&state_path).is_some();
+        let loaded = read_whole(&state_path, 512 * 1024).and_then(|b| String::from_utf8(b).ok()).map(|t| Persisted::from_text(&t));
+        let state_unreadable = exists && loaded.is_none();
+        if state_unreadable {
+            log("state.txt could not be read: running on defaults, and not saving over it");
+        }
+        let mut state = loaded.unwrap_or_default();
         {
             let idx = PackIndex::parse(&idx_bytes).map_err(|e| format!("{e:?}"))?;
             if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
@@ -599,6 +607,7 @@ impl Reader {
             slice_ms: SLICE_MS,
             cards,
             dirty: false,
+            state_unreadable,
             device: String::from(midad_ota::DEVICE_X4PRO),
             pack_version,
             manifest: None,
@@ -979,7 +988,9 @@ impl Reader {
 
     fn save_state(&mut self) {
         let text = self.app.state.to_text();
-        if !write_whole(&format!("{BASE_DIR}/state.txt"), text.as_bytes()) {
+        if self.state_unreadable {
+            // Defaults written over saved progress would lose it for good.
+        } else if !write_whole(&format!("{BASE_DIR}/state.txt"), text.as_bytes()) {
             log("could not save state");
         }
         if self.app.take_wifi_dirty() && !write_whole(&format!("{BASE_DIR}/wifi.txt"), self.app.wifi.to_text().as_bytes()) {
