@@ -1342,14 +1342,22 @@ impl App {
             GOAL_SLEEP => {
                 let original = self.state.settings.sleep_screen;
                 let mut previous = original;
-                loop {
+                // One cycle at most: a clock saved on a reader without one
+                // is not in it, and the search would never end.
+                let mut found = more;
+                for _ in 0..4 {
                     let next = self.next_sleep_screen();
                     if more || next == original {
                         self.state.settings.sleep_screen = if more { next } else { previous };
+                        found = true;
                         break;
                     }
                     self.state.settings.sleep_screen = next;
                     previous = next;
+                }
+                if !found {
+                    // Back from where that clock would have stood.
+                    self.state.settings.sleep_screen = crate::app::SleepScreen::Hadith;
                 }
             }
             _ => return Action::None,
@@ -1604,7 +1612,8 @@ impl App {
     /// order when they are all whole, else the 30 juz.
     fn known_rows(&self, cat: &Catalog) -> Vec<Known> {
         let h = &self.state.hifz;
-        if h.by_surah(cat) {
+        // A row a bit of `picked` (u64): more surahs than that go by juz.
+        if h.by_surah(cat) && h.surahs().count() <= 64 {
             h.surahs().map(Known::Surah).collect()
         } else {
             (1..=30).map(Known::Juz).collect()
@@ -3124,6 +3133,13 @@ mod tests {
             a.goal_step(&cat, GOAL_SLEEP, true);
             assert_eq!(a.state.settings.sleep_screen, before.settings.sleep_screen);
         }
+        // A clock saved on a reader without one is not in the cycle: going
+        // back from it ends (it used to loop for ever).
+        a.caps.clock = false;
+        a.state.settings.sleep_screen = super::super::SleepScreen::Clock;
+        a.goal_step(&cat, GOAL_SLEEP, false);
+        assert_eq!(a.state.settings.sleep_screen, super::super::SleepScreen::Hadith);
+        a.state.settings.sleep_screen = before.settings.sleep_screen;
         // Looking through the deadlines keeps the day the goal began.
         a.state.hifz.goal = Some((DAY - 30, DAY + 61));
         a.goal_step(&cat, GOAL_FINISH, true);
