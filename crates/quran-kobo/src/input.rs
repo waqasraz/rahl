@@ -172,6 +172,26 @@ pub enum Gesture {
     Scroll { forward: bool },
 }
 
+/// One contact of a protocol A report, as far as it said.
+#[derive(Clone, Copy, Debug, Default)]
+struct Contact {
+    id: Option<i32>,
+    /// Down or lifted, when the report said (a contact listed is down).
+    down: Option<bool>,
+    x: Option<i32>,
+    y: Option<i32>,
+}
+
+impl Contact {
+    fn live(&self) -> bool {
+        self.down != Some(false)
+    }
+
+    fn point(&self) -> Option<(i32, i32)> {
+        self.x.zip(self.y)
+    }
+}
+
 pub struct Touch {
     pub dev: Device,
     range_x: Option<(i32, i32)>,
@@ -190,13 +210,15 @@ pub struct Touch {
     /// Contacts finished in this report (SYN_MT_REPORT): only the first
     /// finger's position and state count.
     contacts: u8,
-    /// The tracking id of the finger the gesture began with, and in this
-    /// report the first contact's id and whether it said it lifted: with
-    /// BTN_TOUCH for the whole frame, a first finger lifting while another
-    /// stays down would otherwise end its gesture at the other's point.
+    /// The tracking id of the finger the gesture began with. In a report
+    /// of contacts one by one (protocol A) that finger's own entry decides
+    /// whether the gesture goes on, whatever the order or BTN_TOUCH (one
+    /// for the whole frame) say: another finger listed first, lifting or
+    /// still down, neither ends it nor moves it.
     gesture_id: Option<i32>,
-    frame_id: Option<i32>,
-    frame_lift: bool,
+    /// This report's contacts so far, and the one being read.
+    frame: Vec<Contact>,
+    cur: Contact,
     /// The gesture ended with another finger still down: none starts until
     /// every finger is up.
     wait_all_up: bool,
@@ -229,8 +251,8 @@ impl Touch {
             abs_in_frame: false,
             contacts: 0,
             gesture_id: None,
-            frame_id: None,
-            frame_lift: false,
+            frame: Vec::new(),
+            cur: Contact::default(),
             wait_all_up: false,
             start: None,
             last_raw: (0, 0),
@@ -280,6 +302,57 @@ impl Touch {
         }
     }
 
+    /// A report of contacts one by one (protocol A): follow the gesture's
+    /// own finger by its id. True when the report is dealt with; false
+    /// leaves it to the single-touch reading (contacts without ids).
+    fn contacts_frame(&mut self, frame: &[Contact], out: &mut Vec<Gesture>) -> bool {
+        let any_down = frame.iter().any(Contact::live);
+        if let (Some(g), Some(_)) = (self.gesture_id, self.start) {
+            match frame.iter().find(|c| c.id == Some(g)) {
+                // Still down: the gesture goes on at its point.
+                Some(c) if c.live() => {
+                    if let Some((x, y)) = c.point() {
+                        (self.raw_x, self.raw_y) = (x, y);
+                        self.last_raw = (x, y);
+                    }
+                }
+                // Lifted (at its own point when it gave one) or gone from
+                // the report (where it last was). Another finger still down
+                // starts nothing until every finger is up.
+                owner => {
+                    if let Some(p) = owner.and_then(Contact::point) {
+                        self.last_raw = p;
+                    }
+                    let (x, y) = self.map_point(self.last_raw.0, self.last_raw.1);
+                    self.finish(x, y, out);
+                    self.wait_all_up = any_down;
+                }
+            }
+            return true;
+        }
+        if self.wait_all_up {
+            if !any_down {
+                self.wait_all_up = false;
+            }
+            return true;
+        }
+        if self.start.is_some() {
+            // Begun without an id: the single-touch reading ends it.
+            return false;
+        }
+        // A gesture begins with the first finger down that says where.
+        if let Some(c) = frame.iter().find(|c| c.live() && c.point().is_some()) {
+            let (rx, ry) = c.point().unwrap_or_default();
+            (self.raw_x, self.raw_y) = (rx, ry);
+            self.have_xy = true;
+            self.last_raw = (rx, ry);
+            let (x, y) = self.map_point(rx, ry);
+            self.start = Some((x, y, Instant::now()));
+            self.gesture_id = c.id.filter(|&id| id >= 0);
+        }
+        true
+    }
+
     /// Feed raw events; returns completed gestures.
     pub fn process(&mut self, events: &[RawEvent], out: &mut Vec<Gesture>) {
         for ev in events {
@@ -298,24 +371,32 @@ impl Touch {
                     self.raw_y = ev.value;
                     self.have_xy = true;
                 }
-                (EV_ABS, ABS_MT_POSITION_X) if first => {
-                    self.raw_x = ev.value;
-                    self.have_xy = true;
+                (EV_ABS, ABS_MT_POSITION_X) => {
+                    self.cur.x = Some(ev.value);
+                    if first {
+                        self.raw_x = ev.value;
+                        self.have_xy = true;
+                    }
                 }
-                (EV_ABS, ABS_MT_POSITION_Y) if first => {
-                    self.raw_y = ev.value;
-                    self.have_xy = true;
+                (EV_ABS, ABS_MT_POSITION_Y) => {
+                    self.cur.y = Some(ev.value);
+                    if first {
+                        self.raw_y = ev.value;
+                        self.have_xy = true;
+                    }
                 }
-                (EV_ABS, ABS_MT_TRACKING_ID) if first => {
-                    self.frame_id = Some(ev.value);
-                    self.frame_lift |= ev.value < 0;
-                    if !self.saw_btn_touch {
+                (EV_ABS, ABS_MT_TRACKING_ID) => {
+                    self.cur.id = Some(ev.value);
+                    if ev.value < 0 {
+                        self.cur.down = Some(false);
+                    }
+                    if first && !self.saw_btn_touch {
                         self.down = ev.value >= 0;
                     }
                 }
-                (EV_ABS, ABS_MT_PRESSURE) | (EV_ABS, ABS_MT_TOUCH_MAJOR) if first => {
-                    self.frame_lift |= ev.value <= 0;
-                    if !self.saw_btn_touch {
+                (EV_ABS, ABS_MT_PRESSURE) | (EV_ABS, ABS_MT_TOUCH_MAJOR) => {
+                    self.cur.down = Some(self.cur.down != Some(false) && ev.value > 0);
+                    if first && !self.saw_btn_touch {
                         self.down = ev.value > 0;
                     }
                 }
@@ -324,29 +405,24 @@ impl Touch {
                     self.saw_btn_touch = true;
                     self.down = ev.value != 0;
                 }
-                (EV_SYN, SYN_MT_REPORT) => self.contacts = self.contacts.saturating_add(1),
+                (EV_SYN, SYN_MT_REPORT) => {
+                    self.contacts = self.contacts.saturating_add(1);
+                    let c = core::mem::take(&mut self.cur);
+                    // A bare report (no contact in it) is not a finger.
+                    if c.id.is_some() || c.down.is_some() || c.point().is_some() {
+                        self.frame.push(c);
+                    }
+                }
                 (EV_SYN, SYN_REPORT) => {
-                    // Contacts reported one by one (protocol A): only there
-                    // is the first contact's id and lift the first finger's.
                     let per_contact = self.contacts > 0;
                     self.contacts = 0;
+                    self.cur = Contact::default();
+                    let frame = core::mem::take(&mut self.frame);
                     if self.down && !self.abs_in_frame && !self.saw_btn_touch {
                         self.down = false;
                     }
                     self.abs_in_frame = false;
-                    let (frame_id, frame_lift) = (self.frame_id.take(), core::mem::take(&mut self.frame_lift));
-                    // The gesture's finger gone while another keeps the
-                    // frame down: it lifted (at its own point when it said
-                    // so in this report, else where it last was), or a new
-                    // finger is first now (its point is not the gesture's).
-                    let other = matches!((frame_id, self.gesture_id), (Some(f), Some(g)) if f != g);
-                    if per_contact && self.down && self.start.is_some() && (frame_lift || other) {
-                        if !other && self.have_xy {
-                            self.last_raw = (self.raw_x, self.raw_y);
-                        }
-                        let (x, y) = self.map_point(self.last_raw.0, self.last_raw.1);
-                        self.finish(x, y, out);
-                        self.wait_all_up = true;
+                    if per_contact && self.contacts_frame(&frame, out) {
                         continue;
                     }
                     if self.wait_all_up {
@@ -362,7 +438,7 @@ impl Touch {
                     match (self.down, self.start) {
                         (true, None) if self.have_xy => {
                             self.start = Some((x, y, Instant::now()));
-                            self.gesture_id = frame_id;
+                            self.gesture_id = None;
                         }
                         (false, Some(_)) => self.finish(x, y, out),
                         _ => {}
@@ -387,6 +463,12 @@ mod tests {
     /// driver writes it): each finger then SYN_MT_REPORT, then the
     /// single-touch summary and SYN_REPORT.
     fn zforce(fingers: &[(i32, i32, i32, bool)]) -> Vec<RawEvent> {
+        zforce_btn(fingers, fingers.iter().any(|f| f.3))
+    }
+
+    /// A zForce report whose frame-wide BTN_TOUCH is `btn`, whatever the
+    /// fingers say (the driver can clear it while a finger is still down).
+    fn zforce_btn(fingers: &[(i32, i32, i32, bool)], btn: bool) -> Vec<RawEvent> {
         let mut out = Vec::new();
         for &(id, x, y, down) in fingers {
             out.push(ev(EV_ABS, ABS_MT_TRACKING_ID, id));
@@ -395,9 +477,8 @@ mod tests {
             out.push(ev(EV_ABS, ABS_MT_POSITION_Y, y));
             out.push(ev(EV_SYN, SYN_MT_REPORT, 0));
         }
-        let down = fingers.iter().any(|f| f.3);
-        out.push(ev(EV_ABS, ABS_PRESSURE, if down { 1024 } else { 0 }));
-        out.push(ev(EV_KEY, BTN_TOUCH, down as i32));
+        out.push(ev(EV_ABS, ABS_PRESSURE, if btn { 1024 } else { 0 }));
+        out.push(ev(EV_KEY, BTN_TOUCH, btn as i32));
         out.push(ev(EV_SYN, SYN_REPORT, 0));
         out
     }
@@ -445,7 +526,10 @@ mod tests {
         t.process(&zforce(&[(1, 700, 900, true)]), &mut out);
         t.process(&zforce(&[(1, 700, 900, false), (2, 700, 300, true)]), &mut out);
         assert_eq!(out, vec![Gesture::Tap { x: 1071 - 900, y: 700 }]);
-        t.process(&zforce(&[(2, 700, 300, false)]), &mut out);
+        // The remaining finger, still down and moving, starts nothing.
+        t.process(&zforce(&[(2, 700, 350, true)]), &mut out);
+        t.process(&zforce(&[(2, 300, 350, true)]), &mut out);
+        t.process(&zforce(&[(2, 300, 350, false)]), &mut out);
         assert_eq!(out.len(), 1, "{out:?}");
         // The next touch is a fresh gesture.
         t.process(&zforce(&[(3, 500, 500, true)]), &mut out);
@@ -462,8 +546,51 @@ mod tests {
         t.process(&zforce(&[(1, 700, 900, true)]), &mut out);
         t.process(&zforce(&[(2, 700, 300, true)]), &mut out);
         assert_eq!(out, vec![Gesture::Tap { x: 1071 - 900, y: 700 }]);
-        t.process(&zforce(&[(2, 700, 300, false)]), &mut out);
+        t.process(&zforce(&[(2, 300, 300, true)]), &mut out);
+        t.process(&zforce(&[(2, 300, 300, false)]), &mut out);
         assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    /// Another finger listed first while the gesture's own stays down does
+    /// not end the gesture: it goes on to its own finger's lift.
+    #[test]
+    fn a_finger_listed_first_does_not_end_the_gesture() {
+        let mut t = glohd_touch();
+        let mut out = Vec::new();
+        t.process(&zforce(&[(2, 700, 900, true)]), &mut out);
+        t.process(&zforce(&[(1, 100, 100, true), (2, 700, 600, true)]), &mut out);
+        t.process(&zforce(&[(1, 100, 100, true), (2, 700, 300, true)]), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        t.process(&zforce(&[(1, 100, 100, true), (2, 700, 300, false)]), &mut out);
+        assert!(matches!(out[..], [Gesture::Swipe { dx }] if dx > 0), "{out:?}");
+        t.process(&zforce(&[(1, 100, 100, false)]), &mut out);
+        assert_eq!(out.len(), 1, "{out:?}");
+    }
+
+    /// BTN_TOUCH cleared while the gesture's finger is still listed down
+    /// neither ends the gesture nor lets another begin.
+    #[test]
+    fn a_cleared_btn_touch_with_a_finger_down_ends_nothing() {
+        let mut t = glohd_touch();
+        let mut out = Vec::new();
+        t.process(&zforce(&[(1, 700, 900, true)]), &mut out);
+        t.process(&zforce(&[(1, 700, 900, true), (2, 100, 100, true)]), &mut out);
+        // The second finger lifts; the driver clears BTN_TOUCH for the frame.
+        t.process(&zforce_btn(&[(1, 700, 900, true), (2, 100, 100, false)], false), &mut out);
+        t.process(&zforce(&[(1, 700, 900, true)]), &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        t.process(&zforce(&[(1, 700, 900, false)]), &mut out);
+        assert_eq!(out, vec![Gesture::Tap { x: 1071 - 900, y: 700 }]);
+        // The first finger lifting first, BTN_TOUCH cleared with the second
+        // still down: one tap, and the second starts nothing.
+        let mut out = Vec::new();
+        t.process(&zforce(&[(3, 700, 900, true)]), &mut out);
+        t.process(&zforce(&[(3, 700, 900, true), (4, 100, 100, true)]), &mut out);
+        t.process(&zforce_btn(&[(3, 700, 900, false), (4, 100, 100, true)], false), &mut out);
+        t.process(&zforce(&[(4, 100, 100, true)]), &mut out);
+        t.process(&zforce(&[(4, 400, 100, true)]), &mut out);
+        t.process(&zforce(&[(4, 400, 100, false)]), &mut out);
+        assert_eq!(out, vec![Gesture::Tap { x: 1071 - 900, y: 700 }]);
     }
 
     /// A long drag across the panel is a swipe.
