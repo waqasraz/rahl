@@ -252,6 +252,14 @@ impl Storage {
                 }
                 Ok(_) => {}
                 // A damaged file must not block the channel forever.
+                // A manifest from before the rename to Rahl: its build still counts.
+                Err(_) if legacy_build(&current).is_some_and(|b| b > build) && !force => {
+                    return Err(PublishError::Conflict(format!(
+                        "{device}/{channel} is at build {}; refusing older build {build} \
+                         (add ?force=1 to roll back)",
+                        legacy_build(&current).unwrap_or_default()
+                    )));
+                }
                 Err(e) => {
                     warn!(device, channel, error = %e, "current manifest is unreadable; replacing it")
                 }
@@ -536,6 +544,14 @@ fn sweep_temp_files(dir: &Path, depth: usize) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_the_build_of_a_midad_manifest() {
+        use super::legacy_build;
+        assert_eq!(legacy_build(b"midad-ota 1\ndevice=x4pro\nbuild=117\nsig=00\n"), Some(117));
+        assert_eq!(legacy_build(b"rahl-ota 1\nbuild=117\n"), None);
+        assert_eq!(legacy_build(b"midad-ota 1\ndevice=x4pro\n"), None);
+    }
+
     use super::*;
 
     #[test]
@@ -657,4 +673,15 @@ mod tests {
             format!("{expected}\n")
         );
     }
+}
+
+/// The build of a manifest written before the project was renamed (header
+/// `midad-ota 1`), which `Manifest::parse` no longer reads.
+fn legacy_build(bytes: &[u8]) -> Option<u32> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != "midad-ota 1" {
+        return None;
+    }
+    lines.find_map(|l| l.strip_prefix("build="))?.parse().ok()
 }
