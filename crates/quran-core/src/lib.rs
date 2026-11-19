@@ -19,6 +19,7 @@ pub mod fonts;
 pub mod fontstore;
 pub mod gesture;
 pub mod hadith;
+pub mod hifz;
 pub mod hijri;
 pub mod layout;
 pub mod ornament;

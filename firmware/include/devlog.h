@@ -38,6 +38,10 @@ size_t stamp(char* out, size_t cap);
 void bootReport(int64_t now, int batteryPct);
 // Right before deep sleep: for the next boot's report.
 void noteSleep(int64_t now, int batteryPct);
+// Right before a rescue restart (a wedged panel, the power key held): the
+// next boot logs `why` (a string literal) and, with the developer log on,
+// the last lines this run logged, as after a crash. Logged log on or off.
+void noteRescue(const char* why);
 
 // One line of heap, stacks (the calling task and `other`) and battery.
 void vitals(const char* when, TaskHandle_t other, int batteryPct, int batteryMv, bool usb);

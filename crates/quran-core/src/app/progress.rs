@@ -81,7 +81,8 @@ impl App {
     /// it is drawn with is built in. It needs no clock (without one it
     /// shows the khatam and the totals).
     pub fn sleep_progress(&self) -> bool {
-        self.state.settings.sleep_screen == SleepScreen::Progress && clock::assets::embedded().is_some()
+        // Memorize's face goes the same way: drawn once, never woken for.
+        matches!(self.state.settings.sleep_screen, SleepScreen::Progress | SleepScreen::Hifz) && clock::assets::embedded().is_some()
     }
 
     /// The sleep screen after the current one, for the rows that cycle
@@ -90,7 +91,8 @@ impl App {
         match self.state.settings.sleep_screen {
             SleepScreen::Hadith if self.caps.clock => SleepScreen::Clock,
             SleepScreen::Hadith | SleepScreen::Clock => SleepScreen::Progress,
-            SleepScreen::Progress => SleepScreen::Hadith,
+            SleepScreen::Progress => SleepScreen::Hifz,
+            SleepScreen::Hifz => SleepScreen::Hadith,
         }
     }
 
@@ -100,6 +102,7 @@ impl App {
             SleepScreen::Hadith => "hadith",
             SleepScreen::Clock => "clock",
             SleepScreen::Progress => "reading progress",
+            SleepScreen::Hifz => "memorize",
         }
     }
 
@@ -123,13 +126,76 @@ impl App {
     /// portrait, as the panel sleeps, so `canvas` is the portrait screen's
     /// size (`cfg`). False when the type to draw it with is missing.
     pub fn draw_sleep_progress(&self, idx: &PackIndex<'_>, canvas: &mut Canvas) -> bool {
+        if self.state.settings.sleep_screen == SleepScreen::Hifz {
+            self.draw_sleep_hifz(idx, canvas);
+            // Level with the top of the title, at the text's right edge.
+            self.sleep_battery_at(canvas, 40.0, 33.0, false);
+            return true;
+        }
         let Some(a) = clock::assets::embedded() else { return false };
         canvas.clear();
         let c = self.cfg;
         let insets = Insets { top: c.inset_top, right: c.inset_right, bottom: c.inset_bottom, left: c.inset_left };
         let l = face::Layout::new(canvas.width as u32, canvas.height as u32, insets);
         face::draw(canvas, &a, &l, &self.progress_facts(idx, false, false));
+        // On the pattern band's corner, on a ground of its own.
+        self.sleep_battery_at(canvas, 50.0, 56.0, true);
         true
+    }
+
+    /// The battery on a sleep card (a hadith), once `card` is drawn on
+    /// `canvas`: at the right end of its heading line, in the heading's
+    /// size. Nothing when the level is not known. The other sleep screens
+    /// draw theirs themselves.
+    pub fn draw_sleep_battery(&self, canvas: &mut Canvas, card: &crate::hadith::Card<'_>) {
+        // The heading is the card's first line of text, the rule under it
+        // as wide as the text below.
+        let (Some(heading), Some(rule)) = (card.lines().find(|l| !l.is_rule()), card.lines().find(|l| l.is_rule())) else { return };
+        let mid = heading.y as f32 - heading.em_px * 0.35;
+        self.sleep_battery(canvas, rule.x1 as i32, libm::roundf(mid) as i32, heading.em_px / 12.5, false);
+    }
+
+    /// The battery on a sleep screen of the app's own (portrait, as the
+    /// panel sleeps): ending `right` from the visible right edge with its
+    /// middle `mid` from the visible top, in the units of a 480 x 800
+    /// screen.
+    fn sleep_battery_at(&self, canvas: &mut Canvas, right: f32, mid: f32, ground: bool) {
+        let c = self.cfg;
+        let (w, h) = (canvas.width as f32 - (c.inset_left + c.inset_right) as f32, canvas.height as f32 - (c.inset_top + c.inset_bottom) as f32);
+        let s = (w / 480.0).min(h / 800.0);
+        let x = canvas.width as f32 - c.inset_right as f32 - right * s;
+        self.sleep_battery(canvas, libm::roundf(x) as i32, libm::roundf(c.inset_top as f32 + mid * s) as i32, s, ground);
+    }
+
+    /// The battery level: an outline filled to the level, then the
+    /// percentage, ending at `right` with its middle on `cy`, `s` times
+    /// its size on a 480 x 800 screen. `ground`: on a white capsule, to
+    /// stand clear of a pattern. Nothing when the level is not known.
+    fn sleep_battery(&self, canvas: &mut Canvas, right: i32, cy: i32, s: f32, ground: bool) {
+        let Some(pct) = self.battery else { return };
+        let pct = pct.min(100);
+        let px = |v: f32| libm::roundf(v * s) as i32;
+        let label = format!("{pct}%");
+        let size = 13.0 * s;
+        let text_w = crate::raster::ceil_i32(uifont::text_width_px(&label, size));
+        let (bw, bh, nub, gap, line) = (px(24.0), px(11.0), px(2.0).max(1), px(6.0), px(1.5).max(1));
+        let w = bw + nub + gap + text_w;
+        let x = right - w;
+        if ground {
+            let (padx, pady) = (px(9.0), px(7.0));
+            let (gx, gy, gw, gh) = (x - padx, cy - bh / 2 - pady, w + 2 * padx, bh + 2 * pady);
+            canvas.fill_rect(gx, gy, gw, gh, 0);
+            canvas.stroke_rounded_rect(gx, gy, gw, gh, gh / 2, line.max(2), 255);
+        }
+        let by = cy - bh / 2;
+        canvas.fill_rect(x, by, bw, bh, 255);
+        canvas.fill_rect(x + line, by + line, bw - 2 * line, bh - 2 * line, 0);
+        canvas.fill_rect(x + bw, by + bh / 4, nub, bh - 2 * (bh / 4), 255);
+        let room = bw - 4 * line;
+        // An empty battery still shows a sliver.
+        let fill = (room * pct as i32 / 100).max(line);
+        canvas.fill_rect(x + 2 * line, by + 2 * line, fill, bh - 4 * line, 255);
+        uifont::draw_text_px(canvas, &label, (x + bw + nub + gap) as f32, cy as f32 - size / 2.0 - 1.0, size, 255);
     }
 
     /// The progress full screen in the app, laid out for the screen as it
@@ -681,6 +747,7 @@ mod tests {
         assert_eq!(a.menu()[cursor as usize].0, MenuId::Progress);
     }
 
+    /// The sleep screen row cycles hadith, clock, progress, Memorize; without an RTC the clock is skipped.
     #[test]
     fn the_sleep_screen_cycles_through_the_progress() {
         let mut a = app();
@@ -688,11 +755,16 @@ mod tests {
         let sleep = a.progress_rows().iter().position(|(id, _)| *id == ProgressRow::Sleep).unwrap() as u8;
         a.screen = Screen::Progress { cursor: sleep };
         let mut seen = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             a.handle_extra(Event::Select);
             seen.push(a.state.settings.sleep_screen);
         }
-        assert_eq!(seen, [SleepScreen::Clock, SleepScreen::Progress, SleepScreen::Hadith]);
+        assert_eq!(seen, [SleepScreen::Clock, SleepScreen::Progress, SleepScreen::Hifz, SleepScreen::Hadith]);
+        // Memorize's face is saved and drawn through the progress's path.
+        a.state.settings.sleep_screen = SleepScreen::Hifz;
+        assert!(a.sleep_progress());
+        assert_eq!(Persisted::from_text(&a.state.to_text()).settings.sleep_screen, SleepScreen::Hifz);
+        a.state.settings.sleep_screen = SleepScreen::Hadith;
         // Without an RTC the clock is skipped.
         a.caps.clock = false;
         a.handle_extra(Event::Select);
@@ -722,5 +794,94 @@ mod tests {
         a.render_progress_view(&idx, &mut c, false);
         assert_eq!((w, h), (800, 480));
         assert!(c.data.iter().filter(|&&v| v > 200).count() > 10_000);
+    }
+
+    #[test]
+    fn the_sleep_screens_show_the_battery_when_it_is_known() {
+        let mut a = app();
+        let model = quran_pack::PackModel::default().serialize();
+        let idx = quran_pack::PackIndex::parse(&model.idx).unwrap();
+        for screen in [SleepScreen::Progress, SleepScreen::Hifz] {
+            a.state.settings.sleep_screen = screen;
+            let draw = |a: &App| {
+                let mut c = Canvas::new(480, 800);
+                assert!(a.draw_sleep_progress(&idx, &mut c));
+                c
+            };
+            a.battery = None;
+            let without = draw(&a);
+            a.battery = Some(64);
+            let with = draw(&a);
+            // It changes the top right corner and nothing else.
+            let changed: Vec<(usize, usize)> = (0..800usize).flat_map(|y| (0..480usize).map(move |x| (x, y))).filter(|&(x, y)| without.get(x, y) != with.get(x, y)).collect();
+            assert!(!changed.is_empty(), "{screen:?}");
+            assert!(changed.iter().all(|&(x, y)| x > 330 && y < 90), "{screen:?}");
+            // A lower level fills less of the outline.
+            a.battery = Some(5);
+            let low = draw(&a);
+            let ink = |c: &Canvas| c.data.iter().filter(|&&v| v > 200).count();
+            assert!(ink(&low) != ink(&with), "{screen:?}");
+        }
+        // A card: at the right end of its heading line, above the rule.
+        let mut w = crate::hadith::Writer::new(480, 800);
+        w.add_font(1, 1000, "hadith/font.ttf");
+        w.begin_card(7);
+        w.line(1, 11.0, 41, 180, 300, &[]);
+        w.rule(54, 29, 451, 1);
+        w.end_card();
+        let bytes = w.finish();
+        let cards = crate::hadith::Cards::parse(&bytes).unwrap();
+        let card = cards.card(0).unwrap();
+        let mut c = Canvas::new(480, 800);
+        a.battery = Some(64);
+        a.draw_sleep_battery(&mut c, &card);
+        let inked: Vec<(usize, usize)> = (0..800usize).flat_map(|y| (0..480usize).map(move |x| (x, y))).filter(|&(x, y)| c.get(x, y) > 0).collect();
+        assert!(!inked.is_empty());
+        assert!(inked.iter().all(|&(x, y)| x > 380 && x <= 451 && y > 25 && y < 54), "{:?}", inked.iter().map(|p| p.1).max());
+        a.battery = None;
+        let mut c = Canvas::new(480, 800);
+        a.draw_sleep_battery(&mut c, &card);
+        assert!(c.data.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn the_header_bar_can_count_the_days_pages_toward_the_goal() {
+        use crate::app::HeaderProgress;
+        let mut a = app();
+        a.state.settings.header_progress = HeaderProgress::Goal;
+        // No goal, or no khatam: nothing of the day's to show.
+        assert_eq!(a.frame_key().goal, None);
+        a.state.progress.goal = 3;
+        assert_eq!(a.frame_key().goal, None);
+        a.state.progress.start_khatam(1, a.today());
+        a.go_to(1);
+        assert_eq!(a.frame_key().goal, Some((0, 3)));
+        read_on(&mut a, 60);
+        read_on(&mut a, 60);
+        assert_eq!(a.frame_key().goal, Some((2, 3)));
+        // The frame drawn ahead of a turn takes this page as read, so it
+        // is the frame the turn shows; a flip past it is not.
+        let mut ahead = a.clone();
+        ahead.assume_read();
+        ahead.turn(true);
+        assert_eq!(ahead.frame_key().goal, Some((3, 3)));
+        let mut flipped = a.clone();
+        read_on(&mut flipped, 2);
+        assert_eq!(flipped.frame_key().goal, Some((2, 3)));
+        read_on(&mut a, 60);
+        assert_eq!(a.frame_key(), ahead.frame_key());
+        // Another bar: the count is no part of the frame.
+        a.state.settings.header_progress = HeaderProgress::Surah;
+        assert_eq!(a.frame_key().goal, None);
+        let mut b = a.clone();
+        b.assume_read();
+        read_on(&mut b, 2);
+        assert_eq!(b.state.progress.total, a.state.progress.total, "only the goal bar's frame assumes the read");
+        // The setting goes round through it and is kept.
+        a.state.settings.header_progress = HeaderProgress::Goal;
+        assert_eq!(Persisted::from_text(&a.state.to_text()).settings.header_progress, HeaderProgress::Goal);
+        assert_eq!(crate::app::goal_label(2, 3), "2 of 3 today");
+        assert_eq!(crate::app::goal_label(3, 3), "goal met");
+        assert_eq!(crate::app::goal_label(5, 3), "goal met, +2");
     }
 }

@@ -6,12 +6,14 @@
 //! The clock, Wi-Fi and update screens live in `screens`; work that needs
 //! the network goes to the platform as a [`Request`] (see `net`).
 
+mod hifz;
 mod keyboard;
 pub mod net;
 mod progress;
 mod reading;
 mod screens;
 
+pub use hifz::{Session, SessionKey, SessionKind};
 pub use keyboard::{Keyboard, Purpose as KeyboardPurpose};
 pub use net::{parse_networks, Network, Reply, Request, UpdateInfo, WifiConfig};
 pub use progress::MIN_READ_S;
@@ -20,6 +22,7 @@ pub use screens::{Confirm, UPKEEP_EVERY_S, UPKEEP_RETRY_S, ZONE_AUTO};
 use screens::Origin;
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
@@ -33,6 +36,7 @@ use crate::fonts::FontSource;
 use crate::layout::{layout_page, LayoutConfig, LayoutError, SIDEWAYS_LINES};
 use crate::ornament::Frame;
 use crate::output::Ink;
+use crate::hifz::Hifz;
 use crate::progress::Progress;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +54,9 @@ pub enum HeaderProgress {
     Surah,
     /// Pages left until the next juz begins.
     Juz,
+    /// The khatam's pages read today out of the daily goal (the surah's
+    /// bar while there is no goal, khatam or date to count by).
+    Goal,
     Off,
 }
 
@@ -80,6 +87,9 @@ pub enum SleepScreen {
     /// Reading progress: the khatam, the pace, the last days (see
     /// [`crate::progress::face`]); drawn once, never woken for.
     Progress,
+    /// Memorize: today's plan, the week and the mountain; drawn once, like
+    /// the progress (and through the same frontend path).
+    Hifz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,9 +204,12 @@ pub struct Persisted {
     pub places: Vec<u16>,
     /// The khatam, pages read by day, the streak.
     pub progress: Progress,
+    /// Memorization: surahs learned and reviewed, the lesson, the goal.
+    pub hifz: Hifz,
 }
 
 impl Default for Persisted {
+    /// A first start: page 1, no bookmarks, the default settings, nothing read or memorized.
     fn default() -> Self {
         Persisted {
             page: 1,
@@ -206,6 +219,7 @@ impl Default for Persisted {
             zoom: None,
             places: Vec::new(),
             progress: Progress::default(),
+            hifz: Hifz::default(),
         }
     }
 }
@@ -232,9 +246,9 @@ impl Persisted {
         let _ = writeln!(out, "warmth={}", s.warmth);
         let _ = writeln!(out, "reflow_em_px={}", s.reflow_em_px);
         let _ = writeln!(out, "frame={}", match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" });
-        let _ = writeln!(out, "header_progress={}", match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" });
+        let _ = writeln!(out, "header_progress={}", match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Goal => "goal", HeaderProgress::Off => "off" });
         let _ = writeln!(out, "ink={}", match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" });
-        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress" });
+        let _ = writeln!(out, "sleep_screen={}", match s.sleep_screen { SleepScreen::Hadith => "hadith", SleepScreen::Clock => "clock", SleepScreen::Progress => "progress", SleepScreen::Hifz => "memorize" });
         let _ = writeln!(out, "clock_24h={}", s.clock_24h as u8);
         let _ = writeln!(out, "arabic_digits={}", s.arabic_digits as u8);
         let _ = writeln!(out, "hijri_adjust={}", s.hijri_adjust);
@@ -253,6 +267,7 @@ impl Persisted {
         }
         let _ = writeln!(out);
         self.progress.write(&mut out);
+        self.hifz.write(&mut out);
         let t = &self.time;
         let _ = writeln!(out, "zone={}", t.zone);
         let _ = writeln!(out, "posix={}", t.posix);
@@ -292,12 +307,13 @@ impl Persisted {
                 "warmth" => p.settings.warmth = num.map(|n| n.min(100) as u8).unwrap_or(50),
                 "reflow_em_px" => p.settings.reflow_em_px = num.map(|n| n.clamp(20, 72) as u8).unwrap_or(34),
                 "frame" => p.settings.frame = match v { "ornate" => Frame::Ornate, "plain" => Frame::Plain, _ => Frame::Off },
-                "header_progress" => p.settings.header_progress = match v { "juz" => HeaderProgress::Juz, "off" => HeaderProgress::Off, _ => HeaderProgress::Surah },
+                "header_progress" => p.settings.header_progress = match v { "juz" => HeaderProgress::Juz, "goal" => HeaderProgress::Goal, "off" => HeaderProgress::Off, _ => HeaderProgress::Surah },
                 "ink" => p.settings.ink = match v { "normal" => Ink::Normal, "bold" => Ink::Bold, _ => Ink::Dark },
                 "sleep_screen" => {
                     p.settings.sleep_screen = match v {
                         "clock" => SleepScreen::Clock,
                         "progress" => SleepScreen::Progress,
+                        "memorize" => SleepScreen::Hifz,
                         _ => SleepScreen::Hadith,
                     }
                 }
@@ -329,7 +345,7 @@ impl Persisted {
                 "update_version" => p.time.update_version = String::from(v),
                 "update_notes" => p.time.update_notes = String::from(v),
                 _ => {
-                    p.progress.read_key(k, v);
+                    let _ = p.progress.read_key(k, v) || p.hifz.read_key(k, v);
                 }
             }
         }
@@ -361,6 +377,10 @@ pub enum Event {
     Swipe { dx: i16 },
     /// Vertical swipe; `forward` = the finger moved up (reveal what follows).
     Scroll { forward: bool },
+    /// A tap on a word of the page, while a listening session wants them
+    /// ([`App::wants_words`]): the frontend turns the tap into this with
+    /// [`App::word_at`]. `ayah` is the global ayah index, `word` 1-based.
+    Word { ayah: u16, word: u16 },
 }
 
 /// What the platform must do after an event.
@@ -411,6 +431,44 @@ pub enum Screen {
     /// Patches of the panel's two grays beside dither scales, to measure
     /// them (see [`crate::output::GrayLevels`]); until any input.
     GrayTest,
+    /// Memorize: today's plan and the ways in (see [`crate::hifz`]).
+    Hifz { cursor: u8 },
+    /// The set as a mountain to climb, full screen.
+    HifzMap,
+    /// The set's parts as a list; `juz` != 0: that juz's only (from the
+    /// mountain of a big set).
+    HifzSurahs { cursor: u16, juz: u8 },
+    /// One part (a short surah, or a page of a long one; by its surah and
+    /// first ayah): practise it, have it heard, start over.
+    HifzItem { surah: u8, from: u16, cursor: u8 },
+    /// The lesson from class: ayat `from..=to` of `surah`.
+    HifzLesson { surah: u8, from: u16, to: u16, cursor: u8 },
+    /// Paged choices for a lesson field; the draft is retained on cancel.
+    HifzLessonPick { surah: u8, from: u16, to: u16, field: u8, cursor: u16 },
+    /// The set, the goal, the review a day, days a week, what is known
+    /// already, the sleep screen.
+    HifzGoal { cursor: u8 },
+    /// What a learner knows from before, ticked (`picked`, a bit a row:
+    /// the set's surahs when it is all short surahs, else the 30 juz) and
+    /// then added to the reviews.
+    /// `setup`: opened from the setup guide, which it goes back to.
+    HifzKnown { cursor: u16, picked: u64, setup: bool },
+    /// After reciting from memory: how it went.
+    HifzGrade { cursor: u8 },
+    /// After listening: stamp it memorized, or not yet.
+    HifzStamp { cursor: u8 },
+    /// A part just stamped, full screen, until any input; `day_done` when
+    /// that stamp was the day's last review ("Done for today" comes next).
+    HifzCelebrate { surah: u8, from: u16, day_done: bool },
+    /// The day's reviews are all done, full screen, until any input.
+    HifzDone,
+    /// The learner's name and the rewards: set, add, move, remove.
+    HifzRewards { cursor: u8 },
+    /// The setup guide: one question a screen (`step`), each answer a row.
+    HifzSetup { step: u8, cursor: u8 },
+    /// The near goal: how far to get (`step` 0, a stretch a row), then by
+    /// when (`step` 1, for stretch `pick`).
+    HifzTarget { step: u8, cursor: u8, pick: u8 },
 }
 
 /// The line magnified on the reading screen (double tap; see
@@ -442,9 +500,13 @@ pub struct FrameKey {
     pub frame: Frame,
     pub ink: Ink,
     pub header_progress: HeaderProgress,
+    /// The day's pages and the daily goal, when the header shows them.
+    pub goal: Option<(u16, u16)>,
     /// The magnified line, if one is.
     pub zoom: Option<Zoom>,
     pub bookmarked: bool,
+    /// A memorization session's part, hidden words and marks.
+    pub hifz: Option<SessionKey>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -456,6 +518,7 @@ enum MenuId {
     Surah,
     Juz,
     Bookmarks,
+    Hifz,
     Progress,
     Settings,
     Clock,
@@ -464,11 +527,12 @@ enum MenuId {
     Zoom,
 }
 
-const MENU_ALL: [(MenuId, &str); 10] = [
+const MENU_ALL: [(MenuId, &str); 11] = [
     (MenuId::GoTo, "Go to page"),
     (MenuId::Surah, "Surah"),
     (MenuId::Juz, "Juz"),
     (MenuId::Bookmarks, "Bookmarks"),
+    (MenuId::Hifz, "Memorize"),
     (MenuId::Progress, "Reading progress"),
     (MenuId::Settings, "Settings"),
     (MenuId::Clock, "Clock & sleep"),
@@ -480,8 +544,10 @@ const MENU_ALL: [(MenuId, &str); 10] = [
 /// shown (a setting that does nothing is worse than no setting).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Caps {
-    /// Front light with brightness / warmth control.
+    /// Front light with brightness control.
     pub frontlight: bool,
+    /// The front light's colour can be warmed too (X4; not the Glo HD).
+    pub warmth: bool,
     /// Mode B (reflowed ayah runs) is rendered by this build.
     pub reflow: bool,
     /// The frontend can show a sideways screen (see [`Sideways`]).
@@ -501,9 +567,10 @@ pub struct Caps {
 }
 
 impl Default for Caps {
+    /// The X4 Pro's: a front light with warmth, nothing else.
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
-        Caps { frontlight: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
+        Caps { frontlight: true, warmth: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
     }
 }
 
@@ -580,9 +647,16 @@ pub struct App {
     /// The page on screen is counted as read already (a turn on at the
     /// last page, which stays).
     counted: bool,
+    /// A memorization session on the reading screen (see [`Session`]).
+    pub session: Option<Session>,
+    /// The memorization records have been fitted to the pack's parts
+    /// since the app began (see [`crate::hifz::Hifz::fit`]).
+    hifz_fitted: bool,
 }
 
 impl App {
+    /// The reader on the saved `state`, on the reading screen; the khatam takes
+    /// the page it opens on as arrived at.
     pub fn new(state: Persisted) -> Self {
         let zoom = state.zoom;
         let mut state = state;
@@ -607,6 +681,8 @@ impl App {
             card: 0,
             arrived: None,
             counted: false,
+            session: None,
+            hifz_fitted: false,
         }
     }
 
@@ -714,7 +790,8 @@ impl App {
             .iter()
             .copied()
             .filter(|(id, _)| match id {
-                SettingId::FrontLight | SettingId::Warmth => self.caps.frontlight,
+                SettingId::FrontLight => self.caps.frontlight,
+                SettingId::Warmth => self.caps.frontlight && self.caps.warmth,
                 SettingId::Mode => self.caps.reflow,
                 SettingId::Sideways => self.caps.sideways,
                 // Full / half page does not apply to a sideways screen.
@@ -740,7 +817,7 @@ impl App {
     /// to one from another screen deserves a full refresh, as going back to
     /// the page does.
     pub fn full_view(&self) -> bool {
-        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest)
+        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest | Screen::HifzMap | Screen::HifzCelebrate { .. } | Screen::HifzDone)
     }
 
     pub fn page(&self) -> u16 {
@@ -792,7 +869,23 @@ impl App {
         } else if matches!(self.screen, Screen::Goal { .. }) {
             // Every goal on one page, tall enough for two lines, and a note.
             progress::GOALS.len() as u16 + 1
-        } else if matches!(self.screen, Screen::Settings { .. } | Screen::ClockSettings { .. } | Screen::Network { .. } | Screen::Progress { .. }) {
+        } else if matches!(
+            self.screen,
+            Screen::Settings { .. }
+                | Screen::ClockSettings { .. }
+                | Screen::Network { .. }
+                | Screen::Progress { .. }
+                | Screen::Hifz { .. }
+                | Screen::HifzItem { .. }
+                | Screen::HifzLesson { .. }
+                | Screen::HifzLessonPick { .. }
+                | Screen::HifzGoal { .. }
+                | Screen::HifzRewards { .. }
+                | Screen::HifzSetup { .. }
+                | Screen::HifzTarget { .. }
+                | Screen::HifzGrade { .. }
+                | Screen::HifzStamp { .. }
+        ) {
             10
         } else {
             ROWS
@@ -852,6 +945,27 @@ impl App {
         self.state.bookmarks.binary_search(&self.state.page).is_ok()
     }
 
+    /// What the header's daily-goal bar shows: the khatam's pages read
+    /// today and the goal. None when the bar measures something else, or
+    /// there is no goal, khatam or date to count by.
+    fn header_goal(&self) -> Option<(u16, u16)> {
+        let p = &self.state.progress;
+        if self.state.settings.header_progress != HeaderProgress::Goal || p.goal == 0 || p.khatam.is_none() {
+            return None;
+        }
+        Some((p.on(self.today()?).khatam, p.goal))
+    }
+
+    /// For a frontend drawing the next page ahead of the turn: take the
+    /// page on screen as read by then, so the frame drawn ahead carries
+    /// the count the header will show (it only matters to the daily-goal
+    /// bar; a page flipped past in seconds is drawn again).
+    pub fn assume_read(&mut self) {
+        if self.state.settings.header_progress == HeaderProgress::Goal {
+            self.arrived = None;
+        }
+    }
+
     /// The key of the reading screen this app draws (see [`FrameKey`]).
     pub fn frame_key(&self) -> FrameKey {
         let s = &self.state.settings;
@@ -864,8 +978,10 @@ impl App {
             frame: self.frame(),
             ink: s.ink,
             header_progress: s.header_progress,
+            goal: self.header_goal(),
             zoom: self.zoom,
             bookmarked: self.is_bookmarked(),
+            hifz: self.session_key(),
         }
     }
 
@@ -983,7 +1099,7 @@ impl App {
     /// reading screen uses double taps, every other screen wants its taps
     /// at once.
     pub fn holds_taps(&self) -> bool {
-        self.screen == Screen::Reading && self.state.settings.mode == Mode::Mushaf
+        self.screen == Screen::Reading && self.state.settings.mode == Mode::Mushaf && self.session.is_none()
     }
 
     /// Lines of the page this screen shows: `first..end`.
@@ -1097,15 +1213,30 @@ impl App {
     /// magnified line needs to find the next ayah line (without it, it
     /// steps through the page's lines one by one).
     pub fn handle_page(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
+        // Once a run, at the first event (the pack is there now): records
+        // that are not the pack's parts are spread over them.
+        let mut refit = false;
+        if !self.hifz_fitted {
+            self.hifz_fitted = true;
+            if !self.state.hifz.entries.is_empty() {
+                refit = self.state.hifz.fit(&crate::hifz::Catalog::from_pack(idx));
+            }
+        }
         let action = self.handle_page_inner(ev, idx, page);
         // The zoomed line is saved like the page, so the reader wakes to it.
         if self.zoom != self.state.zoom {
             self.state.zoom = self.zoom;
             return Action::Save;
         }
+        if refit {
+            return Action::Save;
+        }
         action
     }
 
+    /// [`handle_page`](Self::handle_page) without the zoom's save: the
+    /// screens with their own handlers first (settings, Memorize, a session on
+    /// the page, the magnifier), then the reading screen, the menu and the lists.
     fn handle_page_inner(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
         // Only the reading screen knows double taps.
         let ev = match ev {
@@ -1115,8 +1246,16 @@ impl App {
         if let Some(a) = self.handle_extra(ev) {
             return a;
         }
+        if let Some(a) = self.handle_hifz(ev, idx) {
+            return a;
+        }
         let screen = self.screen.clone();
         if screen == Screen::Reading {
+            if self.session.is_some() {
+                if let Some(a) = self.handle_session(ev, idx) {
+                    return a;
+                }
+            }
             if let Some(a) = self.handle_zoom(ev, page) {
                 return a;
             }
@@ -1401,6 +1540,7 @@ impl App {
                 self.screen = Screen::JuzList { cursor: cur - 1 };
             }
             MenuId::Bookmarks => self.screen = Screen::Bookmarks { cursor: 0 },
+            MenuId::Hifz => self.screen = self.hifz_entry(),
             MenuId::Progress => self.screen = Screen::Progress { cursor: 0 },
             MenuId::Settings => self.screen = Screen::Settings { cursor: 0 },
             MenuId::Clock => self.screen = Screen::ClockSettings { cursor: 0 },
@@ -1444,7 +1584,7 @@ impl App {
             SettingId::FrontLight => s.brightness = (s.brightness / 10 * 10 + 10) % 110,
             SettingId::Warmth => s.warmth = (s.warmth / 10 * 10 + 10) % 110,
             SettingId::Frame => s.frame = match s.frame { Frame::Off => Frame::Plain, Frame::Plain => Frame::Ornate, Frame::Ornate => Frame::Off },
-            SettingId::HeaderProgress => s.header_progress = match s.header_progress { HeaderProgress::Surah => HeaderProgress::Juz, HeaderProgress::Juz => HeaderProgress::Off, HeaderProgress::Off => HeaderProgress::Surah },
+            SettingId::HeaderProgress => s.header_progress = match s.header_progress { HeaderProgress::Surah => HeaderProgress::Juz, HeaderProgress::Juz => HeaderProgress::Goal, HeaderProgress::Goal => HeaderProgress::Off, HeaderProgress::Off => HeaderProgress::Surah },
             SettingId::Ink => s.ink = match s.ink { Ink::Normal => Ink::Dark, Ink::Dark => Ink::Bold, Ink::Bold => Ink::Normal },
         }
         Action::Save
@@ -1527,7 +1667,7 @@ impl App {
     ) -> Result<(), LayoutError> {
         canvas.clear();
         cache.set_bold(self.state.settings.ink == Ink::Bold);
-        if self.render_extra(fonts, canvas, cache) {
+        if self.render_extra(fonts, canvas, cache) || self.render_hifz(idx, fonts, canvas, cache) {
             return Ok(());
         }
         match &self.screen {
@@ -1660,7 +1800,7 @@ impl App {
                         SettingId::FrontLight => &bright,
                         SettingId::Warmth => &warm,
                         SettingId::Frame => match s.frame { Frame::Off => "off", Frame::Plain => "plain", Frame::Ornate => "ornate" },
-                        SettingId::HeaderProgress => match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Off => "off" },
+                        SettingId::HeaderProgress => match s.header_progress { HeaderProgress::Surah => "surah", HeaderProgress::Juz => "juz", HeaderProgress::Goal => "daily goal", HeaderProgress::Off => "off" },
                         SettingId::Ink => match s.ink { Ink::Normal => "normal", Ink::Dark => "dark", Ink::Bold => "bold" },
                         SettingId::GrayTest => "measure the panel's grays",
                     }
@@ -1692,6 +1832,22 @@ impl App {
             | Screen::Confirm { .. }
             | Screen::ClockPreview
             | Screen::GrayTest => {}
+            // Drawn by render_hifz above.
+            Screen::Hifz { .. }
+            | Screen::HifzMap
+            | Screen::HifzSurahs { .. }
+            | Screen::HifzItem { .. }
+            | Screen::HifzLesson { .. }
+                | Screen::HifzLessonPick { .. }
+            | Screen::HifzGoal { .. }
+            | Screen::HifzKnown { .. }
+            | Screen::HifzGrade { .. }
+            | Screen::HifzStamp { .. }
+            | Screen::HifzCelebrate { .. }
+            | Screen::HifzDone
+            | Screen::HifzRewards { .. }
+            | Screen::HifzSetup { .. }
+            | Screen::HifzTarget { .. } => {}
         }
         Ok(())
     }
@@ -1763,13 +1919,20 @@ impl App {
             }
             crate::uifont::draw_text(canvas, &s.name, pen - name_w, ty, zoom, 255);
             let mid = band_top + band_h / 2 - 2;
-            let span = match self.state.settings.header_progress {
-                HeaderProgress::Surah => span_pages(idx.surah(surah).ok().map(|x| x.first_page), if surah < idx.surah_count() { idx.surah(surah + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page),
-                HeaderProgress::Juz => span_pages(idx.juz(juz).ok().map(|x| x.first_page), if juz < idx.juz_count() { idx.juz(juz + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page),
+            let surah_span = || span_pages(idx.surah(surah).ok().map(|x| x.first_page), if surah < idx.surah_count() { idx.surah(surah + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page);
+            let left_label = |(done, total, left): (u16, u16, u16)| (format!("{left} {} left", if left == 1 { "page" } else { "pages" }), done + 1, total);
+            // (label, part of the bar filled, out of)
+            let bar = match self.state.settings.header_progress {
+                HeaderProgress::Surah => surah_span().map(left_label),
+                HeaderProgress::Juz => span_pages(idx.juz(juz).ok().map(|x| x.first_page), if juz < idx.juz_count() { idx.juz(juz + 1).ok().map(|x| x.first_page) } else { Some(idx.page_count() + 1) }, self.state.page).map(left_label),
+                HeaderProgress::Goal => match self.header_goal() {
+                    Some((done, goal)) => Some((goal_label(done, goal), done, goal)),
+                    None => surah_span().map(left_label),
+                },
                 HeaderProgress::Off => None,
             };
-            if let Some(span) = span {
-                draw_header_progress(canvas, span, self.state.settings.header_progress == HeaderProgress::Juz, left + juz_w, pen - name_w, mid);
+            if let Some((label, part, of)) = bar {
+                draw_header_progress(canvas, &label, (part, of), self.state.settings.header_progress == HeaderProgress::Juz, left + juz_w, pen - name_w, mid);
             }
         }
     }
@@ -1816,15 +1979,28 @@ fn span_pages(first: Option<u16>, next: Option<u16>, page: u16) -> Option<(u16, 
     Some((page - first, (next - first).max(1), next - page))
 }
 
-/// The running header's progress bar (a [`span_pages`] result), centred in
+/// The daily-goal bar's label: the khatam's pages read today out of the
+/// goal, or that the goal is met (and by how much it is passed).
+fn goal_label(done: u16, goal: u16) -> String {
+    if done > goal {
+        format!("goal met, +{}", done - goal)
+    } else if done == goal {
+        String::from("goal met")
+    } else {
+        format!("{done} of {goal} today")
+    }
+}
+
+/// The running header's progress bar, centred in
 /// the empty stretch between the juz (ending at `x0`) and the surah name
 /// (starting at `x1`), on the header's midline `mid`: a short hairline with
-/// the part read drawn thicker, and "N pages left" until the next one. The
+/// `part` of `of` drawn thicker, and its `label` ("N pages left" until the
+/// next surah or juz, the day's pages out of the goal). The
 /// bar sits on the side of what it measures (`at_juz`: the juz's, else the
 /// surah name's) and fills from that side. Drawn in black (a gray would
 /// fade in a moment after every turn); the label is dropped when the
 /// stretch is too narrow, and everything when even the bar does not fit.
-fn draw_header_progress(canvas: &mut Canvas, (done, total, left): (u16, u16, u16), at_juz: bool, x0: i32, x1: i32, mid: i32) {
+fn draw_header_progress(canvas: &mut Canvas, label: &str, (part, of): (u16, u16), at_juz: bool, x0: i32, x1: i32, mid: i32) {
     const PAD: i32 = 18; // clear of the juz and the name
     const BAR_MIN: i32 = 28;
     const BAR_MAX: i32 = 64;
@@ -1834,22 +2010,22 @@ fn draw_header_progress(canvas: &mut Canvas, (done, total, left): (u16, u16, u16
     if room < BAR_MIN {
         return;
     }
-    let mut label = String::new();
-    let _ = write!(label, "{left} {} left", if left == 1 { "page" } else { "pages" });
-    let label_w = crate::raster::ceil_i32(crate::uifont::text_width_px(&label, SIZE));
+    let label_w = crate::raster::ceil_i32(crate::uifont::text_width_px(label, SIZE));
     let show_label = room >= BAR_MIN + GAP + label_w;
     let bar_w = if show_label { (room - GAP - label_w).min(BAR_MAX) } else { room.min(BAR_MAX) };
     let w = bar_w + if show_label { GAP + label_w } else { 0 };
     let gx = x0 + PAD + (room - w) / 2;
     let (bx, lx) = if at_juz { (gx, gx + bar_w + GAP) } else { (gx + w - bar_w, gx) };
     if show_label {
-        crate::uifont::draw_text_px(canvas, &label, lx as f32, mid as f32 - SIZE / 2.0 - 1.0, SIZE, 255);
+        crate::uifont::draw_text_px(canvas, label, lx as f32, mid as f32 - SIZE / 2.0 - 1.0, SIZE, 255);
     }
-    // Track: 1 px; the part read (this page included, so a first page
-    // already shows a mark): 3 px.
+    // Track: 1 px; the part read (for a surah or juz this page included,
+    // so a first page already shows a mark): 3 px.
     canvas.fill_rect(bx, mid, bar_w, 1, 255);
-    let read = ((done + 1) as i32 * bar_w / total as i32).clamp(3, bar_w);
-    canvas.fill_rect(if at_juz { bx } else { bx + bar_w - read }, mid - 1, read, 3, 255);
+    if part > 0 {
+        let read = (part as i32 * bar_w / of.max(1) as i32).clamp(3, bar_w);
+        canvas.fill_rect(if at_juz { bx } else { bx + bar_w - read }, mid - 1, read, 3, 255);
+    }
 }
 
 /// The surah being read on `page`: the last one that starts on or before it.
@@ -1977,6 +2153,12 @@ impl<'a> Ui<'a> {
     }
 
     fn preference_row(&mut self, r: u16, label: &str, value: &str) {
+        self.value_row(r, label, value, true);
+    }
+
+    /// A label over its value; `chevron` for a row that opens a screen
+    /// (a row stepped in place has none: its value says `< … >`).
+    fn value_row(&mut self, r: u16, label: &str, value: &str, chevron: bool) {
         let (x, y, w, h) = self.row_rect(r);
         let tall = self.row_h >= 58.0;
         let size = if tall { UI_ZOOM } else { UI_ZOOM - 1 };
@@ -1987,7 +2169,9 @@ impl<'a> Ui<'a> {
         let vx = if tall { x + 18 } else { x + w - 36 - crate::uifont::text_width(&text, 2) as i32 };
         let vy = if tall { y + h - 22 } else { ly };
         crate::uifont::draw_text(self.canvas, &text, vx, vy, 2, 255);
-        crate::uifont::chevron(self.canvas, x + w - 20, y + h / 2, 7, true, 255);
+        if chevron {
+            crate::uifont::chevron(self.canvas, x + w - 20, y + h / 2, 7, true, 255);
+        }
     }
 
     /// Paging controls under the rows, only when the list has more than one page.
@@ -2168,7 +2352,7 @@ mod tests {
 
     #[test]
     fn header_progress_setting_persists() {
-        for hp in [HeaderProgress::Surah, HeaderProgress::Juz, HeaderProgress::Off] {
+        for hp in [HeaderProgress::Surah, HeaderProgress::Juz, HeaderProgress::Goal, HeaderProgress::Off] {
             let mut p = Persisted::default();
             p.settings.header_progress = hp;
             assert_eq!(Persisted::from_text(&p.to_text()).settings.header_progress, hp);
@@ -2580,6 +2764,7 @@ mod tests {
         }
     }
 
+    /// The places card slides through recent places and jumps to one; a swipe on another row leaves the menu.
     #[test]
     fn menu_stack_goes_back() {
         let bytes = zoom_pack();
@@ -2643,7 +2828,7 @@ mod tests {
             app.jump(p);
         }
         let room = app.rows() - app.menu_items().len() as u16;
-        assert!(room >= 2 && (room as usize) < app.places().len());
+        assert!(room >= 1 && (room as usize) < app.places().len(), "rows {} items {} places {}", app.rows(), app.menu_items().len(), app.places().len());
         assert_eq!(app.menu()[0].0, MenuId::Places);
         assert_eq!(app.card_rows(), 1);
     }

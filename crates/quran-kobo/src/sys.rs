@@ -262,10 +262,102 @@ pub fn suspend_finish() {
     let _phase = watchdog::enter(Phase::Sysfs, 0);
     let _ = fs::write("/sys/power/state-extended", "0\n");
     std::thread::sleep(Duration::from_millis(100));
-    for p in ["/sys/devices/virtual/input/input1/neocmd", "/sys/devices/platform/imx-i2c.0/i2c-0/0-0050/neocmd", "/sys/devices/platform/ntx_touch/neocmd"] {
+    // The Glo HD's zForce sits on i2c bus 1 (bus 0 on boards before rev A10).
+    for p in [
+        "/sys/devices/virtual/input/input1/neocmd",
+        "/sys/devices/platform/imx-i2c.0/i2c-0/0-0050/neocmd",
+        "/sys/devices/platform/imx-i2c.1/i2c-1/1-0050/neocmd",
+        "/sys/devices/platform/ntx_touch/neocmd",
+    ] {
         if Path::new(p).exists() {
             let _ = fs::write(p, "a\n");
         }
+    }
+}
+
+/// The Kobo this is, as far as the reader needs to know: the Mini it was
+/// written for, the Glo HD, or another one (treated by its screen size).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Model {
+    /// N705 "pixie": 600×800, no front light, a slide switch.
+    Mini,
+    /// N437 "alyssum": 1072×1448 at 300 ppi, a front light (no warmth),
+    /// a power button and a sleep-cover sensor.
+    GloHd,
+    /// Anything else, with its product id when known.
+    Other(u16),
+}
+
+impl Model {
+    /// From the boot script's `PRODUCT` (rcS exports it), else the device
+    /// id ending `.kobo/version`, else the panel: a 1448×1072 panel is a
+    /// Glo HD, an 800×600 one a Mini.
+    pub fn detect(fb_w: usize, fb_h: usize) -> Model {
+        match std::env::var("PRODUCT").as_deref() {
+            Ok("pixie") => return Model::Mini,
+            Ok("alyssum") => return Model::GloHd,
+            _ => {}
+        }
+        let id = fs::read_to_string("/mnt/onboard/.kobo/version").ok().and_then(|v| Self::id_from_version(&v));
+        match id {
+            Some(340) => Model::Mini,
+            Some(371) => Model::GloHd,
+            Some(n) => Model::Other(n),
+            None => match (fb_w.min(fb_h), fb_w.max(fb_h)) {
+                (1072, 1448) => Model::GloHd,
+                (600, 800) => Model::Mini,
+                _ => Model::Other(0),
+            },
+        }
+    }
+
+    /// The device id: the last field of `.kobo/version`
+    /// ("…,00000000-0000-0000-0000-000000000371").
+    fn id_from_version(v: &str) -> Option<u16> {
+        let last = v.trim().rsplit(',').next()?;
+        let digits = last.get(last.len().checked_sub(3)?..)?;
+        digits.parse().ok()
+    }
+
+    /// The USB product id the stock export script announces the device by.
+    pub fn usb_product(self) -> &'static str {
+        match self {
+            Model::GloHd => "0x4223",
+            _ => "0x4183",
+        }
+    }
+
+    /// How long after a panel update the kernel refuses to suspend, in
+    /// ms: the Glo HD's e-ink PMIC waits 800 ticks (8 s at HZ=100) for VEE
+    /// to settle after the panel powers down; a little over that.
+    pub fn suspend_settle_ms(self) -> u32 {
+        match self {
+            Model::GloHd => 8_500,
+            _ => 0,
+        }
+    }
+
+    /// A front light the reader can set (through `/dev/ntx_io`).
+    pub fn frontlight(self) -> bool {
+        self == Model::GloHd && Path::new(NTX_IO).exists()
+    }
+}
+
+const NTX_IO: &str = "/dev/ntx_io";
+/// `CM_FRONT_LIGHT_SET` on `/dev/ntx_io`: the level, 0-100, passed by value.
+const CM_FRONT_LIGHT_SET: libc::c_ulong = 241;
+
+/// Set the front light to `level` percent (0 = off). The kernel keeps no
+/// level to read back and does not restore it after suspend: the reader
+/// remembers what it set and sets it again on waking.
+pub fn set_frontlight(level: u8) -> io::Result<()> {
+    let _phase = watchdog::enter(Phase::Sysfs, 0);
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(NTX_IO)?;
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), CM_FRONT_LIGHT_SET as _, level.min(100) as libc::c_ulong) };
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 
@@ -673,4 +765,19 @@ pub fn diagnostics() -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::Model;
+
+    /// The model id is read from the end of `.kobo/version`.
+    #[test]
+    fn the_device_id_ends_the_version_file() {
+        let glohd = "N437000000000,3.0.35+,4.38.23852,3.0.35+,3.0.35+,00000000-0000-0000-0000-000000000371\n";
+        assert_eq!(Model::id_from_version(glohd), Some(371));
+        assert_eq!(Model::id_from_version("N705,2.6.35,3.19.5761,2.6.35,2.6.35,00000000-0000-0000-0000-000000000340"), Some(340));
+        assert_eq!(Model::id_from_version(""), None);
+        assert_eq!(Model::id_from_version("x"), None);
+    }
 }

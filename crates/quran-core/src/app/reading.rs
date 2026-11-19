@@ -97,6 +97,7 @@ impl App {
                 Stage::Layout => {
                     if let Some(pd) = page {
                         let mut layout = layout_page(pd, fonts, &cfg)?;
+                        self.mask_session(&mut layout, fonts, canvas);
                         let card = self.zoom_line(pd).and_then(|l| layout.magnify(pd, fonts, &cfg, l));
                         if let Some(c) = card {
                             canvas.stroke_rounded_rect(c.x, c.y, c.w, c.h, 10, 2, 255);
@@ -123,7 +124,9 @@ impl App {
                     at.stage = Stage::Header;
                 }
                 Stage::Header => {
-                    if let Some(pd) = page {
+                    if self.session.is_some() {
+                        self.draw_session_band(idx, canvas, &cfg);
+                    } else if let Some(pd) = page {
                         self.draw_running_header(idx, pd, fonts, canvas, cache, &cfg);
                     }
                     at.stage = Stage::Footer;

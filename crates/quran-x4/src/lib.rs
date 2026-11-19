@@ -68,7 +68,8 @@ extern "C" {
     /// Allocate `size` bytes aligned to `align` (PSRAM preferred); null on failure.
     pub fn x4_alloc(size: usize, align: usize) -> *mut u8;
     pub fn x4_free(ptr: *mut u8);
-    /// Size of a file on the card, or -1 if it cannot be opened.
+    /// Size of a file on the card; -1 if there is no such file, -2 if it
+    /// is there (or may be) but cannot be opened or measured.
     pub fn x4_file_size(path: *const c_char) -> i64;
     /// Read up to `len` bytes from `offset`; returns the count or -1.
     pub fn x4_file_read(path: *const c_char, offset: u32, buf: *mut u8, len: u32) -> i32;
@@ -133,6 +134,16 @@ fn millis() -> u32 {
 
 fn cpath(path: &str) -> CString {
     CString::new(path).unwrap_or_default()
+}
+
+/// `x4_file_size` for a file that is not on the card.
+const FILE_MISSING: i64 = -1;
+
+/// The state file is there but gave no state: run on defaults without
+/// saving over it. Only a probe that found no file is a first run; a probe
+/// that failed (`probe` -2) may hide a file that is there.
+fn state_unreadable(probe: i64, loaded: bool) -> bool {
+    probe != FILE_MISSING && !loaded
 }
 
 fn file_size(path: &str) -> Option<usize> {
@@ -469,6 +480,10 @@ pub struct Reader {
     slice_ms: u32,
     cards: Option<SleepCards>,
     dirty: bool,
+    /// `state.txt` is on the card but could not be read (too big, an I/O
+    /// error, not UTF-8): the reader runs on defaults and never saves over
+    /// it, so the progress in it is not lost.
+    state_unreadable: bool,
     /// Update channel identity: this device's id and the pack it reads.
     device: String,
     pack_version: u16,
@@ -510,6 +525,8 @@ fn set_error(msg: &str) {
 }
 
 impl Reader {
+    /// Open the reader for a firmware with `caps`: the config, the pack and
+    /// its fonts, the state and the sleep cards; the app set up for the X4.
     fn open(caps: u32) -> Result<Reader, String> {
         let cfg = Config::load();
         let (width, height) = (480usize, 800usize);
@@ -530,10 +547,20 @@ impl Reader {
             None
         };
         let state_path = format!("{BASE_DIR}/state.txt");
-        let mut state = read_whole(&state_path, 64 * 1024)
-            .and_then(|b| String::from_utf8(b).ok())
-            .map(|t| Persisted::from_text(&t))
-            .unwrap_or_default();
+        // Memorize keeps a line per part (up to 24 words to watch each):
+        // a whole Quran's worth is ~150-200 KB. Too small a cap here reads
+        // as no state, and the next save would write the defaults over it.
+        // A file that is there but does not read is not a first run.
+        let probe = {
+            let p = cpath(&state_path);
+            unsafe { x4_file_size(p.as_ptr()) }
+        };
+        let loaded = read_whole(&state_path, 512 * 1024).and_then(|b| String::from_utf8(b).ok()).map(|t| Persisted::from_text(&t));
+        let state_unreadable = state_unreadable(probe, loaded.is_some());
+        if state_unreadable {
+            log("state.txt could not be read: running on defaults, and not saving over it");
+        }
+        let mut state = loaded.unwrap_or_default();
         {
             let idx = PackIndex::parse(&idx_bytes).map_err(|e| format!("{e:?}"))?;
             if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
@@ -550,6 +577,7 @@ impl Reader {
         app.cfg.inset_left = cfg.get_u32("inset_left", app.cfg.inset_left).min(60);
         app.caps = Caps {
             frontlight: caps & CAP_FRONTLIGHT != 0,
+            warmth: caps & CAP_FRONTLIGHT != 0,
             reflow: caps & CAP_REFLOW != 0,
             sideways: true,
             wifi: caps & CAP_WIFI != 0,
@@ -593,6 +621,7 @@ impl Reader {
             slice_ms: SLICE_MS,
             cards,
             dirty: false,
+            state_unreadable,
             device: String::from(midad_ota::DEVICE_X4PRO),
             pack_version,
             manifest: None,
@@ -763,6 +792,7 @@ impl Reader {
         tmp.screen = Screen::Reading;
         let (before, third) = (tmp.page(), tmp.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        tmp.assume_read();
         tmp.handle_page(ev, &idx, page);
         let page = self.skipped(before, tmp.page());
         Self::land(&mut tmp, before, third, page);
@@ -972,7 +1002,9 @@ impl Reader {
 
     fn save_state(&mut self) {
         let text = self.app.state.to_text();
-        if !write_whole(&format!("{BASE_DIR}/state.txt"), text.as_bytes()) {
+        if self.state_unreadable {
+            // Defaults written over saved progress would lose it for good.
+        } else if !write_whole(&format!("{BASE_DIR}/state.txt"), text.as_bytes()) {
             log("could not save state");
         }
         if self.app.take_wifi_dirty() && !write_whole(&format!("{BASE_DIR}/wifi.txt"), self.app.wifi.to_text().as_bytes()) {
@@ -1015,7 +1047,23 @@ impl Reader {
     }
 
     /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
+    /// A tap on a word while a listening session wants words becomes
+    /// [`Event::Word`]; any other event is returned as it is.
+    fn word_event(&mut self, ev: Event) -> Event {
+        let Event::Tap { x, y } = ev else { return ev };
+        if !self.app.wants_words() {
+            return ev;
+        }
+        let p = self.app.page();
+        self.ensure_page_font(p);
+        let Some(rec) = self.page_record() else { return ev };
+        let Ok(pd) = PageData::parse(&rec) else { return ev };
+        self.app.word_at(&pd, &self.fonts.faces(), x, y).unwrap_or(ev)
+    }
+
+    /// Apply an event; `Some(full_refresh)` when the screen must be redrawn.
     fn handle(&mut self, ev: Event) -> Option<bool> {
+        let ev = self.word_event(ev);
         let (before, third) = (self.app.page(), self.app.state.settings.third);
         let from_menu = self.app.screen != Screen::Reading;
         let rec = self.zoom_record(Some(ev));
@@ -1058,6 +1106,7 @@ impl Reader {
         let faces = self.fonts.faces();
         card.draw(&faces, &mut self.canvas, &mut self.cache);
         drop(faces);
+        self.app.draw_sleep_battery(&mut self.canvas, &card);
         Ok(self.finish())
     }
 }
@@ -1383,7 +1432,9 @@ pub unsafe extern "C" fn midad_save(r: *mut Reader) {
 #[no_mangle]
 pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     let Some(reader) = r.as_ref() else { return 0 };
-    if reader.app.screen != Screen::Reading {
+    // A memorization session draws the page masked; it is not persisted, so
+    // its frame must not come back at the next wake.
+    if reader.app.screen != Screen::Reading || reader.app.session.is_some() {
         return 0;
     }
     let k = reader.app.frame_key();
@@ -1393,6 +1444,10 @@ pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     let sideways = k.sideways.map(|left| 1 + left as u8).unwrap_or(0);
     let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2], k.header_progress as u8];
     h = fnv64(h, &looks);
+    // The day's pages in the header's daily-goal bar.
+    let (done, goal) = k.goal.map(|(d, g)| (d + 1, g)).unwrap_or((0, 0));
+    h = fnv64(h, &done.to_le_bytes());
+    h = fnv64(h, &goal.to_le_bytes());
     h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
     h = fnv64(h, &reader.pack_hash.to_le_bytes());
     h = fnv64(h, &reader.cfg_hash.to_le_bytes());
@@ -1627,6 +1682,18 @@ mod tests {
         (*r).app = saved;
         (*r).clear_frames();
         f
+    }
+
+    /// Only a state file known to be missing is a first run: one whose size
+    /// cannot be read (on both probes) is kept from being saved over.
+    #[test]
+    fn a_state_file_that_cannot_be_measured_is_not_saved_over() {
+        assert!(!state_unreadable(FILE_MISSING, false));
+        assert!(state_unreadable(-2, false));
+        assert!(state_unreadable(120, false));
+        assert!(!state_unreadable(120, true));
+        let missing = cpath("/midad/no-such-file.txt");
+        assert_eq!(unsafe { x4_file_size(missing.as_ptr()) }, FILE_MISSING);
     }
 
     #[test]

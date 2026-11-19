@@ -57,6 +57,9 @@ pub enum Confirm {
     KhatamHere,
     /// A new khatam from Al-Fatiha, the one in progress set aside.
     NewKhatam,
+    /// A part's memorization record goes (Memorize, Start over): its surah
+    /// and first ayah.
+    HifzReset(u8, u16),
 }
 
 /// Where a busy request came from, so its answer lands in the right place.
@@ -552,6 +555,7 @@ impl App {
                     Action::Save
                 }
                 Confirm::KhatamHere | Confirm::NewKhatam => self.confirm_khatam(action),
+                Confirm::HifzReset(s, from) => self.confirm_hifz_reset(s, from),
             },
         }
     }
@@ -653,6 +657,8 @@ impl App {
                     self.pending_wifi = Some(WifiConfig { ssid, password: text });
                     self.busy(Request::Join)
                 }
+                Purpose::LearnerName => self.hifz_name_typed(&text),
+                Purpose::Reward { at } => self.hifz_reward_typed(at, &text),
             },
         }
     }
@@ -660,6 +666,7 @@ impl App {
     fn keyboard_back(&mut self, kb: &Keyboard) -> Action {
         self.screen = match kb.purpose {
             Purpose::Password { .. } | Purpose::Ssid => Screen::Network { cursor: 0 },
+            Purpose::LearnerName | Purpose::Reward { .. } => Screen::HifzRewards { cursor: 0 },
         };
         Action::Redraw { full: false }
     }
@@ -1011,6 +1018,12 @@ impl App {
                         p.push(':');
                         (String::from("Wi-Fi password"), p)
                     }
+                    Purpose::LearnerName => (String::from("Learner's name"), String::from("The name on the celebration screen:")),
+                    Purpose::Reward { at } => {
+                        let mut p = String::from("The reward at ");
+                        let _ = write!(p, "{at} memorized:");
+                        (String::from("Reward"), p)
+                    }
                 };
                 Ui::new(self, fonts, canvas, cache).title(&title);
                 let x = c.margin_left as i32 + 8;
@@ -1071,6 +1084,7 @@ impl App {
                     Confirm::Forget => "Forget",
                     Confirm::KhatamHere => "Continue",
                     Confirm::NewKhatam => "Start",
+                    Confirm::HifzReset(..) => "Start over",
                 };
                 for (r, l, fill) in [(no, "Cancel", false), (yes, label, true)] {
                     if fill {

@@ -94,6 +94,8 @@ pub fn reflow(glyphs: &[GlyphRec], cfg: &ReflowConfig, line_index: u8) -> Reflow
                     line: line_index,
                     ink: 255,
                     word_start: g.is_word_start(),
+                    // Mode B's cluster is a character index, not a word.
+                    word: 0,
                 });
             }
         }

@@ -177,6 +177,11 @@ reach, say) waits six hours before the next try (`last_try` in
 - TLS is rustls with a pure-Rust crypto provider (no C toolchain for the
   ARM build); a clock that reads 2011 is floored at the build's date for
   certificate checks.
+- The Kobo update is `update-KoboRoot.tgz` from `build_koboroot.py`
+  (published as `KoboRoot.tgz`): the reader and its launcher only, never
+  an rcS. The Mini (firmware 3.19) and the Glo HD (4.38) share the update
+  but not their boot scripts, so an rcS in it would stop one of them from
+  booting; each gets its patched rcS once, from its install package.
 - Installing downloads the signed `KoboRoot.tgz` to `.kobo/` and exits
   with code 12; the launcher reboots and the stock boot script unpacks it
   (the same path as a USB install). An update found during sleep goes
@@ -190,7 +195,10 @@ install the first one by USB, as before.
 - X4: `cd firmware && pio run -e x4pro` (or take `firmware.bin` from a CI
   run's artifacts), then from the repository root
   `python deploy/x4/flash.py install --env x4pro --port …`.
-- Kobo: copy `KoboRoot.tgz` (CI artifact, or `deploy/kobo/build_koboroot.py`)
-  to `.kobo/` and eject.
+- Kobo: build and copy the install package for the device's firmware, as
+  [the Mini's](kobo.md#install) or [the Glo HD's](kobo.md#install-on-the-glo-hd)
+  instructions say. Not the CI artifact: that is the update
+  (`update-KoboRoot.tgz`), with no patched rcS, so a stock device given it
+  would go on starting the stock reader.
 
 From then on, Menu → Wi-Fi & updates.

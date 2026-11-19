@@ -78,7 +78,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kobo
-          path: out/kobo/KoboRoot.tgz
+          path: out/kobo/update-KoboRoot.tgz
           if-no-files-found: error
 
   firmware:
@@ -168,7 +168,8 @@ jobs:
         run: |
           mkdir -p release/kobo
           cp -r artifacts/firmware/x4pro artifacts/firmware/x4c release/
-          cp artifacts/kobo/KoboRoot.tgz release/kobo/
+          # The update carries no rcS, so the Mini and the Glo HD share it.
+          cp artifacts/kobo/update-KoboRoot.tgz release/kobo/KoboRoot.tgz
           ls -lR release
       - name: Sign and publish
         env:
