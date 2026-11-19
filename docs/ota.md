@@ -8,7 +8,7 @@ device sleeps.
 
 ```
  merge to main ─▶ GitHub Actions ─────────────────────────▶ update server (Railway)
-                  tests, pack check, Kobo + X4 builds         midad-ota-production.up.railway.app
+                  tests, pack check, Kobo + X4 builds         rahl-ota-production.up.railway.app
                   then, only if all pass: sign + publish      /v1/manifest/{device}/stable
                                                               /v1/files/{device}/{build}/{file}
                                                               /v1/time (clock, time-zone guess)
@@ -96,7 +96,7 @@ over USB. Losing the seed means the same.
 `server/` (Rust, axum; `server/README.md` has the API). It runs on Railway,
 project **rahl**, service **rahl-ota**, with a volume at `/data` holding
 every file, manifest and the check-in log, and the domain
-`https://midad-ota-production.up.railway.app`. Variables: `RELEASE_TOKEN`,
+`https://rahl-ota-production.up.railway.app`. Variables: `RELEASE_TOKEN`,
 `OTA_PUBLIC_KEY` (the server refuses manifests that do not verify),
 `KEEP_BUILDS=10` (older builds are pruned, never one a manifest names).
 
