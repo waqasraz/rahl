@@ -33,7 +33,7 @@ DEFAULT_CFG = """# Rahl on the Xteink X4 (see docs/x4.md). All keys optional.
 # sleep_card=1        0 = keep the page while asleep (Menu > Clock & sleep picks hadith or clock)
 # touch_mirror_x=0 touch_mirror_y=0
 # inset_top=10 inset_right=8 inset_bottom=4 inset_left=8   pixels the case hides at each edge
-# update_server=https://rahl-ota-production.up.railway.app   time zone and updates (docs/ota.md)
+# update_server=https://midad-ota-production.up.railway.app   time zone and updates (docs/ota.md)
 # log=1
 # devlog=0            1 = the developer log on a test device (docs/x4.md); devlog_stall_ms=100
 #
