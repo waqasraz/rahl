@@ -1049,11 +1049,13 @@ impl Reader {
         app.cfg = self.app.cfg.clone();
         app.caps = self.app.caps;
         app.firmware = self.app.firmware;
+        app.battery = self.app.battery;
         app.wifi = core::mem::take(&mut self.app.wifi);
-        app.fit_hifz(&idx);
+        // Records that needed fitting are saved by the next save.
+        let fitted = app.fit_hifz(&idx);
         self.app = app;
         self.state_unreadable = false;
-        self.dirty = false;
+        self.dirty = fitted;
         self.frames.clear();
         self.failed.clear();
         self.spare = self.job.take().map(Job::into_canvas);
@@ -1458,17 +1460,18 @@ pub unsafe extern "C" fn rahl_invalidate(r: *mut Reader) {
     }
 }
 
-/// Write the state file if it changed since the last save.
+/// Write the state file if it changed since the last save. 1 when the
+/// state file, unreadable at start-up, read again here: the reader is back
+/// on the saved state and the panel still shows the old one (the next
+/// render draws it; a frame on the panel must not be kept as this state's).
 ///
 /// # Safety
 /// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn rahl_save(r: *mut Reader) {
-    if let Some(reader) = r.as_mut() {
-        if reader.dirty {
-            // A state that came back is drawn by the next render.
-            let _ = reader.save_state();
-        }
+pub unsafe extern "C" fn rahl_save(r: *mut Reader) -> i32 {
+    match r.as_mut() {
+        Some(reader) if reader.dirty => reader.save_state() as i32,
+        _ => 0,
     }
 }
 
