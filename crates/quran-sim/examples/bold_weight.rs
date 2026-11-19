@@ -70,7 +70,7 @@ fn main() {
     let mut loader = Disk(pack.clone(), idx.fonts().map(|f| (f.id, f.path)).collect());
     let cfg = LayoutConfig::x4_full();
     let base = ToneCurve::default();
-    let old_curve = ToneCurve { gamma: base.gamma * 0.6, contrast: base.contrast * 1.4 };
+    let old_curve = ToneCurve { gamma: base.gamma * 0.6, contrast: base.contrast * 1.4, dark: false };
     let (w, h) = (cfg.width as usize, cfg.height as usize);
     // (label, glyph bold growth, canvas-wide old dilation, curve)
     let dark = base.with_ink(Ink::Dark);
