@@ -1205,6 +1205,19 @@ impl App {
         })
     }
 
+    /// Fit the memorize records to the pack's parts, once a run (see
+    /// [`Hifz::fit`](crate::hifz::Hifz::fit)). True when they changed and
+    /// the state should be saved. A reader that has the pack at start-up
+    /// calls this then, so copies of the app made later (to look a turn
+    /// ahead) do not each fit again.
+    pub fn fit_hifz(&mut self, idx: &PackIndex<'_>) -> bool {
+        if self.hifz_fitted {
+            return false;
+        }
+        self.hifz_fitted = true;
+        !self.state.hifz.entries.is_empty() && self.state.hifz.fit(&crate::hifz::Catalog::from_pack(idx))
+    }
+
     pub fn handle(&mut self, ev: Event, idx: &PackIndex<'_>) -> Action {
         self.handle_page(ev, idx, None)
     }
@@ -1215,13 +1228,7 @@ impl App {
     pub fn handle_page(&mut self, ev: Event, idx: &PackIndex<'_>, page: Option<&PageData<'_>>) -> Action {
         // Once a run, at the first event (the pack is there now): records
         // that are not the pack's parts are spread over them.
-        let mut refit = false;
-        if !self.hifz_fitted {
-            self.hifz_fitted = true;
-            if !self.state.hifz.entries.is_empty() {
-                refit = self.state.hifz.fit(&crate::hifz::Catalog::from_pack(idx));
-            }
-        }
+        let refit = self.fit_hifz(idx);
         let action = self.handle_page_inner(ev, idx, page);
         // The zoomed line is saved like the page, so the reader wakes to it.
         if self.zoom != self.state.zoom {

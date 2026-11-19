@@ -146,6 +146,30 @@ fn state_unreadable(probe: i64, loaded: bool) -> bool {
     probe != FILE_MISSING && !loaded
 }
 
+/// The state file: what the size probe said (see [`state_unreadable`])
+/// and the state, when it read.
+fn read_state() -> (i64, Option<Persisted>) {
+    let state_path = format!("{BASE_DIR}/state.txt");
+    // Memorize keeps a line per part (up to 24 words to watch each):
+    // a whole Quran's worth is ~150-200 KB. Too small a cap here reads
+    // as no state, and the next save would write the defaults over it.
+    // A file that is there but does not read is not a first run.
+    let probe = {
+        let p = cpath(&state_path);
+        unsafe { x4_file_size(p.as_ptr()) }
+    };
+    let loaded = read_whole(&state_path, 512 * 1024).and_then(|b| String::from_utf8(b).ok()).map(|t| Persisted::from_text(&t));
+    (probe, loaded)
+}
+
+/// Fit a loaded state to the pack: a page the pack lacks opens on its first.
+fn on_pack(state: &mut Persisted, idx: &PackIndex<'_>) {
+    if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
+        state.page = (1..=PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).unwrap_or(1);
+        state.settings.third = 0;
+    }
+}
+
 fn file_size(path: &str) -> Option<usize> {
     let p = cpath(path);
     let n = unsafe { x4_file_size(p.as_ptr()) };
@@ -546,29 +570,20 @@ impl Reader {
         } else {
             None
         };
-        let state_path = format!("{BASE_DIR}/state.txt");
-        // Memorize keeps a line per part (up to 24 words to watch each):
-        // a whole Quran's worth is ~150-200 KB. Too small a cap here reads
-        // as no state, and the next save would write the defaults over it.
-        // A file that is there but does not read is not a first run.
-        let probe = {
-            let p = cpath(&state_path);
-            unsafe { x4_file_size(p.as_ptr()) }
-        };
-        let loaded = read_whole(&state_path, 512 * 1024).and_then(|b| String::from_utf8(b).ok()).map(|t| Persisted::from_text(&t));
+        let (probe, loaded) = read_state();
         let state_unreadable = state_unreadable(probe, loaded.is_some());
         if state_unreadable {
             log("state.txt could not be read: running on defaults, and not saving over it");
         }
         let mut state = loaded.unwrap_or_default();
-        {
+        let (mut app, refit) = {
             let idx = PackIndex::parse(&idx_bytes).map_err(|e| format!("{e:?}"))?;
-            if idx.page_loc(state.page).map(|l| l.len == 0).unwrap_or(true) {
-                state.page = (1..=PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).unwrap_or(1);
-                state.settings.third = 0;
-            }
-        }
-        let mut app = App::new(state);
+            on_pack(&mut state, &idx);
+            let mut app = App::new(state);
+            // Fitted here, once: the look-ahead copies of the app inherit it.
+            let refit = app.fit_hifz(&idx);
+            (app, refit)
+        };
         app.cfg = LayoutConfig::x4_full();
         // Bezel insets: how many edge pixels this unit's case hides.
         app.cfg.inset_top = cfg.get_u32("inset_top", app.cfg.inset_top).min(60);
@@ -620,7 +635,7 @@ impl Reader {
             fonts_tried: Vec::new(),
             slice_ms: SLICE_MS,
             cards,
-            dirty: false,
+            dirty: refit,
             state_unreadable,
             device: String::from(rahl_ota::DEVICE_X4PRO),
             pack_version,
@@ -1000,17 +1015,49 @@ impl Reader {
         false
     }
 
-    fn save_state(&mut self) {
-        let text = self.app.state.to_text();
-        if self.state_unreadable {
-            // Defaults written over saved progress would lose it for good.
-        } else if !write_whole(&format!("{BASE_DIR}/state.txt"), text.as_bytes()) {
-            log("could not save state");
-        }
+    /// Save the state. True when, instead, the saved state came back (see
+    /// [`Reader::recover_state`]) and the screen must be drawn again.
+    fn save_state(&mut self) -> bool {
         if self.app.take_wifi_dirty() && !write_whole(&format!("{BASE_DIR}/wifi.txt"), self.app.wifi.to_text().as_bytes()) {
             log("could not save wifi.txt");
         }
+        if self.state_unreadable {
+            // Defaults written over saved progress would lose it for good.
+            // Stay dirty: the next save tries the card again.
+            return self.recover_state();
+        }
+        if !write_whole(&format!("{BASE_DIR}/state.txt"), self.app.state.to_text().as_bytes()) {
+            log("could not save state");
+        }
         self.dirty = false;
+        false
+    }
+
+    /// The state file did not read at start-up; try it again. When it reads
+    /// now, it is the reader's state (what changed on the defaults since is
+    /// dropped: it was made on the wrong state) and saving works again.
+    fn recover_state(&mut self) -> bool {
+        let (_, loaded) = read_state();
+        let Some(mut state) = loaded else {
+            log("state.txt still unreadable: not saved");
+            return false;
+        };
+        let Ok(idx) = PackIndex::parse(&self.idx_bytes) else { return false };
+        on_pack(&mut state, &idx);
+        let mut app = App::new(state);
+        app.cfg = self.app.cfg.clone();
+        app.caps = self.app.caps;
+        app.firmware = self.app.firmware;
+        app.wifi = core::mem::take(&mut self.app.wifi);
+        app.fit_hifz(&idx);
+        self.app = app;
+        self.state_unreadable = false;
+        self.dirty = false;
+        self.frames.clear();
+        self.failed.clear();
+        self.spare = self.job.take().map(Job::into_canvas);
+        log("state.txt reads again: back to the saved state");
+        true
     }
 
     fn has_page(&self, page: u16) -> bool {
@@ -1085,7 +1132,9 @@ impl Reader {
             Action::Redraw { full } => Some(full || to_reading || to_view),
             Action::Save => {
                 self.dirty = true;
-                self.save_state();
+                if self.save_state() {
+                    return Some(true);
+                }
                 Some(to_reading || to_view || (self.app.page() != before && self.app.turns_since_full == 0))
             }
         }
@@ -1416,7 +1465,8 @@ pub unsafe extern "C" fn rahl_invalidate(r: *mut Reader) {
 pub unsafe extern "C" fn rahl_save(r: *mut Reader) {
     if let Some(reader) = r.as_mut() {
         if reader.dirty {
-            reader.save_state();
+            // A state that came back is drawn by the next render.
+            let _ = reader.save_state();
         }
     }
 }
