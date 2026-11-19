@@ -619,7 +619,7 @@ impl Reader {
             cache: GlyphCache::new(cache_kib as usize * 1024),
             app,
             canvas: Canvas::new(width, height),
-            curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
+            curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0), dark: false },
             bands: ToneBands::from_gray_start(cfg.get_u32("gray_start", 64).clamp(1, 252) as u8),
             method: if cfg.get_u32("diffuse", 1) == 0 { ToneMethod::Bands } else { ToneMethod::Diffuse },
             levels: GrayLevels::from_percent(cfg.get_u32("gray_light", 81), cfg.get_u32("gray_dark", 93)),
@@ -663,10 +663,11 @@ impl Reader {
     /// Bold's thicker glyphs came from the cache; the curve does the rest.
     fn converter(&self, app: &App, width: usize, height: usize) -> Convert {
         let ink = app.state.settings.ink;
+        let curve = self.curve.with_dark(app.state.settings.dark);
         if app.state.settings.onebit || !self.gray {
-            Convert::Bw { lum: finish_lut(&self.curve, ink, true, self.threshold), bits: alloc::vec![0; stride(width) * height], row: 0 }
+            Convert::Bw { lum: finish_lut(&curve, ink, true, self.threshold), bits: alloc::vec![0; stride(width) * height], row: 0 }
         } else {
-            Convert::Gray(PlanesJob::new(width, height, &self.curve.with_ink(ink), &self.bands, &self.levels, self.method))
+            Convert::Gray(PlanesJob::new(width, height, &curve.with_ink(ink), &self.bands, &self.levels, self.method))
         }
     }
 
@@ -1124,12 +1125,15 @@ impl Reader {
             _ => ev,
         };
         let in_view = self.app.full_view();
+        let dark = self.app.state.settings.dark;
         let action = self.app.handle_page(ev, &idx, pd.as_ref());
         self.skip_missing(before, third);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
         // A full-screen view (the progress after a khatam's last page) comes
         // up clean, as the page does after a menu.
         let to_view = !in_view && self.app.full_view();
+        // Dark mode turned on or off changes nearly every pixel: a clean refresh.
+        let to_view = to_view || self.app.state.settings.dark != dark;
         match action {
             Action::None => None,
             Action::Redraw { full } => Some(full || to_reading || to_view),
@@ -1496,7 +1500,7 @@ pub unsafe extern "C" fn rahl_wake_key(r: *mut Reader) -> u64 {
     let mut h = fnv64(FNV_OFFSET, &k.page.to_le_bytes());
     let zoom = k.zoom.map(|z| [1, z.line, z.forward as u8]).unwrap_or([0; 3]);
     let sideways = k.sideways.map(|left| 1 + left as u8).unwrap_or(0);
-    let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2], k.header_progress as u8];
+    let looks = [k.view as u8, sideways, k.third, k.onebit as u8, k.frame as u8, k.ink as u8, s.mode as u8, s.reflow_em_px, k.bookmarked as u8, reader.gray as u8, zoom[0], zoom[1], zoom[2], k.header_progress as u8, k.dark as u8];
     h = fnv64(h, &looks);
     // The day's pages in the header's daily-goal bar.
     let (done, goal) = k.goal.map(|(d, g)| (d + 1, g)).unwrap_or((0, 0));

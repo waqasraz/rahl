@@ -13,11 +13,14 @@ pub struct ToneCurve {
     pub gamma: f32,
     /// Coverage multiplier applied after gamma (≥ 1.0 thickens strokes).
     pub contrast: f32,
+    /// Dark mode: the ink comes out reversed, light text on a black page
+    /// (the curve still shapes the strokes as it does on paper).
+    pub dark: bool,
 }
 
 impl Default for ToneCurve {
     fn default() -> Self {
-        ToneCurve { gamma: 0.8, contrast: 1.0 }
+        ToneCurve { gamma: 0.8, contrast: 1.0, dark: false }
     }
 }
 
@@ -52,13 +55,18 @@ impl Ink {
 }
 
 impl ToneCurve {
+    /// This curve with dark mode on or off.
+    pub fn with_dark(self, dark: bool) -> ToneCurve {
+        ToneCurve { dark, ..self }
+    }
+
     /// The curve to use for a given ink setting, derived from the base
     /// (device) curve.
     pub fn with_ink(self, ink: Ink) -> ToneCurve {
         match ink {
             Ink::Normal => self,
             // Bold's extra weight comes from thicker glyphs, not the curve.
-            Ink::Dark | Ink::Bold => ToneCurve { gamma: self.gamma * 0.7, contrast: self.contrast * 1.25 },
+            Ink::Dark | Ink::Bold => ToneCurve { gamma: self.gamma * 0.7, contrast: self.contrast * 1.25, dark: self.dark },
         }
     }
 
@@ -69,6 +77,9 @@ impl ToneCurve {
             let c = i as f32 / 255.0;
             let ink = powf(c, self.gamma) * self.contrast;
             *v = (ink.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            if self.dark {
+                *v = 255 - *v;
+            }
         }
         lut
     }
@@ -105,12 +116,7 @@ pub fn map_lut(canvas: &Canvas, lut: &[u8; 256]) -> Vec<u8> {
 pub fn finish_lut(base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> [u8; 256] {
     let curve = base.with_ink(ink);
     if onebit {
-        let ink = curve.lut();
-        let mut lut = [0u8; 256];
-        for (v, &i) in lut.iter_mut().zip(ink.iter()) {
-            *v = if i >= threshold { 0 } else { 255 };
-        }
-        lut
+        onebit_lut(&curve, threshold)
     } else {
         gray_lut(&curve, 16)
     }
@@ -146,8 +152,20 @@ impl FinishLut {
 /// 1-bit threshold path (no dithering on text). `threshold` is the minimum
 /// ink amount (after the tone curve) that becomes black; 0..=255.
 pub fn to_1bit(canvas: &Canvas, curve: &ToneCurve, threshold: u8) -> Vec<u8> {
-    let lut = curve.lut();
-    canvas.data.iter().map(|&c| if lut[c as usize] >= threshold { 0 } else { 255 }).collect()
+    map_lut(canvas, &onebit_lut(curve, threshold))
+}
+
+/// Coverage → black or white: ink from `threshold` up is a stroke. Dark
+/// mode thresholds the light ink and then swaps black and white, so a
+/// stroke keeps the same pixels on either page.
+fn onebit_lut(curve: &ToneCurve, threshold: u8) -> [u8; 256] {
+    let ink = curve.with_dark(false).lut();
+    let (stroke, paper) = if curve.dark { (255, 0) } else { (0, 255) };
+    let mut lut = [0u8; 256];
+    for (v, &i) in lut.iter_mut().zip(ink.iter()) {
+        *v = if i >= threshold { stroke } else { paper };
+    }
+    lut
 }
 
 /// Pack a luminance buffer (0/255 per pixel) into 1 bpp rows, MSB first,
@@ -434,6 +452,8 @@ struct Diffusion {
     /// Ink each tone shows, and the midpoints between them (fixed point).
     tone_ink: [i32; 4],
     mid: [i32; 3],
+    /// The tone of an empty pixel (white, or black in dark mode).
+    paper: Tone,
     /// Error waiting for each pixel of the next row to do, and of the one
     /// after it.
     cur: Vec<i32>,
@@ -446,7 +466,9 @@ impl Diffusion {
     fn new(width: usize, curve: &ToneCurve, levels: &GrayLevels) -> Self {
         let tone_ink = levels.ink();
         let mid = [(tone_ink[0] + tone_ink[1]) * F / 2, (tone_ink[1] + tone_ink[2]) * F / 2, (tone_ink[2] + tone_ink[3]) * F / 2];
-        Diffusion { ink: curve.lut(), tone_ink, mid, cur: alloc::vec![0; width], next: alloc::vec![0; width], y: 0 }
+        let ink = curve.lut();
+        let paper = mid.iter().filter(|&&m| ink[0] as i32 * F >= m).count() as Tone;
+        Diffusion { ink, paper, tone_ink, mid, cur: alloc::vec![0; width], next: alloc::vec![0; width], y: 0 }
     }
 
     /// Diffuse the rows from where the last call stopped up to `end`
@@ -455,7 +477,7 @@ impl Diffusion {
     fn rows(&mut self, canvas: &Canvas, end: usize, mut put: impl FnMut(usize, usize, Tone)) {
         let (w, h) = (canvas.width, canvas.height);
         let lim = DIFFUSE_CLAMP * F;
-        let (ink, tone_ink, mid) = (&self.ink, self.tone_ink, self.mid);
+        let (ink, tone_ink, mid, paper) = (&self.ink, self.tone_ink, self.mid, self.paper);
         while self.y < end.min(h) {
             let y = self.y;
             let (cur, next) = (&mut self.cur, &mut self.next);
@@ -466,6 +488,9 @@ impl Diffusion {
                 let x = if rtl { w - 1 - n } else { n };
                 let c = row[x];
                 if c == 0 {
+                    if paper != 0 {
+                        put(x, y, paper);
+                    }
                     continue;
                 }
                 let v = ink[c as usize] as i32 * F + cur[x].clamp(-lim, lim);
@@ -569,8 +594,9 @@ impl PlanesJob {
                 for y in start..end {
                     let row = &canvas.data[y * w..(y + 1) * w];
                     for (x, &c) in row.iter().enumerate() {
-                        if c != 0 {
-                            p.set(x, y, lut[c as usize]);
+                        let t = lut[c as usize];
+                        if t != 0 {
+                            p.set(x, y, t);
                         }
                     }
                 }
@@ -596,7 +622,7 @@ impl PlanesJob {
 /// [`RAW_LIGHT`], [`RAW_DARK`] and 255 become white, light, dark and black,
 /// with no tone curve or diffusion in between.
 pub fn raw_planes(canvas: &Canvas) -> Planes {
-    to_planes(canvas, &ToneCurve { gamma: 1.0, contrast: 1.0 }, &ToneBands::default())
+    to_planes(canvas, &ToneCurve { gamma: 1.0, contrast: 1.0, dark: false }, &ToneBands::default())
 }
 
 /// Coverage that [`raw_planes`] shows as light gray.
@@ -629,7 +655,7 @@ fn powf(x: f32, p: f32) -> f32 {
 mod tests {
     use super::*;
 
-    const LINEAR: ToneCurve = ToneCurve { gamma: 1.0, contrast: 1.0 };
+    const LINEAR: ToneCurve = ToneCurve { gamma: 1.0, contrast: 1.0, dark: false };
     /// Evenly spaced grays (the guess before the panel was measured).
     const EVEN: GrayLevels = GrayLevels { light: 85, dark: 170 };
 
@@ -823,7 +849,7 @@ mod tests {
         let base = ToneCurve::default();
         let mut v = alloc::vec![base, LINEAR, base.with_ink(Ink::Dark), base.with_ink(Ink::Bold)];
         for (gamma, contrast) in [(0.5, 1.0), (1.7, 0.8), (0.8, 1.3), (1.0, 2.0)] {
-            v.push(ToneCurve { gamma, contrast });
+            v.push(ToneCurve { gamma, contrast, dark: false });
         }
         v
     }
@@ -832,6 +858,33 @@ mod tests {
     fn all_values() -> Canvas {
         let vals: Vec<u8> = (0..=255u8).chain([0, 255, 128, 1, 254, 64, 191]).collect();
         canvas(&vals, 37)
+    }
+
+    /// Dark mode reverses the ink after the curve: an empty canvas is a
+    /// black page, full ink is white, on every path.
+    #[test]
+    fn dark_mode_turns_the_page_black_and_the_ink_white() {
+        let dark = ToneCurve::default().with_dark(true);
+        let (lut, light) = (dark.lut(), ToneCurve::default().lut());
+        assert!((0..256).all(|c| lut[c] == 255 - light[c]));
+        assert_eq!(dark.with_ink(Ink::Bold).dark, true, "the ink weight keeps dark mode");
+        let mut canvas = Canvas::new(8, 4);
+        canvas.data[9] = 255;
+        assert_eq!(finish(&canvas, &dark, Ink::Normal, false, 0)[..2], [0, 0]);
+        assert_eq!(finish(&canvas, &dark, Ink::Normal, false, 0)[9], 255);
+        assert_eq!(finish(&canvas, &dark, Ink::Normal, true, 128)[9], 255);
+        // In 1-bit the same pixels are strokes on either page.
+        for threshold in [1, 110, 128, 200] {
+            let (d, l) = (finish_lut(&dark, Ink::Normal, true, threshold), finish_lut(&ToneCurve::default(), Ink::Normal, true, threshold));
+            assert!((0..256).all(|c| d[c] == 255 - l[c]), "threshold {threshold}");
+            let all: Canvas = Canvas { data: (0..=255).collect(), ..Canvas::new(256, 1) };
+            let (d, l) = (to_1bit(&all, &dark, threshold), to_1bit(&all, &ToneCurve::default(), threshold));
+            assert!(d.iter().zip(&l).all(|(a, b)| *a == 255 - b), "to_1bit, threshold {threshold}");
+        }
+        for method in [ToneMethod::Bands, ToneMethod::Diffuse] {
+            let tones = planes_by(&canvas, &dark, &ToneBands::default(), &GrayLevels::default(), method).tones();
+            assert_eq!((tones[0], tones[9]), (3, 0), "{method:?}");
+        }
     }
 
     #[test]

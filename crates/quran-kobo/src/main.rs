@@ -295,7 +295,7 @@ impl Reader {
             }
         }
         let Reader { app, idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, lut, .. } = self;
-        let lut = lut.get(curve, app.state.settings.ink, app.state.settings.onebit, *threshold);
+        let lut = lut.get(&curve.with_dark(app.state.settings.dark), app.state.settings.ink, app.state.settings.onebit, *threshold);
         let lum = Rc::new(render_screen(app, idx_bytes, pages_bin, fonts, canvas, cache, lut)?);
         if reading {
             self.frames.push((key, Rc::clone(&lum)));
@@ -471,7 +471,7 @@ impl Reader {
             }
             Ok(true) => {
                 let s = &job.render.app().state.settings;
-                let lut = self.lut.get(&self.curve, s.ink, s.onebit, self.threshold);
+                let lut = self.lut.get(&self.curve.with_dark(s.dark), s.ink, s.onebit, self.threshold);
                 self.frames.push((job.key, Rc::new(map_lut(job.render.canvas(), lut))));
                 if let Some(log) = log {
                     log.line(&format!(
@@ -518,7 +518,7 @@ impl Reader {
         let faces = fonts.faces();
         card.draw(&faces, canvas, cache);
         app.draw_sleep_battery(canvas, &card);
-        Ok(finish(canvas, curve, app.state.settings.ink, false, 0))
+        Ok(finish(canvas, &curve.with_dark(app.state.settings.dark), app.state.settings.ink, false, 0))
     }
 
     fn save_state(&mut self, log: &Log) {
@@ -619,12 +619,15 @@ impl Reader {
         };
         let page = page_data(&idx, &self.pages_bin, self.app.page());
         let in_view = self.app.full_view();
+        let dark = self.app.state.settings.dark;
         let action = self.app.handle_page(ev, &idx, page.as_ref());
         self.skip_missing(before);
         let to_reading = from_menu && self.app.screen == Screen::Reading;
         // A full-screen view (the progress after a khatam's last page) comes
         // up clean, as the page does after a menu.
         let to_view = !in_view && self.app.full_view();
+        // Dark mode turned on or off changes nearly every pixel: a clean refresh.
+        let to_view = to_view || self.app.state.settings.dark != dark;
         match action {
             Action::None => None,
             Action::Redraw { full } => Some(full || to_reading || to_view),
@@ -1897,7 +1900,7 @@ fn main() {
         state_path,
         wifi_path,
         canvas: Canvas::new(w, h),
-        curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0) },
+        curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0), dark: false },
         threshold: cfg.get_u32("threshold", 110).min(255) as u8,
         lut: FinishLut::default(),
         frames: Vec::new(),
