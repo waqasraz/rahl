@@ -393,7 +393,7 @@ pub fn run(data_root: &Path, pack_dir: &Path, out: &Path, onebit_threshold: u8) 
         ("right 6-10", side(Sideways::Right, 1)),
         ("right 11-15", side(Sideways::Right, 2)),
     ];
-    let linear = ToneCurve { gamma: 1.0, contrast: 1.0 };
+    let linear = ToneCurve { gamma: 1.0, contrast: 1.0, dark: false };
     let tone_lut = ToneBands::default().lut(&linear);
     let onebit_curve = ToneCurve::default();
     let onebit_lut = onebit_curve.lut();

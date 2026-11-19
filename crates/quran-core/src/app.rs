@@ -100,6 +100,8 @@ pub struct Settings {
     /// Which third of the page a sideways screen shows (0..=2).
     pub third: u8,
     pub onebit: bool,
+    /// Dark mode: light text on a black page, for reading in the dark.
+    pub dark: bool,
     /// Swap the meaning of the next/previous buttons and tap zones.
     pub swap_direction: bool,
     /// Full e-ink refresh every N page turns.
@@ -133,6 +135,7 @@ impl Default for Settings {
             sideways: Sideways::Off,
             third: 0,
             onebit: false,
+            dark: false,
             swap_direction: false,
             full_refresh_every: 6,
             brightness: 0,
@@ -240,6 +243,7 @@ impl Persisted {
         let _ = writeln!(out, "sideways={}", match s.sideways { Sideways::Off => "off", Sideways::Left => "left", Sideways::Right => "right" });
         let _ = writeln!(out, "third={}", s.third);
         let _ = writeln!(out, "onebit={}", s.onebit as u8);
+        let _ = writeln!(out, "dark={}", s.dark as u8);
         let _ = writeln!(out, "swap_direction={}", s.swap_direction as u8);
         let _ = writeln!(out, "full_refresh_every={}", s.full_refresh_every);
         let _ = writeln!(out, "brightness={}", s.brightness);
@@ -301,6 +305,7 @@ impl Persisted {
                 "sideways" => p.settings.sideways = match v { "left" => Sideways::Left, "right" => Sideways::Right, _ => Sideways::Off },
                 "third" => p.settings.third = num.map(|n| n.min(2) as u8).unwrap_or(0),
                 "onebit" => p.settings.onebit = num == Some(1),
+                "dark" => p.settings.dark = num == Some(1),
                 "swap_direction" => p.settings.swap_direction = num == Some(1),
                 "full_refresh_every" => p.settings.full_refresh_every = num.map(|n| n.clamp(1, 50) as u8).unwrap_or(6),
                 "brightness" => p.settings.brightness = num.map(|n| n.min(100) as u8).unwrap_or(0),
@@ -496,6 +501,8 @@ pub struct FrameKey {
     pub third: u8,
     /// 1-bit rather than gray: the frontends keep frames converted.
     pub onebit: bool,
+    /// Dark mode: the frontends keep frames converted.
+    pub dark: bool,
     /// The frame in effect and the ink weight.
     pub frame: Frame,
     pub ink: Ink,
@@ -580,6 +587,7 @@ enum SettingId {
     View,
     Mode,
     Rendering,
+    Dark,
     Direction,
     FullRefresh,
     FrontLight,
@@ -590,11 +598,12 @@ enum SettingId {
     GrayTest,
 }
 
-const SETTINGS_ALL: [(SettingId, &str); 12] = [
+const SETTINGS_ALL: [(SettingId, &str); 13] = [
     (SettingId::Sideways, "Sideways"),
     (SettingId::View, "View"),
     (SettingId::Mode, "Mode"),
     (SettingId::Rendering, "Text rendering"),
+    (SettingId::Dark, "Dark mode"),
     (SettingId::Direction, "Page buttons"),
     (SettingId::FullRefresh, "Clear ghosting"),
     (SettingId::FrontLight, "Front light"),
@@ -975,6 +984,7 @@ impl App {
             sideways: self.sideways(),
             third: s.third,
             onebit: s.onebit,
+            dark: s.dark,
             frame: self.frame(),
             ink: s.ink,
             header_progress: s.header_progress,
@@ -1579,6 +1589,7 @@ impl App {
                 s.third = 0;
             }
             SettingId::Rendering => s.onebit = !s.onebit,
+            SettingId::Dark => s.dark = !s.dark,
             SettingId::Direction => s.swap_direction = !s.swap_direction,
             SettingId::FullRefresh => s.full_refresh_every = match s.full_refresh_every { 1 => 3, 3 => 6, 6 => 12, _ => 1 },
             SettingId::FrontLight => s.brightness = (s.brightness / 10 * 10 + 10) % 110,
@@ -1795,6 +1806,7 @@ impl App {
                         SettingId::View => match s.view { View::Full => "full page", _ => "half page" },
                         SettingId::Mode => match s.mode { Mode::Mushaf => "mushaf", Mode::Reflow => "reflow" },
                         SettingId::Rendering => if s.onebit { "Black & white" } else { "Smooth grayscale" },
+                        SettingId::Dark => if s.dark { "on" } else { "off" },
                         SettingId::Direction => if s.swap_direction { "swapped" } else { "normal" },
                         SettingId::FullRefresh => &every,
                         SettingId::FrontLight => &bright,
@@ -2417,6 +2429,7 @@ mod tests {
         p.page = 377;
         p.bookmarks = alloc::vec![3, 50, 604];
         p.settings.onebit = true;
+        p.settings.dark = true;
         p.settings.view = View::TopHalf;
         p.settings.swap_direction = true;
         p.settings.warmth = 75;

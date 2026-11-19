@@ -242,7 +242,8 @@ impl Sim {
         // Ink setting (normal / dark / bold), as `output::finish` does on the
         // device (Bold's thicker glyphs came from the cache).
         let ink = self.app.state.settings.ink;
-        let curve = self.curve.with_ink(ink);
+        let dark = self.app.state.settings.dark;
+        let curve = self.curve.with_ink(ink).with_dark(dark);
         self.last_base = None;
         let lum = if self.app.raw_tones() {
             // The gray test is drawn in exact tones, as the X4 shows it.
@@ -254,7 +255,7 @@ impl Sim {
         } else {
             // Go through the real panel buffers so the preview shows exactly
             // what the device would receive.
-            let planes = planes_by(&self.canvas, &self.x4_curve.with_ink(ink), &self.bands, &self.levels, self.method);
+            let planes = planes_by(&self.canvas, &self.x4_curve.with_ink(ink).with_dark(dark), &self.bands, &self.levels, self.method);
             let base = planes.base_lum();
             if self.preview == Preview::X4Base {
                 base
@@ -505,7 +506,7 @@ fn main() -> Result<()> {
         curve: ToneCurve::default(),
         threshold: 110,
         preview: cli.preview,
-        x4_curve: ToneCurve { gamma: cli.x4_gamma, contrast: cli.x4_contrast },
+        x4_curve: ToneCurve { gamma: cli.x4_gamma, contrast: cli.x4_contrast, dark: false },
         bands: ToneBands::from_gray_start(cli.gray_start),
         method: if cli.x4_bands { ToneMethod::Bands } else { ToneMethod::Diffuse },
         levels: GrayLevels::from_percent(cli.gray_light, cli.gray_dark),
@@ -654,7 +655,7 @@ fn main() -> Result<()> {
             let _ = to_gray(&sim.canvas, &sim.curve, 16);
             let t_out = t.elapsed().as_secs_f64() * 1e3;
             let t = Instant::now();
-            let planes = planes_by(&sim.canvas, &sim.x4_curve, &sim.bands, &sim.levels, sim.method);
+            let planes = planes_by(&sim.canvas, &sim.x4_curve.with_dark(sim.app.state.settings.dark), &sim.bands, &sim.levels, sim.method);
             let t_planes = t.elapsed().as_secs_f64() * 1e3;
             let tones = planes.tones();
             let mut hist = [0usize; 4];
