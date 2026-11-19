@@ -9,7 +9,7 @@
 #   RAHL_BUILD, RAHL_VERSION, RAHL_COMMIT   the build identity the binaries were compiled with
 #   OTA_SIGNING_KEY    Ed25519 seed (64 hex digits) the devices' release key comes from
 #   OTA_RELEASE_TOKEN  the server's RELEASE_TOKEN
-#   OTA_SERVER         default https://midad-ota-production.up.railway.app
+#   OTA_SERVER         default https://rahl-ota-production.up.railway.app
 #   OTA_CHANNEL        default stable
 #
 # Each file is uploaded first and its manifest published second, so a
@@ -21,7 +21,7 @@
 set -eu
 
 dir=${1:?usage: publish_release.sh DIR}
-server=${OTA_SERVER:-https://midad-ota-production.up.railway.app}
+server=${OTA_SERVER:-https://rahl-ota-production.up.railway.app}
 channel=${OTA_CHANNEL:-stable}
 : "${RAHL_BUILD:?}" "${RAHL_VERSION:?}" "${RAHL_COMMIT:?}" "${OTA_SIGNING_KEY:?}" "${OTA_RELEASE_TOKEN:?}"
 
