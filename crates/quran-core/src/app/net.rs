@@ -142,7 +142,7 @@ impl WifiConfig {
     /// `password_hex=` for values a plain line cannot carry (leading or
     /// trailing spaces, control characters).
     pub fn to_text(&self) -> String {
-        let mut out = String::from("# Wi-Fi network for time sync and updates (Midad).\n");
+        let mut out = String::from("# Wi-Fi network for time sync and updates (Rahl).\n");
         for (key, v) in [("ssid", &self.ssid), ("password", &self.password)] {
             if plain(v) {
                 let _ = writeln!(out, "{key}={v}");

@@ -1,15 +1,15 @@
 [package]
-name = "midad-ota"
+name = "rahl-ota"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Signed update manifests for Midad firmware: format, Ed25519 verification, build identity (no_std + alloc), and the release signing tool"
+description = "Signed update manifests for Rahl firmware: format, Ed25519 verification, build identity (no_std + alloc), and the release signing tool"
 
 [features]
 default = []
 std = []
-# The `midad-release` tool CI uses to sign manifests.
+# The `rahl-release` tool CI uses to sign manifests.
 cli = ["std", "dep:clap"]
 
 [dependencies]
@@ -18,6 +18,6 @@ sha2 = { version = "0.10", default-features = false }
 clap = { workspace = true, optional = true }
 
 [[bin]]
-name = "midad-release"
-path = "src/bin/midad-release.rs"
+name = "rahl-release"
+path = "src/bin/rahl-release.rs"
 required-features = ["cli"]

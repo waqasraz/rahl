@@ -1,5 +1,5 @@
 [package]
-name = "midad-net"
+name = "rahl-net"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,7 +7,7 @@ publish.workspace = true
 description = "Networking for the Linux frontends (Kobo, simulator): HTTPS on a pure-Rust TLS stack, SNTP, and the update server's API"
 
 [dependencies]
-midad-ota = { workspace = true, features = ["std"] }
+rahl-ota = { workspace = true, features = ["std"] }
 # Pure Rust end to end (no C compiler for the Kobo's ARMv7 target): rustls
 # with the RustCrypto provider, Mozilla's roots.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }

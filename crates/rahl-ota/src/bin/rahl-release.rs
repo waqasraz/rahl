@@ -1,12 +1,12 @@
-//! `midad-release`: make and check signed update manifests.
+//! `rahl-release`: make and check signed update manifests.
 //!
 //! ```text
-//! midad-release keygen --out out/keys/ota-signing.key     new release key (hex seed, mode 600)
-//! midad-release pubkey --key-env OTA_SIGNING_KEY          public key of a seed
-//! midad-release manifest --device x4pro --build 123 --version 0.2.123 --commit abc1234 \
+//! rahl-release keygen --out out/keys/ota-signing.key     new release key (hex seed, mode 600)
+//! rahl-release pubkey --key-env OTA_SIGNING_KEY          public key of a seed
+//! rahl-release manifest --device x4pro --build 123 --version 0.2.123 --commit abc1234 \
 //!     --file firmware/.pio/build/x4pro/firmware.bin --pack-min 2 --pack-max 3 \
 //!     --key-env OTA_SIGNING_KEY --out out/release/x4pro.manifest
-//! midad-release verify --manifest out/release/x4pro.manifest --file firmware.bin
+//! rahl-release verify --manifest out/release/x4pro.manifest --file firmware.bin
 //! ```
 //!
 //! CI runs `manifest` for every device after the tests pass on main and
@@ -19,10 +19,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use midad_ota::{hex, parse_hex, public_key, sha256, sign, verify, Manifest, CHANNEL_STABLE};
+use rahl_ota::{hex, parse_hex, public_key, sha256, sign, verify, Manifest, CHANNEL_STABLE};
 
 #[derive(Parser)]
-#[command(about = "Make and check signed Midad update manifests")]
+#[command(about = "Make and check signed Rahl update manifests")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -148,7 +148,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some(n) => n,
                 None => file.file_name().and_then(|n| n.to_str()).ok_or("the file needs a name")?.to_string(),
             };
-            if !midad_ota::is_safe_name(&name) || !midad_ota::is_safe_id(&device) || !midad_ota::is_safe_id(&channel) {
+            if !rahl_ota::is_safe_name(&name) || !rahl_ota::is_safe_id(&device) || !rahl_ota::is_safe_id(&channel) {
                 return Err("device, channel and file name must be plain ids".into());
             }
             let m = Manifest {
@@ -178,7 +178,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let bytes = fs::read(&manifest).map_err(|e| format!("{}: {e}", manifest.display()))?;
             let keys: Vec<[u8; 32]> = match key {
                 Some(k) => vec![parse_hex::<32>(k.trim()).ok_or("the key must be 64 hex digits")?],
-                None => midad_ota::keys::RELEASE.to_vec(),
+                None => rahl_ota::keys::RELEASE.to_vec(),
             };
             let m = verify(&bytes, &keys).map_err(|e| e.to_string())?;
             if let Some(f) = file {
@@ -197,7 +197,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("midad-release: {e}");
+            eprintln!("rahl-release: {e}");
             ExitCode::FAILURE
         }
     }

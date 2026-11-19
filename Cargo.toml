@@ -7,8 +7,8 @@ members = [
     "crates/quran-sim",
     "crates/quran-kobo",
     "crates/quran-x4",
-    "crates/midad-ota",
-    "crates/midad-net",
+    "crates/rahl-ota",
+    "crates/rahl-net",
 ]
 # firmware/ is a PlatformIO project (C++ glue around the quran-x4 library);
 # server/ is the update server, deployed on its own (see server/README.md).
@@ -23,8 +23,8 @@ publish = false
 [workspace.dependencies]
 quran-pack = { path = "crates/quran-pack" }
 quran-core = { path = "crates/quran-core" }
-midad-ota = { path = "crates/midad-ota" }
-midad-net = { path = "crates/midad-net" }
+rahl-ota = { path = "crates/rahl-ota" }
+rahl-net = { path = "crates/rahl-net" }
 ttf-parser = { version = "0.25", default-features = false }
 rustybuzz = "0.20"
 ab_glyph_rasterizer = { version = "0.1", default-features = false }

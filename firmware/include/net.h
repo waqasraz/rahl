@@ -11,7 +11,7 @@ bool on();
 void off();
 bool isJoined();
 
-// Networks in range as "rssi\tsecure\tssid\n" lines (midad_reply_networks'
+// Networks in range as "rssi\tsecure\tssid\n" lines (rahl_reply_networks'
 // format). Returns how many, or -1 when the scan failed.
 int scan(char* out, size_t cap);
 
@@ -23,7 +23,7 @@ bool join(const char* ssid, const char* pass, char* why, size_t whyCap);
 // time), or 0 when none answered within `timeoutMs`.
 int64_t sntpTime(uint32_t timeoutMs);
 
-// The update server's base URL, e.g. "https://midad-ota-production.up.railway.app".
+// The update server's base URL, e.g. "https://rahl-ota-production.up.railway.app".
 void setServer(const char* base);
 
 // While set, joining, NTP and every transfer give up as soon as `cancel`

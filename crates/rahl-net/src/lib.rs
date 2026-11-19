@@ -5,7 +5,7 @@
 //! - [`http`]: a small HTTPS client on a pure-Rust TLS stack;
 //! - this module: the update server's API — the time and the time zone
 //!   the server guesses from the device's address, and signed release
-//!   manifests and files (see `midad-ota`).
+//!   manifests and files (see `rahl-ota`).
 //!
 //! Everything blocks with timeouts; callers show a "working" screen first.
 
@@ -14,17 +14,17 @@ pub mod sntp;
 
 use std::time::Duration;
 
-use midad_ota::{Hasher, Manifest};
+use rahl_ota::{Hasher, Manifest};
 
 pub use http::Client;
 
 /// The update server CI publishes to.
-pub const DEFAULT_SERVER: &str = "https://midad-ota-production.up.railway.app";
+pub const DEFAULT_SERVER: &str = "https://rahl-ota-production.up.railway.app";
 
 #[derive(Debug)]
 pub enum Error {
     Http(http::Error),
-    Manifest(midad_ota::Error),
+    Manifest(rahl_ota::Error),
     /// The download's size or SHA-256 differs from the manifest's.
     Corrupt,
     /// No server or NTP answered.
@@ -108,10 +108,10 @@ pub fn sync_time(c: &Client, want_zone: bool) -> Result<(i64, TimeSource, Option
 /// release keys (`extra_keys` adds test keys). `current` is reported to
 /// the server's check-in log.
 pub fn latest(c: &Client, device: &str, channel: &str, current: u32, extra_keys: &[[u8; 32]]) -> Result<Manifest, Error> {
-    let (_, body) = c.get(&format!("/v1/manifest/{device}/{channel}?build={current}"), midad_ota::MAX_LEN)?;
-    let mut keys = midad_ota::keys::RELEASE.to_vec();
+    let (_, body) = c.get(&format!("/v1/manifest/{device}/{channel}?build={current}"), rahl_ota::MAX_LEN)?;
+    let mut keys = rahl_ota::keys::RELEASE.to_vec();
     keys.extend_from_slice(extra_keys);
-    midad_ota::verify(&body, &keys).map_err(Error::Manifest)
+    rahl_ota::verify(&body, &keys).map_err(Error::Manifest)
 }
 
 /// Download `m`'s file into `sink`, checking its size and SHA-256 before

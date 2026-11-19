@@ -32,7 +32,7 @@ use crate::storage::{self, PublishError, Published, Storage, Stored};
 use crate::{clock, page};
 
 /// Largest manifest accepted, in bytes.
-/// The devices refuse a manifest over 4 KiB (`midad_ota::MAX_LEN`); so
+/// The devices refuse a manifest over 4 KiB (`rahl_ota::MAX_LEN`); so
 /// does the server, so nothing publishes that no device would accept.
 const MAX_MANIFEST_SIZE: usize = 4 * 1024;
 /// Check-ins shown on the status page.

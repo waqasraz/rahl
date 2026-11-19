@@ -19,7 +19,7 @@ bool gRtcTried = false;
 bool rtcReady() {
   if (!gRtcTried) {
     gRtcTried = true;
-    if (!gRtc.begin()) midad_logf("rtc: not found");
+    if (!gRtc.begin()) rahl_logf("rtc: not found");
   }
   return gRtc.present();
 }
@@ -83,7 +83,7 @@ bool set(int64_t utc) {
   dt.second = static_cast<uint8_t>(tm.tm_sec);
   dt.weekday = static_cast<uint8_t>(tm.tm_wday);
   const bool ok = gRtc.set(dt);
-  midad_logf("rtc: set to %lld (%s)", static_cast<long long>(utc), ok ? "ok" : "failed");
+  rahl_logf("rtc: set to %lld (%s)", static_cast<long long>(utc), ok ? "ok" : "failed");
   return ok;
 }
 
