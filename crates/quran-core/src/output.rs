@@ -116,12 +116,7 @@ pub fn map_lut(canvas: &Canvas, lut: &[u8; 256]) -> Vec<u8> {
 pub fn finish_lut(base: &ToneCurve, ink: Ink, onebit: bool, threshold: u8) -> [u8; 256] {
     let curve = base.with_ink(ink);
     if onebit {
-        let ink = curve.lut();
-        let mut lut = [0u8; 256];
-        for (v, &i) in lut.iter_mut().zip(ink.iter()) {
-            *v = if i >= threshold { 0 } else { 255 };
-        }
-        lut
+        onebit_lut(&curve, threshold)
     } else {
         gray_lut(&curve, 16)
     }
@@ -157,8 +152,20 @@ impl FinishLut {
 /// 1-bit threshold path (no dithering on text). `threshold` is the minimum
 /// ink amount (after the tone curve) that becomes black; 0..=255.
 pub fn to_1bit(canvas: &Canvas, curve: &ToneCurve, threshold: u8) -> Vec<u8> {
-    let lut = curve.lut();
-    canvas.data.iter().map(|&c| if lut[c as usize] >= threshold { 0 } else { 255 }).collect()
+    map_lut(canvas, &onebit_lut(curve, threshold))
+}
+
+/// Coverage → black or white: ink from `threshold` up is a stroke. Dark
+/// mode thresholds the light ink and then swaps black and white, so a
+/// stroke keeps the same pixels on either page.
+fn onebit_lut(curve: &ToneCurve, threshold: u8) -> [u8; 256] {
+    let ink = curve.with_dark(false).lut();
+    let (stroke, paper) = if curve.dark { (255, 0) } else { (0, 255) };
+    let mut lut = [0u8; 256];
+    for (v, &i) in lut.iter_mut().zip(ink.iter()) {
+        *v = if i >= threshold { stroke } else { paper };
+    }
+    lut
 }
 
 /// Pack a luminance buffer (0/255 per pixel) into 1 bpp rows, MSB first,
@@ -866,6 +873,14 @@ mod tests {
         assert_eq!(finish(&canvas, &dark, Ink::Normal, false, 0)[..2], [0, 0]);
         assert_eq!(finish(&canvas, &dark, Ink::Normal, false, 0)[9], 255);
         assert_eq!(finish(&canvas, &dark, Ink::Normal, true, 128)[9], 255);
+        // In 1-bit the same pixels are strokes on either page.
+        for threshold in [1, 110, 128, 200] {
+            let (d, l) = (finish_lut(&dark, Ink::Normal, true, threshold), finish_lut(&ToneCurve::default(), Ink::Normal, true, threshold));
+            assert!((0..256).all(|c| d[c] == 255 - l[c]), "threshold {threshold}");
+            let all: Canvas = Canvas { data: (0..=255).collect(), ..Canvas::new(256, 1) };
+            let (d, l) = (to_1bit(&all, &dark, threshold), to_1bit(&all, &ToneCurve::default(), threshold));
+            assert!(d.iter().zip(&l).all(|(a, b)| *a == 255 - b), "to_1bit, threshold {threshold}");
+        }
         for method in [ToneMethod::Bands, ToneMethod::Diffuse] {
             let tones = planes_by(&canvas, &dark, &ToneBands::default(), &GrayLevels::default(), method).tones();
             assert_eq!((tones[0], tones[9]), (3, 0), "{method:?}");
