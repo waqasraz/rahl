@@ -950,17 +950,22 @@ impl Hifz {
                 e.note_weak(&words);
             }
             let last = olds.iter().filter_map(|o| o.last).min();
-            if reached >= p.to && olds.iter().all(|o| o.stage.reviewed()) {
+            let weakest = olds.iter().min_by_key(|o| o.level).expect("a part has a record over it");
+            if reached >= p.to && olds.iter().all(|o| o.stage == Stage::Memorized) {
                 // Memorized in full: as the weakest of its records.
-                let w = olds.iter().min_by_key(|o| o.level).expect("a part has a record over it");
-                e.stage = w.stage;
+                e.stage = Stage::Memorized;
                 e.learned = p.to;
-                e.level = w.level;
+                e.level = weakest.level;
                 e.last = last;
-                e.stamped = w.stamped;
+                e.stamped = weakest.stamped;
             } else if reached >= p.to {
+                // Learned in full, but some of it only ready: ready, at the
+                // level of its weakest record when all of it was reviewed.
                 e.stage = Stage::Ready;
                 e.learned = p.to;
+                if olds.iter().all(|o| o.stage.reviewed()) {
+                    e.level = weakest.level;
+                }
                 e.last = last;
             } else if reached >= p.from {
                 e.stage = Stage::Learning;
@@ -2120,6 +2125,12 @@ mod tests {
         let mut h = read("hifz_part=114,1,3,memorized,3,5,20390,-,\nhifz_part=114,4,6,learning,5,0,-,-,\n");
         assert!(h.fit(&c));
         assert_eq!((h.entry_of(&p).stage, h.entry_of(&p).learned), (Stage::Learning, 5));
+        // Memorized in part, ready in part: ready, at the weaker level,
+        // with no stamp from the memorized half.
+        let mut h = read("hifz_part=114,1,3,memorized,3,2,20390,20380,\nhifz_part=114,4,6,ready,6,4,20385,-,\n");
+        assert!(h.fit(&c));
+        let e = h.entry_of(&p);
+        assert_eq!((e.stage, e.learned, e.level, e.last, e.stamped), (Stage::Ready, 6, 2, Some(20385), None));
     }
 
     /// The first build's state lines still read.

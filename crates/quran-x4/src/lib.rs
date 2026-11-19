@@ -635,7 +635,8 @@ impl Reader {
             fonts_tried: Vec::new(),
             slice_ms: SLICE_MS,
             cards,
-            dirty: refit,
+            // Unreadable state stays dirty: each save tries the card again.
+            dirty: refit || state_unreadable,
             state_unreadable,
             device: String::from(rahl_ota::DEVICE_X4PRO),
             pack_version,
