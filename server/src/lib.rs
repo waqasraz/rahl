@@ -1,4 +1,4 @@
-//! Midād OTA server.
+//! Raḥl OTA server.
 //!
 //! Devices download a small signed text manifest for their device and
 //! channel, then the firmware file it names. CI uploads release files and

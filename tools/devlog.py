@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Summarise a reader's log (X4: midad/midad.log on the card; Kobo:
-.adds/midad/midad.log), written with or without the developer log
-(devlog=1 in midad.cfg; docs/x4.md and docs/kobo.md, "Developer log").
+"""Summarise a reader's log (X4: rahl/rahl.log on the card; Kobo:
+.adds/rahl/rahl.log), written with or without the developer log
+(devlog=1 in rahl.cfg; docs/x4.md and docs/kobo.md, "Developer log").
 
-    python3 tools/devlog.py [midad.1.log] midad.log   (oldest first)
-    python3 tools/devlog.py midad.log --slowest 10 --context 5
+    python3 tools/devlog.py [rahl.1.log] rahl.log   (oldest first)
+    python3 tools/devlog.py rahl.log --slowest 10 --context 5
 
 Sections: boots and crashes, wake-to-page times, page-turn latencies (median,
 90th percentile, the slowest with the lines before them), stalls and slow
@@ -23,12 +23,12 @@ import sys
 LINE = re.compile(r"^(?:(\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}) )?\[?\s*(\d+\.\d{3})\]? (.*)$")
 
 PATTERNS = {
-    "boot_x4": re.compile(r"^midad (\S+) \(build (\d+)\) on (.*?), (\S+), wake: (.*?)(?:, heap|$)"),
-    "boot_kobo": re.compile(r"^midad start, base"),
-    "kobo_version": re.compile(r"^midad (\S+) build (\d+)"),
+    "boot_x4": re.compile(r"^rahl (\S+) \(build (\d+)\) on (.*?), (\S+), wake: (.*?)(?:, heap|$)"),
+    "boot_kobo": re.compile(r"^rahl start, base"),
+    "kobo_version": re.compile(r"^rahl (\S+) build (\d+)"),
     "crash": re.compile(r"^crash(?: dump| backtrace)?: (.*)"),
     "watchdog": re.compile(r"^watchdog: main thread (.*)"),
-    "rust_panic": re.compile(r"^panicked at|^MIDAD STOPPED|^fatal: "),
+    "rust_panic": re.compile(r"^panicked at|^RAHL STOPPED|^fatal: "),
     "timeline": re.compile(r"^boot timeline \(ms since the app started\): (.*)"),
     "first_frame": re.compile(r"^page (\d+) first frame ([\d.]+) ms"),
     "wake_frame": re.compile(r"^wake frame: page up in (\d+) ms"),
@@ -98,7 +98,7 @@ def section(title):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("logs", nargs="+", help="midad.log (oldest first when several: midad.1.log midad.log)")
+    ap.add_argument("logs", nargs="+", help="rahl.log (oldest first when several: rahl.1.log rahl.log)")
     ap.add_argument("--slowest", type=int, default=5, help="how many slow turns to show (default 5)")
     ap.add_argument("--context", type=int, default=3, help="lines before each slow turn (default 3)")
     args = ap.parse_args()

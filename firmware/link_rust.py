@@ -7,7 +7,7 @@
 # which the Xtensa toolchain's Windows build needs for its build scripts).
 # ESP32-C3 (RISC-V) builds with stock stable Rust.
 #
-# Set MIDAD_RUST=skip to link whatever library is already in target/.
+# Set RAHL_RUST=skip to link whatever library is already in target/.
 import os
 import shutil
 import subprocess
@@ -72,7 +72,7 @@ def build():
     run(cmd, repo)
 
 
-if os.environ.get("MIDAD_RUST", "") != "skip":
+if os.environ.get("RAHL_RUST", "") != "skip":
     build()
 if not os.path.exists(lib_path):
     sys.exit("link_rust.py: %s missing" % lib_path)

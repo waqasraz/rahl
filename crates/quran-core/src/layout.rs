@@ -124,7 +124,7 @@ impl LayoutConfig {
             header_h: 30,
             footer_h: 24,
             // Xteink X4 Pro bezel, measured by the FreeInk SDK (9/7/3/7) plus
-            // one pixel of slack; `inset_*` in midad.cfg overrides these.
+            // one pixel of slack; `inset_*` in rahl.cfg overrides these.
             inset_top: 10,
             inset_right: 8,
             inset_bottom: 4,

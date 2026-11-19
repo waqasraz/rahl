@@ -3,22 +3,22 @@
 //! The firmware owns the radio, the RTC and the flash; the library owns the
 //! screens and every decision. The loop on the C side is:
 //!
-//! 1. before handling input or rendering, `midad_set_time` (0 when the RTC
-//!    holds no valid time) and `midad_set_battery`;
-//! 2. after `midad_event` and the redraw, `midad_take_request`: when it is
+//! 1. before handling input or rendering, `rahl_set_time` (0 when the RTC
+//!    holds no valid time) and `rahl_set_battery`;
+//! 2. after `rahl_event` and the redraw, `rahl_take_request`: when it is
 //!    not `REQ_NONE`, the "working" screen is already showing; do the work
-//!    (Wi-Fi up, joined to `midad_wifi_target`) and answer with one of the
-//!    `midad_reply_*` calls, redrawing on `RESULT_REDRAW`; repeat until no
+//!    (Wi-Fi up, joined to `rahl_wifi_target`) and answer with one of the
+//!    `rahl_reply_*` calls, redrawing on `RESULT_REDRAW`; repeat until no
 //!    request is left, then switch Wi-Fi off;
-//! 3. to install: `midad_update_file` names the file to fetch, every chunk
-//!    goes to the OTA partition and to `midad_hash_update`, and only when
-//!    `midad_hash_ok` says the bytes are the signed release does the boot
+//! 3. to install: `rahl_update_file` names the file to fetch, every chunk
+//!    goes to the OTA partition and to `rahl_hash_update`, and only when
+//!    `rahl_hash_ok` says the bytes are the signed release does the boot
 //!    slot change.
 //!
 //! The sleep clock is redrawn once a minute by a wake from deep sleep that
-//! never opens the reader or the card: `midad_clock_blob` packs what the
+//! never opens the reader or the card: `rahl_clock_blob` packs what the
 //! face depends on (zone rule, format, Hijri correction, insets) for RTC
-//! memory, and `midad_clock_face` / `midad_clock_minute` draw from it.
+//! memory, and `rahl_clock_face` / `rahl_clock_minute` draw from it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -74,20 +74,20 @@ impl Reader {
 /// The current time in Unix seconds, or 0 when the clock was never set.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_set_time(r: *mut Reader, utc: i64) {
+pub unsafe extern "C" fn rahl_set_time(r: *mut Reader, utc: i64) {
     if let Some(r) = r.as_mut() {
-        r.app.now = (utc >= midad_ota::TIME_FLOOR - 86_400).then_some(utc);
+        r.app.now = (utc >= rahl_ota::TIME_FLOOR - 86_400).then_some(utc);
     }
 }
 
 /// Battery charge 0..=100, or -1 when unknown.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_set_battery(r: *mut Reader, pct: i32) {
+pub unsafe extern "C" fn rahl_set_battery(r: *mut Reader, pct: i32) {
     if let Some(r) = r.as_mut() {
         r.app.battery = (0..=100).contains(&pct).then_some(pct as u8);
     }
@@ -96,11 +96,11 @@ pub unsafe extern "C" fn midad_set_battery(r: *mut Reader, pct: i32) {
 /// The device id updates are fetched for ("x4pro", "x4c").
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `id` NUL-terminated.
+/// `r` must come from `rahl_open`; `id` NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn midad_set_device(r: *mut Reader, id: *const c_char) {
+pub unsafe extern "C" fn rahl_set_device(r: *mut Reader, id: *const c_char) {
     if let (Some(r), Some(id)) = (r.as_mut(), cstr(id)) {
-        if midad_ota::is_safe_id(id) {
+        if rahl_ota::is_safe_id(id) {
             r.device = String::from(id);
         }
     }
@@ -109,9 +109,9 @@ pub unsafe extern "C" fn midad_set_device(r: *mut Reader, id: *const c_char) {
 /// The next piece of work (`REQ_*`), taken off the app.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_take_request(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_take_request(r: *mut Reader) -> i32 {
     let Some(r) = r.as_mut() else { return REQ_NONE };
     match r.app.take_request() {
         None => REQ_NONE,
@@ -127,9 +127,9 @@ pub unsafe extern "C" fn midad_take_request(r: *mut Reader) -> i32 {
 /// Returns 1 and fills both buffers, or 0 when none is set.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; buffers hold `*_cap` bytes.
+/// `r` must come from `rahl_open`; buffers hold `*_cap` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn midad_wifi_target(r: *mut Reader, ssid: *mut u8, ssid_cap: usize, pass: *mut u8, pass_cap: usize) -> i32 {
+pub unsafe extern "C" fn rahl_wifi_target(r: *mut Reader, ssid: *mut u8, ssid_cap: usize, pass: *mut u8, pass_cap: usize) -> i32 {
     let Some(r) = r.as_ref() else { return 0 };
     let w = r.app.join_target();
     if !w.is_set() {
@@ -145,9 +145,9 @@ pub unsafe extern "C" fn midad_wifi_target(r: *mut Reader, ssid: *mut u8, ssid_c
 /// stamps its developer log with local time.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `out` holds `cap` bytes (or is null).
+/// `r` must come from `rahl_open`; `out` holds `cap` bytes (or is null).
 #[no_mangle]
-pub unsafe extern "C" fn midad_zone_posix(r: *mut Reader, out: *mut u8, cap: usize) -> i32 {
+pub unsafe extern "C" fn rahl_zone_posix(r: *mut Reader, out: *mut u8, cap: usize) -> i32 {
     let posix = r.as_ref().map(|r| r.app.state.time.posix.as_str()).unwrap_or("");
     put_str(posix, out, cap);
     (!posix.is_empty()) as i32
@@ -156,18 +156,18 @@ pub unsafe extern "C" fn midad_zone_posix(r: *mut Reader, out: *mut u8, cap: usi
 /// 1 when the time zone comes from the update server's guess.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_zone_auto(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_zone_auto(r: *mut Reader) -> i32 {
     r.as_ref().map(|r| (r.app.state.time.zone == ZONE_AUTO) as i32).unwrap_or(0)
 }
 
 /// 1 when the daily upkeep (clock, update check) is due.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_upkeep_due(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_upkeep_due(r: *mut Reader) -> i32 {
     let Some(r) = r.as_ref() else { return 0 };
     match r.app.now {
         Some(now) => r.app.upkeep_due(now) as i32,
@@ -179,9 +179,9 @@ pub unsafe extern "C" fn midad_upkeep_due(r: *mut Reader) -> i32 {
 /// 0 when there is none (no network set up, or the clock is not set).
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_upkeep_at(r: *mut Reader) -> i64 {
+pub unsafe extern "C" fn rahl_upkeep_at(r: *mut Reader) -> i64 {
     let Some(r) = r.as_ref() else { return 0 };
     match r.app.now {
         Some(now) => r.app.upkeep_at(now).map(|t| t.max(1)).unwrap_or(0),
@@ -190,12 +190,12 @@ pub unsafe extern "C" fn midad_upkeep_at(r: *mut Reader) -> i64 {
 }
 
 /// Queue the daily upkeep (no screen changes); serve it like any request.
-/// The try is remembered (`midad_save` writes it, whatever the outcome).
+/// The try is remembered (`rahl_save` writes it, whatever the outcome).
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_start_upkeep(r: *mut Reader) {
+pub unsafe extern "C" fn rahl_start_upkeep(r: *mut Reader) {
     if let Some(r) = r.as_mut() {
         r.app.start_upkeep();
         r.dirty = true;
@@ -205,9 +205,9 @@ pub unsafe extern "C" fn midad_start_upkeep(r: *mut Reader) {
 /// Networks in range: one per line, `rssi<TAB>secure 0/1<TAB>ssid`.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `list` NUL-terminated.
+/// `r` must come from `rahl_open`; `list` NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn midad_reply_networks(r: *mut Reader, list: *const c_char) -> i32 {
+pub unsafe extern "C" fn rahl_reply_networks(r: *mut Reader, list: *const c_char) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let mut text = String::new();
     if !list.is_null() {
@@ -228,9 +228,9 @@ pub unsafe extern "C" fn midad_reply_networks(r: *mut Reader, list: *const c_cha
 /// The network accepted the credentials.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_reply_joined(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_reply_joined(r: *mut Reader) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let a = r.app.reply(Reply::Joined);
     r.answer(a)
@@ -240,9 +240,9 @@ pub unsafe extern "C" fn midad_reply_joined(r: *mut Reader) -> i32 {
 /// (null or empty when there was none).
 ///
 /// # Safety
-/// `r` must come from `midad_open`; strings NUL-terminated or null.
+/// `r` must come from `rahl_open`; strings NUL-terminated or null.
 #[no_mangle]
-pub unsafe extern "C" fn midad_reply_time(r: *mut Reader, utc: i64, tz: *const c_char, posix: *const c_char) -> i32 {
+pub unsafe extern "C" fn rahl_reply_time(r: *mut Reader, utc: i64, tz: *const c_char, posix: *const c_char) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let zone = match (cstr(tz).filter(|s| !s.is_empty()), cstr(posix).filter(|s| !s.is_empty())) {
         (Some(t), Some(p)) if Tz::parse(p).is_some() => Some((String::from(t), String::from(p))),
@@ -255,9 +255,9 @@ pub unsafe extern "C" fn midad_reply_time(r: *mut Reader, utc: i64, tz: *const c
 /// Download progress.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_reply_progress(r: *mut Reader, done: u32, total: u32) -> i32 {
+pub unsafe extern "C" fn rahl_reply_progress(r: *mut Reader, done: u32, total: u32) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let a = r.app.reply(Reply::Progress { done: done as u64, total: total as u64 });
     r.answer(a)
@@ -266,9 +266,9 @@ pub unsafe extern "C" fn midad_reply_progress(r: *mut Reader, done: u32, total: 
 /// The request failed; `why` is shown to the user.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `why` NUL-terminated.
+/// `r` must come from `rahl_open`; `why` NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn midad_reply_failed(r: *mut Reader, why: *const c_char) -> i32 {
+pub unsafe extern "C" fn rahl_reply_failed(r: *mut Reader, why: *const c_char) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let why = cstr(why).unwrap_or("failed");
     log(&alloc::format!("request failed: {why}"));
@@ -281,9 +281,9 @@ pub unsafe extern "C" fn midad_reply_failed(r: *mut Reader, why: *const c_char) 
 /// update check's answer. A manifest that does not verify is a failure.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `text` holds `len` bytes.
+/// `r` must come from `rahl_open`; `text` holds `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn midad_reply_manifest(r: *mut Reader, text: *const u8, len: usize) -> i32 {
+pub unsafe extern "C" fn rahl_reply_manifest(r: *mut Reader, text: *const u8, len: usize) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let bytes = if text.is_null() { &[][..] } else { core::slice::from_raw_parts(text, len) };
     let reply = match take_manifest(r, bytes) {
@@ -299,13 +299,13 @@ pub unsafe extern "C" fn midad_reply_manifest(r: *mut Reader, text: *const u8, l
 /// it. Returns 1 when it is a newer release this device can install, and
 /// the install goes ahead without the app hearing of it; otherwise 0, the
 /// app has been answered (up to date, needs a pack, or why it failed) and
-/// `*result` holds that answer's MIDAD_RESULT_* bits.
+/// `*result` holds that answer's RAHL_RESULT_* bits.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `text` holds `len` bytes; `result` is
+/// `r` must come from `rahl_open`; `text` holds `len` bytes; `result` is
 /// valid or null.
 #[no_mangle]
-pub unsafe extern "C" fn midad_take_manifest(r: *mut Reader, text: *const u8, len: usize, result: *mut i32) -> i32 {
+pub unsafe extern "C" fn rahl_take_manifest(r: *mut Reader, text: *const u8, len: usize, result: *mut i32) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let bytes = if text.is_null() { &[][..] } else { core::slice::from_raw_parts(text, len) };
     let reply = match take_manifest(r, bytes) {
@@ -329,7 +329,7 @@ fn signatures_work() -> bool {
     unsafe {
         if TESTED == 0 {
             let t = millis();
-            TESTED = if midad_ota::self_test() { 1 } else { 2 };
+            TESTED = if rahl_ota::self_test() { 1 } else { 2 };
             log(&alloc::format!("signature self-test: {} in {} ms", if TESTED == 1 { "ok" } else { "FAILED" }, millis().wrapping_sub(t)));
         }
         TESTED == 1
@@ -343,16 +343,16 @@ fn take_manifest(r: &mut Reader, bytes: &[u8]) -> Result<UpdateInfo, String> {
     if !signatures_work() {
         return Err(String::from("This build cannot check update signatures; update it over USB."));
     }
-    let m = midad_ota::verify(bytes, &midad_ota::keys::RELEASE).map_err(|e| {
+    let m = rahl_ota::verify(bytes, &rahl_ota::keys::RELEASE).map_err(|e| {
         log(&alloc::format!("manifest: {e}"));
         alloc::format!("The update server's answer was not valid ({e}).")
     })?;
-    log(&alloc::format!("manifest: {} build {} ({}), running build {}", m.device, m.build, m.version, midad_ota::BUILD));
-    let info = match midad_ota::verdict(&m, &r.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, r.pack_version) {
-        midad_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
-        midad_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
-        midad_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
-        midad_ota::Verdict::Mismatch => return Err(String::from("The server sent a release for another device.")),
+    log(&alloc::format!("manifest: {} build {} ({}), running build {}", m.device, m.build, m.version, rahl_ota::BUILD));
+    let info = match rahl_ota::verdict(&m, &r.device, rahl_ota::CHANNEL_STABLE, rahl_ota::BUILD, r.pack_version) {
+        rahl_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
+        rahl_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
+        rahl_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
+        rahl_ota::Verdict::Mismatch => return Err(String::from("The server sent a release for another device.")),
     };
     if matches!(info, UpdateInfo::Available { .. }) {
         r.manifest = Some(m);
@@ -365,10 +365,10 @@ fn take_manifest(r: &mut Reader, bytes: &[u8]) -> Result<UpdateInfo, String> {
 /// verified newer release is known (check first).
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `path` holds `cap` bytes; each out
+/// `r` must come from `rahl_open`; `path` holds `cap` bytes; each out
 /// pointer is valid or null.
 #[no_mangle]
-pub unsafe extern "C" fn midad_update_file(r: *mut Reader, path: *mut u8, cap: usize, size: *mut u32, build: *mut u32) -> i32 {
+pub unsafe extern "C" fn rahl_update_file(r: *mut Reader, path: *mut u8, cap: usize, size: *mut u32, build: *mut u32) -> i32 {
     let Some(r) = r.as_ref() else { return 0 };
     let Some(m) = r.manifest.as_ref() else { return 0 };
     put_str(&alloc::format!("/v1/files/{}/{}/{}", m.device, m.build, m.file), path, cap);
@@ -384,20 +384,20 @@ pub unsafe extern "C" fn midad_update_file(r: *mut Reader, path: *mut u8, cap: u
 /// Start hashing a download.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_hash_begin(r: *mut Reader) {
+pub unsafe extern "C" fn rahl_hash_begin(r: *mut Reader) {
     if let Some(r) = r.as_mut() {
-        r.hasher = Some((midad_ota::Hasher::new(), 0));
+        r.hasher = Some((rahl_ota::Hasher::new(), 0));
     }
 }
 
 /// Add a chunk of the download.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `data` holds `len` bytes.
+/// `r` must come from `rahl_open`; `data` holds `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn midad_hash_update(r: *mut Reader, data: *const u8, len: usize) {
+pub unsafe extern "C" fn rahl_hash_update(r: *mut Reader, data: *const u8, len: usize) {
     if let (Some(r), false) = (r.as_mut(), data.is_null()) {
         if let Some((h, n)) = r.hasher.as_mut() {
             h.update(core::slice::from_raw_parts(data, len));
@@ -410,9 +410,9 @@ pub unsafe extern "C" fn midad_hash_update(r: *mut Reader, data: *const u8, len:
 /// SHA-256), else 0. Ends the hash.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_hash_ok(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_hash_ok(r: *mut Reader) -> i32 {
     let Some(r) = r.as_mut() else { return 0 };
     let (Some((h, n)), Some(m)) = (r.hasher.take(), r.manifest.as_ref()) else { return 0 };
     let ok = n == m.size && h.finish() == m.sha256;
@@ -427,27 +427,27 @@ pub unsafe extern "C" fn midad_hash_ok(r: *mut Reader) -> i32 {
 /// # Safety
 /// `out` holds `cap` bytes (or is null).
 #[no_mangle]
-pub unsafe extern "C" fn midad_version(out: *mut u8, cap: usize) -> u32 {
-    put_str(midad_ota::VERSION, out, cap);
-    midad_ota::BUILD
+pub unsafe extern "C" fn rahl_version(out: *mut u8, cap: usize) -> u32 {
+    put_str(rahl_ota::VERSION, out, cap);
+    rahl_ota::BUILD
 }
 
 /// Unix time below which the clock counts as never set.
 #[no_mangle]
-pub extern "C" fn midad_time_floor() -> i64 {
-    midad_ota::TIME_FLOOR
+pub extern "C" fn rahl_time_floor() -> i64 {
+    rahl_ota::TIME_FLOOR
 }
 
-/// Render the sleep screen like `midad_render`. Returns the frame kind
+/// Render the sleep screen like `rahl_render`. Returns the frame kind
 /// (0 gray, 1 B/W) plus 4 when it is the clock (the firmware then wakes
 /// each minute to move it on), or -1 when there is nothing to show (no
 /// clock and no hadith cards: leave the page up). The reading progress is
 /// drawn once: nothing on it changes until the reader reads again.
 ///
 /// # Safety
-/// As `midad_render`.
+/// As `rahl_render`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_sleep_screen(r: *mut Reader, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
+pub unsafe extern "C" fn rahl_sleep_screen(r: *mut Reader, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
     let Some(reader) = r.as_mut() else { return -1 };
     if base.is_null() {
         return -1;
@@ -475,7 +475,7 @@ pub unsafe extern "C" fn midad_sleep_screen(r: *mut Reader, base: *mut u8, lsb: 
             return emit(&frame, Rotation::from_code(rotation), base, lsb, msb) | 4;
         }
     }
-    crate::midad_sleep_card(r, base, lsb, msb, rotation)
+    crate::rahl_sleep_card(r, base, lsb, msb, rotation)
 }
 
 fn bw_frame(c: &Canvas) -> Frame {
@@ -522,13 +522,13 @@ fn parse_blob(b: &[u8]) -> Option<Blob> {
 }
 
 /// Pack the clock's settings for RTC memory; returns the length (0 on
-/// failure). The firmware passes the bytes back to `midad_clock_face` and
-/// `midad_clock_minute` on the wakes that redraw the clock.
+/// failure). The firmware passes the bytes back to `rahl_clock_face` and
+/// `rahl_clock_minute` on the wakes that redraw the clock.
 ///
 /// # Safety
-/// `r` must come from `midad_open`; `out` holds `cap` bytes.
+/// `r` must come from `rahl_open`; `out` holds `cap` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn midad_clock_blob(r: *mut Reader, out: *mut u8, cap: usize) -> usize {
+pub unsafe extern "C" fn rahl_clock_blob(r: *mut Reader, out: *mut u8, cap: usize) -> usize {
     let Some(r) = r.as_ref() else { return 0 };
     let p = r.app.clock_prefs();
     let c = r.app.cfg;
@@ -553,12 +553,12 @@ pub unsafe extern "C" fn midad_clock_blob(r: *mut Reader, out: *mut u8, cap: usi
 }
 
 /// Draw the whole clock face from a blob at `utc` (battery -1 = unknown),
-/// like `midad_render`: 0 gray planes, 1 B/W, -1 bad blob.
+/// like `rahl_render`: 0 gray planes, 1 B/W, -1 bad blob.
 ///
 /// # Safety
 /// `blob` holds `len` bytes; buffers hold a full frame for the rotation.
 #[no_mangle]
-pub unsafe extern "C" fn midad_clock_face(blob: *const u8, len: usize, utc: i64, battery: i32, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
+pub unsafe extern "C" fn rahl_clock_face(blob: *const u8, len: usize, utc: i64, battery: i32, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
     if blob.is_null() || base.is_null() {
         return -1;
     }
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn midad_clock_face(blob: *const u8, len: usize, utc: i64,
 /// # Safety
 /// `blob` holds `len` bytes; both buffers hold a full B/W frame.
 #[no_mangle]
-pub unsafe extern "C" fn midad_clock_minute(blob: *const u8, len: usize, utc_old: i64, utc_new: i64, old_base: *mut u8, new_base: *mut u8, rotation: i32) -> i32 {
+pub unsafe extern "C" fn rahl_clock_minute(blob: *const u8, len: usize, utc_old: i64, utc_new: i64, old_base: *mut u8, new_base: *mut u8, rotation: i32) -> i32 {
     if blob.is_null() || old_base.is_null() || new_base.is_null() {
         return -1;
     }
@@ -640,7 +640,7 @@ pub(crate) fn clock_window(l: &Layout, rot: Rotation) -> (u16, u16, u16, u16) {
 /// # Safety
 /// `blob` holds `len` bytes; the four outputs are valid.
 #[no_mangle]
-pub unsafe extern "C" fn midad_clock_window(blob: *const u8, len: usize, rotation: i32, x: *mut u16, y: *mut u16, w: *mut u16, h: *mut u16) -> i32 {
+pub unsafe extern "C" fn rahl_clock_window(blob: *const u8, len: usize, rotation: i32, x: *mut u16, y: *mut u16, w: *mut u16, h: *mut u16) -> i32 {
     if blob.is_null() || x.is_null() || y.is_null() || w.is_null() || h.is_null() {
         return -1;
     }
@@ -663,7 +663,7 @@ pub unsafe extern "C" fn midad_clock_window(blob: *const u8, len: usize, rotatio
 /// # Safety
 /// `blob` holds `len` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn midad_clock_needs_full(blob: *const u8, len: usize, utc_old: i64, utc_new: i64) -> i32 {
+pub unsafe extern "C" fn rahl_clock_needs_full(blob: *const u8, len: usize, utc_old: i64, utc_new: i64) -> i32 {
     if blob.is_null() {
         return -1;
     }
@@ -770,18 +770,18 @@ mod tests {
         let n = stride(800) * 480;
         let (mut old, mut new) = (alloc::vec![0u8; n], alloc::vec![0u8; n]);
         let t = 1_793_402_520; // 2026-10-30, a minute boundary
-        let rc = unsafe { midad_clock_minute(blob.as_ptr(), blob.len(), t, t + 60, old.as_mut_ptr(), new.as_mut_ptr(), 1) };
+        let rc = unsafe { rahl_clock_minute(blob.as_ptr(), blob.len(), t, t + 60, old.as_mut_ptr(), new.as_mut_ptr(), 1) };
         assert_eq!(rc, 0);
         assert_ne!(old, new, "the minute changed");
         let black = |v: &[u8]| v.iter().map(|b| b.count_zeros()).sum::<u32>();
         assert!(black(&old) > 1000 && black(&new) > 1000, "digits are drawn");
         let (mut base, mut lsb, mut msb) = (alloc::vec![0u8; n], alloc::vec![0u8; n], alloc::vec![0u8; n]);
-        let kind = unsafe { midad_clock_face(blob.as_ptr(), blob.len(), t, 77, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) };
+        let kind = unsafe { rahl_clock_face(blob.as_ptr(), blob.len(), t, 77, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) };
         assert_eq!(kind, 0, "the face has gray ornaments");
         // Edmonton (CST6 from 2026-11-01; MST7MDT in this blob): 22:59 → 23:00
         // local turns the hour, 23:00 → 23:01 does not.
         let at = |h: i64, m: i64| 1_793_404_800 + (h + 6) * 3600 + m * 60; // 2026-10-31 local (MDT, UTC-6)
-        let full = |a: i64, b: i64| unsafe { midad_clock_needs_full(blob.as_ptr(), blob.len(), a, b) };
+        let full = |a: i64, b: i64| unsafe { rahl_clock_needs_full(blob.as_ptr(), blob.len(), a, b) };
         assert_eq!(full(at(22, 59), at(23, 0)), 1);
         assert_eq!(full(at(23, 0), at(23, 1)), 0);
         assert_eq!(full(0, at(23, 1)), 1, "unknown starting point");

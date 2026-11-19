@@ -11,7 +11,7 @@ bool on();
 void off();
 bool isJoined();
 
-// Networks in range as "rssi\tsecure\tssid\n" lines (midad_reply_networks'
+// Networks in range as "rssi\tsecure\tssid\n" lines (rahl_reply_networks'
 // format). Returns how many, or -1 when the scan failed.
 int scan(char* out, size_t cap);
 

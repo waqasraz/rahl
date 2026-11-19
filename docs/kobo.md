@@ -1,13 +1,13 @@
 # Kobo kiosk build
 
 The Kobo Mini (N705, firmware 3.19.5761, kernel 2.6.35, i.MX507 Cortex-A8,
-600×800 Pearl panel with 16 gray levels at 200 ppi) runs Midād as a kiosk:
+600×800 Pearl panel with 16 gray levels at 200 ppi) runs Raḥl as a kiosk:
 the device boots straight into the reader, the stock software never starts
 unless the reader fails or is disabled. Nothing is flashed: the device's own
 update mechanism (`.kobo/KoboRoot.tgz`) installs four files over the root
 file system, and the stock boot script is kept alongside for restore.
 
-Crate: `crates/quran-kobo` (binary `midad`). It drives `quran_core::app::App`
+Crate: `crates/quran-kobo` (binary `rahl`). It drives `quran_core::app::App`
 exactly like the simulator and adds the platform: framebuffer + EPDC refresh
 (`fb.rs`), evdev touch and power switch (`input.rs`), suspend, config, log,
 power-supply sysfs and Kobo's hardware-status FIFO (`sys.rs`). The sleep
@@ -34,7 +34,7 @@ Outputs in `out/kobo/`:
 | File | Use |
 |---|---|
 | `KoboRoot.tgz` | update for a device already on firmware 3.19.5761 (350 KB) |
-| `full/` | official 3.19.5761 update with Midād folded in, plus its `manifest.md5sum` and `upgrade/` kernel folder: for a device on any older firmware, e.g. fresh from a factory reset (which puts the Mini back on 2.1.2) |
+| `full/` | official 3.19.5761 update with Raḥl folded in, plus its `manifest.md5sum` and `upgrade/` kernel folder: for a device on any older firmware, e.g. fresh from a factory reset (which puts the Mini back on 2.1.2) |
 | `restore-KoboRoot.tgz` | stock boot script only (back to the stock reader) |
 
 `.cargo/config.toml` sets `rust-lld`, static musl and `target-cpu=cortex-a8`.
@@ -52,15 +52,15 @@ mirror's English texts arrive without their final full stop and closing
 quote and without the space after the narrator's name; the build puts
 them back (`repair_english`), so a card that ends mid-sentence means a
 `hadith.bin` from before 2026-10-25: copy `out/pack/hadith.bin` to
-`.adds/midad/quran/` again.
+`.adds/rahl/quran/` again.
 
 ## Install
 
 With the device mounted as a USB drive (volume `KOBOeReader`):
 
-1. Copy the pack: `out/pack/*` → `.adds/midad/quran/` (about 150 MB with the
+1. Copy the pack: `out/pack/*` → `.adds/rahl/quran/` (about 150 MB with the
    hadith cards; the 1421H pack was about 240 MB).
-2. Copy `deploy/kobo/midad.cfg` → `.adds/midad/midad.cfg` (all defaults
+2. Copy `deploy/kobo/rahl.cfg` → `.adds/rahl/rahl.cfg` (all defaults
    commented; keys documented inside).
 3. Device already on 3.19.5761: copy `out/kobo/KoboRoot.tgz` → `.kobo/KoboRoot.tgz`.
    Any older firmware: copy everything inside `out/kobo/full/` into `.kobo/`
@@ -70,12 +70,12 @@ With the device mounted as a USB drive (volume `KOBOeReader`):
    and the device comes up in the reader. The first screen may take a moment
    while fonts load.
 
-What the Midād part of the tarball contains:
+What the Raḥl part of the tarball contains:
 
 | Path on device | Purpose |
 |---|---|
-| `/usr/local/midad/midad` | the reader |
-| `/usr/local/midad/start.sh` | launcher: kills the boot animation, runs the reader, restarts it after a USB session, falls back to the stock reader otherwise |
+| `/usr/local/rahl/rahl` | the reader |
+| `/usr/local/rahl/start.sh` | launcher: kills the boot animation, runs the reader, restarts it after a USB session, falls back to the stock reader otherwise |
 | `/etc/init.d/rcS` | stock boot script with one line changed: it starts `start.sh` instead of `nickel` |
 | `/etc/init.d/rcS.stock` | untouched original, for reference |
 
@@ -124,9 +124,9 @@ tells the model from rcS's `PRODUCT` (else the device id ending
    third field of `.kobo/version`). On 4.38.23852: copy
    `out/kobo/glohd/KoboRoot.tgz` to `.kobo/`. On anything else: copy
    everything inside `out/kobo/glohd/full/` into `.kobo/` (the official
-   update with Midād folded in, kernel folder included).
-3. Pack and settings: `out/pack_all/*` → `.adds/midad/quran/` (with
-   `hadith_1072x1448.bin`), `deploy/kobo/midad.cfg` → `.adds/midad/`.
+   update with Raḥl folded in, kernel folder included).
+3. Pack and settings: `out/pack_all/*` → `.adds/rahl/quran/` (with
+   `hadith_1072x1448.bin`), `deploy/kobo/rahl.cfg` → `.adds/rahl/`.
    Put `devlog=1` in it for the first days.
 4. Eject and unplug; the device unpacks the update and reboots into the
    reader.
@@ -139,17 +139,17 @@ be seen on the device.
 
 ### First boot on the Glo HD: what to check
 
-- `midad.log`: `model GloHd`; the `fb` line should end `-> logical
+- `rahl.log`: `model GloHd`; the `fb` line should end `-> logical
   1072x1448 rotation None` (driver rotate 3, stride 2176 at 16 bpp).
 - Touch: with `devlog=1` every tap is logged; tap near each corner and
-  check the page turns the right way (else `touch=` in `midad.cfg`).
+  check the page turns the right way (else `touch=` in `rahl.cfg`).
 - Settings → Front light: the slider changes the light.
 - Sleep with the button: the light goes off, the card shows; the button
   wakes it with the light back. Then the cover, if the unit has one
   (`sleep cover closed` in the log).
 - Wi-Fi & updates: join, set the clock.
 - USB cable: the prompt, then the computer sees `KOBOeReader`.
-- If anything goes wrong: `.adds/midad/disabled` boots the stock reader;
+- If anything goes wrong: `.adds/rahl/disabled` boots the stock reader;
   `out/kobo/glohd/restore-KoboRoot.tgz` puts its rcS back.
 
 ## Using it
@@ -163,7 +163,7 @@ be seen on the device.
 - Double tap a line to magnify it in place. Taps then move it a line at a
   time (upper half of the screen back, lower half on, across pages), and a
   double tap ends it. A single tap on the page waits 300 ms for a second
-  one; `double_tap_ms` in `midad.cfg` changes that (0 = no double taps).
+  one; `double_tap_ms` in `rahl.cfg` changes that (0 = no double taps).
 - Settings on this device: View (full / half page), Rendering (grayscale /
   1-bit), Direction (swap the tap zones), Full refresh (every N turns),
   Frame and Ink. Front light and warmth are not offered: the Mini has no
@@ -173,7 +173,7 @@ be seen on the device.
   dilation of every stroke). The Pearl panel's black is a dark gray and its
   white a light gray, so `dark` is the honest default there; `bold` is for
   reading at arm's length. The base curve (`gamma`, `contrast` in
-  `midad.cfg`) sits under both.
+  `rahl.cfg`) sits under both.
 - Settings → Frame: `off` (default) gives the text the whole panel, as
   quran-ios shows its 1441 pages; `plain` is a double rule; `ornate` draws a
   mushaf-style border, a lozenge band with a heavy and a thin rule, and puts
@@ -182,7 +182,7 @@ be seen on the device.
   the English translation and its reference) and stays on it, drawing no
   power. Slide again to wake; the page comes back. Automatic sleep after
   `idle_sleep_min` (default 10). Cards come in a fixed shuffled order that
-  continues across restarts (`.adds/midad/sleep.seq`). If the kernel refuses
+  continues across restarts (`.adds/rahl/sleep.seq`). If the kernel refuses
   to suspend (logged), the reader dozes on the card, ignores touch, retries
   every 30 s and wakes on the switch. Every resume logs `irqs over
   suspend:` with the interrupt lines that fired, because this kernel never
@@ -200,9 +200,9 @@ be seen on the device.
   20) it connects by itself. Connected means Kobo's own export script runs,
   so the computer sees the usual `KOBOeReader` drive. On unplug the reader
   re-mounts, and restarts itself (or exits so the launcher reboots the
-  device when a new `KoboRoot.tgz` or an empty `.adds/midad/reboot` was
+  device when a new `KoboRoot.tgz` or an empty `.adds/rahl/reboot` was
   dropped).
-- Every page turn is logged to `.adds/midad/midad.log` with render and blit
+- Every page turn is logged to `.adds/rahl/rahl.log` with render and blit
   times, and each start logs the kernel, power supplies, input devices and
   mounts. Expected on this CPU: render well under the 150 ms budget, panel
   refresh (GC16) 400–600 ms.
@@ -223,7 +223,7 @@ be seen on the device.
   panel wait or update, log, state write, sync, external command, network).
   If one lasts `watchdog_s` (default 20; a network step gets three minutes,
   as setting the clock on a dead network takes about two) the panel
-  shows `MIDAD / STUCK n S IN <step> / RESTARTING`, the log gets a
+  shows `RAHL / STUCK n S IN <step> / RESTARTING`, the log gets a
   `watchdog:` line naming the step, and the reader exits with code 13 so
   the launcher starts it again; no pinhole reset needed (a restart also
   switches off Wi-Fi the last run left on). A step over a quarter of its
@@ -232,7 +232,7 @@ be seen on the device.
   (2) The same thread watches the
   main thread's CPU time: a loop that spins for most of a budget, in any
   phase, is reported as `BUSY LOOP IN <step>` and restarted the same way.
-  (3) The thread writes a heartbeat to `/tmp/midad.alive` (RAM) every half
+  (3) The thread writes a heartbeat to `/tmp/rahl.alive` (RAM) every half
   second while the main thread looks healthy; the launcher reboots the
   device (`reboot -f`, the same thing as the pinhole) after the heartbeat
   has been stale for a minute, which is the one case nothing inside the
@@ -247,7 +247,7 @@ be seen on the device.
   used (on i.MX it cannot be stopped once started, and whether it keeps
   counting through suspend on this kernel is unknown).
 - Reboots (an update was dropped, or the watchdog gave up) are done by the
-  launcher in steps, each shown on the panel by `midad message` and logged
+  launcher in steps, each shown on the panel by `rahl message` and logged
   while the card is still mounted: unmount, forced reset (`reboot -f`),
   SysRq reset, power off. The panel keeps its last message through a
   kernel hang, so a device sitting on `REBOOT / STEP n ...` names the step
@@ -258,7 +258,7 @@ be seen on the device.
 
 ## Developer log (test devices)
 
-`devlog=1` in `.adds/midad/midad.cfg` turns `midad.log` into a developer
+`devlog=1` in `.adds/rahl/rahl.cfg` turns `rahl.log` into a developer
 log for a few days of use on a test device; the default leaves the ordinary
 log as it is. With it on:
 
@@ -282,8 +282,8 @@ log as it is. With it on:
 
 Always on: `clock: moved by +1800 ms against the RTC` at every sync (the
 RTC's drift since the last one). The file is capped at 4 MB with the
-developer log (1 MB without); past that it moves to `midad.1.log`,
-replacing the one before. `python3 tools/devlog.py midad.log` summarises
+developer log (1 MB without); past that it moves to `rahl.1.log`,
+replacing the one before. `python3 tools/devlog.py rahl.log` summarises
 either device's log (docs/x4.md, "Developer log").
 
 ## Getting the drive back, whatever the reader does
@@ -306,13 +306,13 @@ install again with `out/kobo/full/` and copy the pack back.
 ## Escape hatches and restore
 
 - Fresh-install safety net: until the reader has refreshed the panel and seen
-  a touch once (it then writes `.adds/midad/ok`), the launcher lets only two
+  a touch once (it then writes `.adds/rahl/ok`), the launcher lets only two
   unconfirmed boots in a row run the reader; the third boots the stock reader,
-  where USB works, so `midad.cfg` can be fixed or `disabled` created. Reboot
+  where USB works, so `rahl.cfg` can be fixed or `disabled` created. Reboot
   again to retry the reader.
-- `.adds/midad/disabled` (empty file): boot into the stock reader instead.
-- `.adds/midad/probe` (empty file): on next boot run a 30 s diagnostic first
-  (gray ramp, tap markers; raw touch/key events in `midad.log`). Use it to
+- `.adds/rahl/disabled` (empty file): boot into the stock reader instead.
+- `.adds/rahl/probe` (empty file): on next boot run a 30 s diagnostic first
+  (gray ramp, tap markers; raw touch/key events in `rahl.log`). Use it to
   verify the `touch=` mapping and `rotate=` setting.
 - If the reader exits, the launcher restarts it after a USB session or a
   watchdog restart (exit codes 11 and 13), reboots the device for an update
@@ -339,7 +339,7 @@ KOReader):
   kernel. A reader restarted mid-request (the watchdog) removes what the
   last one left at start, and the sleep loop dozes rather than suspends
   while the driver is loaded. The network is saved in
-  `.adds/midad/wifi.txt`.
+  `.adds/rahl/wifi.txt`.
 - The clock: set by NTP (or the update server's clock), written to the
   RTC with `RTC_SET_TIME`. While the clock shows, each suspend arms the RTC
   for the next minute (`RTC_WKALM_SET` against the RTC's own time: the

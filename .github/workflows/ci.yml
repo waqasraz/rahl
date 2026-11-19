@@ -4,10 +4,10 @@
 #
 # Release identity: build = the commit count of main (every merge is
 # newer than the last), version = 0.2.<build>. The X4 firmware and the Kobo
-# binary are compiled with it (MIDAD_BUILD etc., read by crates/midad-ota).
+# binary are compiled with it (RAHL_BUILD etc., read by crates/rahl-ota).
 #
 # Secrets: OTA_SIGNING_KEY (the Ed25519 seed whose public key is in
-# crates/midad-ota/src/keys.rs) and OTA_RELEASE_TOKEN (the server's
+# crates/rahl-ota/src/keys.rs) and OTA_RELEASE_TOKEN (the server's
 # RELEASE_TOKEN). Variable (optional): OTA_SERVER.
 #
 # Actions are pinned to commits (tags can move): the publish job runs
@@ -127,7 +127,7 @@ jobs:
           . ~/export-esp.sh
           pio run -e x4pro
           # The same Rust library serves both models.
-          MIDAD_RUST=skip pio run -e x4c
+          RAHL_RUST=skip pio run -e x4c
           mkdir -p ../out/fw/x4pro ../out/fw/x4c
           cp .pio/build/x4pro/firmware.bin ../out/fw/x4pro/
           cp .pio/build/x4c/firmware.bin ../out/fw/x4c/

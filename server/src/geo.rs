@@ -56,7 +56,7 @@ impl Geo {
     pub fn new(url: Option<String>, zoneinfo: PathBuf) -> Geo {
         let http = reqwest::Client::builder()
             .timeout(TIMEOUT)
-            .user_agent(concat!("midad-ota-server/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("rahl-ota-server/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("the HTTP client configuration is valid");
         Geo {

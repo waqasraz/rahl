@@ -6,15 +6,15 @@
 //! font residency, the glyph cache, the next-page prefetch, the sleep card
 //! and the persisted state. The two sides meet at a small C ABI:
 //!
-//! - exported (`midad_*`, see `firmware/include/midad.h`): open the reader,
+//! - exported (`rahl_*`, see `firmware/include/rahl.h`): open the reader,
 //!   feed it an event, render the current screen as panel planes, prefetch,
 //!   render a sleep card, save state;
 //! - imported (`x4_*`, implemented in `firmware/src/shim.cpp`): memory,
 //!   file reads/writes on the card, logging, the millisecond clock, panic.
 //!
 //! Paths are fixed on the card: `/quran/` holds the render pack (as built by
-//! `quran-build`), `/midad/` the state, config and log. Config keys read
-//! here (`/midad/midad.cfg`, `key=value`, all optional):
+//! `quran-build`), `/rahl/` the state, config and log. Config keys read
+//! here (`/rahl/rahl.cfg`, `key=value`, all optional):
 //!
 //! ```text
 //! cache_kib=3072        glyph bitmap cache budget
@@ -27,11 +27,11 @@
 //! sleep_card=1          show a hadith card while asleep (quran/hadith_480x800.bin, else quran/hadith.bin)
 //! ```
 //!
-//! `/midad/wifi.txt` holds the Wi-Fi network (`ssid=`, `password=`), written
+//! `/rahl/wifi.txt` holds the Wi-Fi network (`ssid=`, `password=`), written
 //! by the Wi-Fi screen or by hand; see `online` for the network C ABI.
 //!
 //! On the host (`--features std`, the default) the `x4_*` calls are backed by
-//! `std::fs` under `out/pack` and `target/midad_host` so the whole pipeline,
+//! `std::fs` under `out/pack` and `target/rahl_host` so the whole pipeline,
 //! rotation included, runs in `cargo test`.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -189,7 +189,7 @@ fn write_whole(path: &str, bytes: &[u8]) -> bool {
 // ------------------------------------------------------------------ config
 
 const PACK_DIR: &str = "/quran";
-const BASE_DIR: &str = "/midad";
+const BASE_DIR: &str = "/rahl";
 
 struct Config {
     text: String,
@@ -197,7 +197,7 @@ struct Config {
 
 impl Config {
     fn load() -> Config {
-        let text = read_whole(&format!("{BASE_DIR}/midad.cfg"), 64 * 1024)
+        let text = read_whole(&format!("{BASE_DIR}/rahl.cfg"), 64 * 1024)
             .and_then(|b| String::from_utf8(b).ok())
             .unwrap_or_default();
         Config { text }
@@ -422,13 +422,13 @@ impl Job {
 
 /// Longest the prefetch holds the reader in one call (a slice), so the
 /// lock is free every so often even when nobody announced a wait; a caller
-/// that waits (`midad_prefetch_pause`) ends a slice after the glyph or
+/// that waits (`rahl_prefetch_pause`) ends a slice after the glyph or
 /// band of rows it is on.
 const SLICE_MS: u32 = 30;
 /// Rows a conversion does between checks for a reason to stop.
 const BAND_ROWS: usize = 16;
 
-/// Capability bits passed to `midad_open`.
+/// Capability bits passed to `rahl_open`.
 pub const CAP_FRONTLIGHT: u32 = 1;
 pub const CAP_REFLOW: u32 = 2;
 /// The panel can show the two gray tones (4-tone output).
@@ -488,10 +488,10 @@ pub struct Reader {
     device: String,
     pack_version: u16,
     /// The newer release the last check verified.
-    manifest: Option<midad_ota::Manifest>,
+    manifest: Option<rahl_ota::Manifest>,
     /// SHA-256 and byte count of an install download in progress.
-    hasher: Option<(midad_ota::Hasher, u64)>,
-    /// Fingerprints of pack.idx and midad.cfg, for `midad_wake_key`.
+    hasher: Option<(rahl_ota::Hasher, u64)>,
+    /// Fingerprints of pack.idx and rahl.cfg, for `rahl_wake_key`.
     pack_hash: u64,
     cfg_hash: u64,
     /// Taps on the page wait for a possible second one (double tap).
@@ -587,7 +587,7 @@ impl Reader {
             // Only where the panel can show the grays it measures.
             gray_test: cfg.get_u32("gray_test", 0) == 1 && caps & CAP_GRAY != 0,
         };
-        app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
+        app.firmware = (rahl_ota::VERSION, rahl_ota::BUILD);
         app.wifi = read_whole(&format!("{BASE_DIR}/wifi.txt"), 4096)
             .and_then(|b| String::from_utf8(b).ok())
             .map(|t| quran_core::app::WifiConfig::from_text(&t))
@@ -622,13 +622,13 @@ impl Reader {
             cards,
             dirty: false,
             state_unreadable,
-            device: String::from(midad_ota::DEVICE_X4PRO),
+            device: String::from(rahl_ota::DEVICE_X4PRO),
             pack_version,
             manifest: None,
             hasher: None,
             pack_hash,
             cfg_hash,
-            // double_tap_ms=0 in midad.cfg: taps act at once, no zooming by touch.
+            // double_tap_ms=0 in rahl.cfg: taps act at once, no zooming by touch.
             taps: TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000)),
             record: None,
         })
@@ -823,7 +823,7 @@ impl Reader {
     /// likelier turn), then the previous one's (with a line magnified: the
     /// next and previous lines), each drawn a few glyphs and converted a
     /// band of rows at a time. A slice ends after `slice_ms`, or as soon as
-    /// someone waits for the reader lock (`midad_prefetch_pause`): the
+    /// someone waits for the reader lock (`rahl_prefetch_pause`): the
     /// glyph or band it is on is the most a key press waits for. True when
     /// work was done (call again), false when there is nothing left to do
     /// or the prefetch is paused.
@@ -1177,7 +1177,7 @@ unsafe fn emit(frame: &Frame, rot: Rotation, base: *mut u8, lsb: *mut u8, msb: *
 
 // ------------------------------------------------------------------- C API
 
-/// Event ids (see `firmware/include/midad.h`).
+/// Event ids (see `firmware/include/rahl.h`).
 pub const EV_NEXT: i32 = 1;
 pub const EV_PREV: i32 = 2;
 pub const EV_MENU: i32 = 3;
@@ -1210,9 +1210,9 @@ fn event_from(ev: i32, a: i32, b: i32) -> Option<Event> {
 }
 
 /// Open the reader from the card. `caps` is a bitmask of `CAP_*`. Returns
-/// null on failure (`midad_error` says why).
+/// null on failure (`rahl_error` says why).
 #[no_mangle]
-pub extern "C" fn midad_open(caps: u32) -> *mut Reader {
+pub extern "C" fn rahl_open(caps: u32) -> *mut Reader {
     match Reader::open(caps) {
         Ok(r) => Box::into_raw(Box::new(r)),
         Err(e) => {
@@ -1223,9 +1223,9 @@ pub extern "C" fn midad_open(caps: u32) -> *mut Reader {
 }
 
 /// # Safety
-/// `r` must come from `midad_open` and not be used afterwards.
+/// `r` must come from `rahl_open` and not be used afterwards.
 #[no_mangle]
-pub unsafe extern "C" fn midad_close(r: *mut Reader) {
+pub unsafe extern "C" fn rahl_close(r: *mut Reader) {
     if !r.is_null() {
         drop(Box::from_raw(r));
     }
@@ -1233,33 +1233,33 @@ pub unsafe extern "C" fn midad_close(r: *mut Reader) {
 
 /// Last error message (NUL-terminated, static).
 #[no_mangle]
-pub extern "C" fn midad_error() -> *const c_char {
+pub extern "C" fn rahl_error() -> *const c_char {
     core::ptr::addr_of!(LAST_ERROR) as *const c_char
 }
 
-/// Bits returned by `midad_event`.
+/// Bits returned by `rahl_event`.
 pub const RESULT_REDRAW: i32 = 1;
 pub const RESULT_FULL: i32 = 2;
-/// A tap is held for a possible double tap: call `midad_tick` until this
+/// A tap is held for a possible double tap: call `rahl_tick` until this
 /// bit clears.
 pub const RESULT_HELD: i32 = 4;
 
 /// Feed one input event. Returns `RESULT_*` bits (0 = nothing to do).
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_event(r: *mut Reader, ev: i32, a: i32, b: i32) -> i32 {
-    midad_event_at(r, ev, a, b, millis())
+pub unsafe extern "C" fn rahl_event(r: *mut Reader, ev: i32, a: i32, b: i32) -> i32 {
+    rahl_event_at(r, ev, a, b, millis())
 }
 
-/// `midad_event` for input that happened at `at_ms` (the millisecond clock),
+/// `rahl_event` for input that happened at `at_ms` (the millisecond clock),
 /// queued while the frontend was busy: double taps are told by these times.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_event_at(r: *mut Reader, ev: i32, a: i32, b: i32, at_ms: u32) -> i32 {
+pub unsafe extern "C" fn rahl_event_at(r: *mut Reader, ev: i32, a: i32, b: i32, at_ms: u32) -> i32 {
     let Some(reader) = r.as_mut() else { return 0 };
     let Some(ev) = event_from(ev, a, b) else { return 0 };
     let ev = reader.sideways_event(ev);
@@ -1284,9 +1284,9 @@ fn result_bits(redraw: Option<bool>) -> i32 {
 /// the last result had `RESULT_HELD` set. Returns `RESULT_*` bits.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_tick(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_tick(r: *mut Reader) -> i32 {
     let Some(reader) = r.as_mut() else { return 0 };
     let out = match reader.taps.poll(millis()) {
         Some(ev) => result_bits(reader.handle(ev)),
@@ -1304,7 +1304,7 @@ pub unsafe extern "C" fn midad_tick(r: *mut Reader) -> i32 {
 /// # Safety
 /// Buffers must hold a full frame for the rotation.
 #[no_mangle]
-pub unsafe extern "C" fn midad_render(r: *mut Reader, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
+pub unsafe extern "C" fn rahl_render(r: *mut Reader, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
     let Some(reader) = r.as_mut() else { return -1 };
     if base.is_null() {
         return -1;
@@ -1356,7 +1356,7 @@ static PREFETCH_WAITERS: AtomicU32 = AtomicU32::new(0);
 /// glyph or band of rows it is on); 0 = that caller has the lock now. Calls
 /// pair up. Safe to call without the reader lock.
 #[no_mangle]
-pub extern "C" fn midad_prefetch_pause(on: i32) {
+pub extern "C" fn rahl_prefetch_pause(on: i32) {
     if on != 0 {
         PREFETCH_WAITERS.fetch_add(1, Ordering::AcqRel);
     } else {
@@ -1370,19 +1370,19 @@ pub extern "C" fn midad_prefetch_pause(on: i32) {
 /// let go in between), 0 when there is nothing to do or a caller waits.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_prefetch(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_prefetch(r: *mut Reader) -> i32 {
     let Some(reader) = r.as_mut() else { return 0 };
     reader.prefetch() as i32
 }
 
-/// Render the next sleep card like `midad_render`; -1 when there are none.
+/// Render the next sleep card like `rahl_render`; -1 when there are none.
 ///
 /// # Safety
-/// As `midad_render`.
+/// As `rahl_render`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
+pub unsafe extern "C" fn rahl_sleep_card(r: *mut Reader, base: *mut u8, lsb: *mut u8, msb: *mut u8, rotation: i32) -> i32 {
     let Some(reader) = r.as_mut() else { return -1 };
     if base.is_null() || reader.cards.is_none() {
         return -1;
@@ -1400,9 +1400,9 @@ pub unsafe extern "C" fn midad_sleep_card(r: *mut Reader, base: *mut u8, lsb: *m
 /// Drop the prefetched frames (after the panel showed something else).
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_invalidate(r: *mut Reader) {
+pub unsafe extern "C" fn rahl_invalidate(r: *mut Reader) {
     if let Some(reader) = r.as_mut() {
         reader.clear_frames();
     }
@@ -1411,9 +1411,9 @@ pub unsafe extern "C" fn midad_invalidate(r: *mut Reader) {
 /// Write the state file if it changed since the last save.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_save(r: *mut Reader) {
+pub unsafe extern "C" fn rahl_save(r: *mut Reader) {
     if let Some(reader) = r.as_mut() {
         if reader.dirty {
             reader.save_state();
@@ -1422,15 +1422,15 @@ pub unsafe extern "C" fn midad_save(r: *mut Reader) {
 }
 
 /// A fingerprint of everything the reading page depends on: the page and
-/// its view, the look settings, the bookmark ribbon, the pack, midad.cfg
+/// its view, the look settings, the bookmark ribbon, the pack, rahl.cfg
 /// and this build. A frame the platform kept under the same key (across a
-/// sleep or a restart) is the frame `midad_render` would draw now, so it
+/// sleep or a restart) is the frame `rahl_render` would draw now, so it
 /// can go on the panel before anything is rendered. 0 off the page.
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
+pub unsafe extern "C" fn rahl_wake_key(r: *mut Reader) -> u64 {
     let Some(reader) = r.as_ref() else { return 0 };
     // A memorization session draws the page masked; it is not persisted, so
     // its frame must not come back at the next wake.
@@ -1451,24 +1451,24 @@ pub unsafe extern "C" fn midad_wake_key(r: *mut Reader) -> u64 {
     h = fnv64(h, &(reader.pages_len as u64).to_le_bytes());
     h = fnv64(h, &reader.pack_hash.to_le_bytes());
     h = fnv64(h, &reader.cfg_hash.to_le_bytes());
-    h = fnv64(h, midad_ota::VERSION.as_bytes());
-    h = fnv64(h, &midad_ota::BUILD.to_le_bytes());
+    h = fnv64(h, rahl_ota::VERSION.as_bytes());
+    h = fnv64(h, &rahl_ota::BUILD.to_le_bytes());
     h.max(1)
 }
 
 /// 1 while the page is on screen (not a menu or list).
 ///
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_is_reading(r: *mut Reader) -> i32 {
+pub unsafe extern "C" fn rahl_is_reading(r: *mut Reader) -> i32 {
     r.as_ref().map(|r| (r.app.screen == Screen::Reading) as i32).unwrap_or(0)
 }
 
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_page(r: *mut Reader) -> u16 {
+pub unsafe extern "C" fn rahl_page(r: *mut Reader) -> u16 {
     r.as_ref().map(|r| r.app.page()).unwrap_or(0)
 }
 
@@ -1481,9 +1481,9 @@ pub const GET_SLEEP_CLOCK: i32 = 4;
 pub const GET_SLEEP_PROGRESS: i32 = 5;
 
 /// # Safety
-/// `r` must come from `midad_open`.
+/// `r` must come from `rahl_open`.
 #[no_mangle]
-pub unsafe extern "C" fn midad_get(r: *mut Reader, key: i32) -> i32 {
+pub unsafe extern "C" fn rahl_get(r: *mut Reader, key: i32) -> i32 {
     let Some(reader) = r.as_ref() else { return -1 };
     let s = &reader.app.state.settings;
     match key {
@@ -1500,23 +1500,23 @@ pub unsafe extern "C" fn midad_get(r: *mut Reader, key: i32) -> i32 {
     }
 }
 
-/// Integer config value from `/midad/midad.cfg` for the firmware's own keys.
+/// Integer config value from `/rahl/rahl.cfg` for the firmware's own keys.
 ///
 /// # Safety
 /// `key` must be a NUL-terminated string.
 #[no_mangle]
-pub unsafe extern "C" fn midad_cfg_int(key: *const c_char, default: i32) -> i32 {
+pub unsafe extern "C" fn rahl_cfg_int(key: *const c_char, default: i32) -> i32 {
     let Ok(key) = CStr::from_ptr(key).to_str() else { return default };
     Config::load().get(key).and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-/// String config value from `/midad/midad.cfg` (or `def`) into `out`,
+/// String config value from `/rahl/rahl.cfg` (or `def`) into `out`,
 /// NUL-terminated and truncated to `cap`. Returns 1 when the key is set.
 ///
 /// # Safety
 /// `key` and `def` NUL-terminated (or `def` null); `out` holds `cap` bytes.
 #[no_mangle]
-pub unsafe extern "C" fn midad_cfg_str(key: *const c_char, def: *const c_char, out: *mut u8, cap: usize) -> i32 {
+pub unsafe extern "C" fn rahl_cfg_str(key: *const c_char, def: *const c_char, out: *mut u8, cap: usize) -> i32 {
     if out.is_null() || cap == 0 {
         return 0;
     }
@@ -1534,14 +1534,14 @@ pub unsafe extern "C" fn midad_cfg_str(key: *const c_char, def: *const c_char, o
 }
 
 /// Draw up to three lines of text (NUL-terminated, null = empty) centred on
-/// a white 480×800 frame, rotated like `midad_render`, into `base`
+/// a white 480×800 frame, rotated like `rahl_render`, into `base`
 /// (packed 1 bpp, 1 = white). For messages the firmware shows on its own
 /// (USB prompt, errors) without a reader instance.
 ///
 /// # Safety
 /// `base` must hold a full frame for the rotation.
 #[no_mangle]
-pub unsafe extern "C" fn midad_message(base: *mut u8, rotation: i32, l1: *const c_char, l2: *const c_char, l3: *const c_char) {
+pub unsafe extern "C" fn rahl_message(base: *mut u8, rotation: i32, l1: *const c_char, l2: *const c_char, l3: *const c_char) {
     if base.is_null() {
         return;
     }
@@ -1662,13 +1662,13 @@ mod tests {
             return None;
         }
         let guard = READER.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = std::fs::remove_file(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_host/state.txt"));
-        let r = midad_open(CAP_FRONTLIGHT | CAP_GRAY);
-        assert!(!r.is_null(), "{}", unsafe { CStr::from_ptr(midad_error()).to_string_lossy() });
+        let _ = std::fs::remove_file(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/rahl_host/state.txt"));
+        let r = rahl_open(CAP_FRONTLIGHT | CAP_GRAY);
+        assert!(!r.is_null(), "{}", unsafe { CStr::from_ptr(rahl_error()).to_string_lossy() });
         Some((guard, r))
     }
 
-    /// Panel buffers for `midad_render` (rotation 1).
+    /// Panel buffers for `rahl_render` (rotation 1).
     fn buffers() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let n = 100 * 480;
         (vec![0u8; n], vec![0u8; n], vec![0u8; n])
@@ -1692,7 +1692,7 @@ mod tests {
         assert!(state_unreadable(-2, false));
         assert!(state_unreadable(120, false));
         assert!(!state_unreadable(120, true));
-        let missing = cpath("/midad/no-such-file.txt");
+        let missing = cpath("/rahl/no-such-file.txt");
         assert_eq!(unsafe { x4_file_size(missing.as_ptr()) }, FILE_MISSING);
     }
 
@@ -1704,17 +1704,17 @@ mod tests {
         assert_eq!(event_from(99, 0, 0), None);
     }
 
-    /// `MIDAD_MESSAGE_PBM=/path cargo test -p quran-x4 message_preview -- --ignored`
+    /// `RAHL_MESSAGE_PBM=/path cargo test -p quran-x4 message_preview -- --ignored`
     /// writes the USB prompt as a PBM to look at on the host.
     #[test]
     #[ignore]
     fn message_preview() {
-        let Ok(path) = std::env::var("MIDAD_MESSAGE_PBM") else { return };
+        let Ok(path) = std::env::var("RAHL_MESSAGE_PBM") else { return };
         let mut buf = vec![0u8; stride(480) * 800];
         let l1 = CString::new("USB CABLE").unwrap();
         let l2 = CString::new("Tap the top half (or Confirm) to open the card on the computer.").unwrap();
         let l3 = CString::new("Tap the bottom half to keep reading. Connects by itself in 20 s.").unwrap();
-        unsafe { midad_message(buf.as_mut_ptr(), 0, l1.as_ptr(), l2.as_ptr(), l3.as_ptr()) };
+        unsafe { rahl_message(buf.as_mut_ptr(), 0, l1.as_ptr(), l2.as_ptr(), l3.as_ptr()) };
         // PBM: 1 = black, so the panel's 1 = white is inverted.
         let mut out = format!("P4\n480 800\n").into_bytes();
         out.extend(buf.iter().map(|b| !b));
@@ -1725,7 +1725,7 @@ mod tests {
     fn message_frame_has_ink() {
         let mut buf = vec![0u8; 100 * 480];
         let l1 = CString::new("USB DRIVE?").unwrap();
-        unsafe { midad_message(buf.as_mut_ptr(), 1, l1.as_ptr(), core::ptr::null(), core::ptr::null()) };
+        unsafe { rahl_message(buf.as_mut_ptr(), 1, l1.as_ptr(), core::ptr::null(), core::ptr::null()) };
         let white: u32 = buf.iter().map(|b| b.count_ones()).sum();
         assert!(white > 100 * 480 * 8 * 9 / 10, "mostly white");
         assert!(white < 100 * 480 * 8, "some ink");
@@ -1738,28 +1738,28 @@ mod tests {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         let (mut base, mut lsb, mut msb) = buffers();
         unsafe {
-            let kind = midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1);
+            let kind = rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1);
             assert_eq!(kind, 0, "a page has gray pixels");
             assert!(msb.iter().any(|&b| b != 0));
-            let page = midad_page(r);
-            assert_eq!(midad_prefetch(r), 1);
-            assert_eq!(midad_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
-            assert_eq!(midad_page(r), page + 1);
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            let page = rahl_page(r);
+            assert_eq!(rahl_prefetch(r), 1);
+            assert_eq!(rahl_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
+            assert_eq!(rahl_page(r), page + 1);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             // Menu, then back.
-            assert_ne!(midad_event(r, EV_MENU, 0, 0), 0);
-            assert_eq!(midad_is_reading(r), 0);
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
-            assert_eq!(midad_event(r, EV_BACK, 0, 0), RESULT_REDRAW | RESULT_FULL);
+            assert_ne!(rahl_event(r, EV_MENU, 0, 0), 0);
+            assert_eq!(rahl_is_reading(r), 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert_eq!(rahl_event(r, EV_BACK, 0, 0), RESULT_REDRAW | RESULT_FULL);
             // Half-page view: the neighbours differ in view, not only page;
             // the prefetch must still settle. With slices that only a waiter
             // ends: the neighbour fonts one a call, then both frames.
             (*r).app.state.settings.view = View::TopHalf;
             (*r).clear_frames();
             (*r).slice_ms = u32::MAX;
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             let mut rounds = 0;
-            while midad_prefetch(r) == 1 {
+            while rahl_prefetch(r) == 1 {
                 rounds += 1;
                 assert!(rounds <= 4, "prefetch does not settle in the half-page view");
             }
@@ -1768,20 +1768,20 @@ mod tests {
             // Paused (input waiting for the lock): nothing until every
             // waiter has the lock.
             (*r).frames.clear();
-            midad_prefetch_pause(1);
-            midad_prefetch_pause(1);
-            assert_eq!(midad_prefetch(r), 0);
-            midad_prefetch_pause(0);
-            assert_eq!(midad_prefetch(r), 0, "one waiter left");
-            midad_prefetch_pause(0);
-            assert_eq!(midad_prefetch(r), 1);
+            rahl_prefetch_pause(1);
+            rahl_prefetch_pause(1);
+            assert_eq!(rahl_prefetch(r), 0);
+            rahl_prefetch_pause(0);
+            assert_eq!(rahl_prefetch(r), 0, "one waiter left");
+            rahl_prefetch_pause(0);
+            assert_eq!(rahl_prefetch(r), 1);
             // A frame rendered with another ink weight is not reused.
             let before = (*r).frames.len();
             (*r).app.state.settings.ink = quran_core::output::Ink::Bold;
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert!((*r).frames.len() <= before + 1);
             assert!((*r).frames.iter().all(|(k, _)| k.ink == quran_core::output::Ink::Bold || k.page != (*r).app.page() || k.view != View::TopHalf));
-            midad_close(r);
+            rahl_close(r);
         }
     }
 
@@ -1791,8 +1791,8 @@ mod tests {
         let (mut base, mut lsb, mut msb) = buffers();
         unsafe {
             // Page 2, so both neighbours are in the test pack.
-            assert_eq!(midad_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
-            assert_eq!(midad_page(r), 2);
+            assert_eq!(rahl_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
+            assert_eq!(rahl_page(r), 2);
             for look in 0..3 {
                 match look {
                     1 => (*r).app.state.settings.ink = quran_core::output::Ink::Bold,
@@ -1800,20 +1800,20 @@ mod tests {
                     _ => {}
                 }
                 (*r).clear_frames();
-                assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
                 // One step a call (a glyph, a stage, a band of rows, a
                 // font), and between calls the foreground at work: a menu
                 // drawn on the shared canvas, the page back from the cache.
                 (*r).slice_ms = 0;
                 let mut calls = 0;
-                while midad_prefetch(r) == 1 {
+                while rahl_prefetch(r) == 1 {
                     calls += 1;
                     assert!(calls < 20_000, "the prefetch never settles");
                     if calls % 7 == 0 {
-                        assert_ne!(midad_event(r, EV_MENU, 0, 0), 0);
-                        assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
-                        assert_ne!(midad_event(r, EV_BACK, 0, 0), 0);
-                        assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                        assert_ne!(rahl_event(r, EV_MENU, 0, 0), 0);
+                        assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                        assert_ne!(rahl_event(r, EV_BACK, 0, 0), 0);
+                        assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
                     }
                 }
                 assert!(calls > 60, "{calls} calls: not one step a call");
@@ -1823,10 +1823,10 @@ mod tests {
                     let pre = (*r).cached(app.frame_key()).expect("prefetched");
                     assert_eq!(*rendered(r, &app), *pre, "{ev:?} (look {look}) differs from its render");
                     // Rendering cleared the frames; make them again.
-                    while midad_prefetch(r) == 1 {}
+                    while rahl_prefetch(r) == 1 {}
                 }
             }
-            midad_close(r);
+            rahl_close(r);
         }
     }
 
@@ -1839,7 +1839,7 @@ mod tests {
             assert!(!(*r).fonts.contains(quran_pack::FONT_ID_HAFS));
             (*r).slice_ms = 0;
             let mut calls = 0;
-            while midad_prefetch(r) == 1 {
+            while rahl_prefetch(r) == 1 {
                 calls += 1;
                 assert!(calls < 20_000, "the prefetch never settles");
             }
@@ -1847,7 +1847,7 @@ mod tests {
             let next = (*r).turned(Event::Next, None);
             let pre = (*r).cached(next.frame_key()).expect("prefetched");
             assert_eq!(*rendered(r, &next), *pre, "the prefetched page lacks what the shared fonts draw");
-            midad_close(r);
+            rahl_close(r);
         }
     }
 
@@ -1856,25 +1856,25 @@ mod tests {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         let (mut base, mut lsb, mut msb) = buffers();
         unsafe {
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             let next = (*r).turned(Event::Next, None);
             let want = rendered(r, &next);
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             // Part of the way: past the fonts, a few dozen steps into page 2.
             (*r).slice_ms = 0;
             let mut calls = 0;
             while (*r).job.as_ref().map(|j| j.slices).unwrap_or(0) < 30 {
-                assert_eq!(midad_prefetch(r), 1);
+                assert_eq!(rahl_prefetch(r), 1);
                 calls += 1;
                 assert!(calls < 1000);
             }
             assert!((*r).job.as_ref().is_some_and(|j| j.key == next.frame_key()));
             assert!((*r).cached(next.frame_key()).is_none());
-            assert_eq!(midad_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert_eq!(rahl_event(r, EV_NEXT, 0, 0) & RESULT_REDRAW, RESULT_REDRAW);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert!((*r).job.is_none(), "the turn finished the half-made frame");
             assert_eq!(*(*r).cached(next.frame_key()).expect("kept"), *want);
-            midad_close(r);
+            rahl_close(r);
         }
     }
 
@@ -1883,15 +1883,15 @@ mod tests {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         let (mut base, mut lsb, mut msb) = buffers();
         unsafe {
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             let before = base.clone();
-            assert_ne!(midad_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert_ne!(rahl_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert_ne!(base, before, "the ribbon is missing: the cached frame came back");
-            assert_ne!(midad_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
-            assert!(midad_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            assert_ne!(rahl_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert_eq!(base, before);
-            midad_close(r);
+            rahl_close(r);
         }
     }
 }

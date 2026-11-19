@@ -85,13 +85,13 @@ struct Cli {
     #[arg(long)]
     x4_bands: bool,
     /// X4: ink of the panel's light gray, in percent as the gray test reads
-    /// it (`gray_light` in midad.cfg).
+    /// it (`gray_light` in rahl.cfg).
     #[arg(long, default_value_t = 81)]
     gray_light: u32,
     /// X4: ink of the panel's dark gray, in percent (`gray_dark`).
     #[arg(long, default_value_t = 93)]
     gray_dark: u32,
-    /// Offer the gray test screen in Settings (`gray_test=1` in midad.cfg).
+    /// Offer the gray test screen in Settings (`gray_test=1` in rahl.cfg).
     #[arg(long)]
     gray_test: bool,
     /// Simulate the Kobo Mini panel (600×800) with its layout preset.
@@ -114,7 +114,7 @@ struct Cli {
     #[arg(long)]
     font_markers: bool,
     /// Update server for the time-zone guess and update checks.
-    #[arg(long, default_value = midad_net::DEFAULT_SERVER)]
+    #[arg(long, default_value = rahl_net::DEFAULT_SERVER)]
     server: String,
     /// Device id the simulator checks updates for (default: kobo with
     /// --kobo, else x4pro).
@@ -191,12 +191,12 @@ struct Sim {
 
 /// The simulator's stand-in for the device's network side.
 struct SimNet {
-    client: midad_net::Client,
+    client: rahl_net::Client,
     device: String,
     /// The host clock counts as "set" once a sync succeeded (or from the start).
     clock_set: bool,
     /// The release the last check found.
-    manifest: Option<midad_ota::Manifest>,
+    manifest: Option<rahl_ota::Manifest>,
 }
 
 fn now_unix() -> i64 {
@@ -292,7 +292,7 @@ impl Sim {
                     Reply::Joined
                 }
             }
-            Request::SyncTime => match midad_net::sync_time(&self.net.client, true) {
+            Request::SyncTime => match rahl_net::sync_time(&self.net.client, true) {
                 Ok((ms, source, st)) => {
                     eprintln!("clock: {ms} ms from {source:?}, zone {:?}", st.as_ref().and_then(|s| s.tz.clone()));
                     self.net.clock_set = true;
@@ -301,14 +301,14 @@ impl Sim {
                 }
                 Err(e) => Reply::Failed(format!("Could not reach a time server: {e}")),
             },
-            Request::CheckUpdate => match midad_net::latest(&self.net.client, &self.net.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, &[]) {
+            Request::CheckUpdate => match rahl_net::latest(&self.net.client, &self.net.device, rahl_ota::CHANNEL_STABLE, rahl_ota::BUILD, &[]) {
                 Ok(m) => {
                     let pack = PackIndex::parse(&self.idx_bytes).map(|i| i.version()).unwrap_or(0);
-                    let info = match midad_ota::verdict(&m, &self.net.device, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, pack) {
-                        midad_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
-                        midad_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
-                        midad_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
-                        midad_ota::Verdict::Mismatch => return Reply::Failed("The server sent a release for another device.".into()),
+                    let info = match rahl_ota::verdict(&m, &self.net.device, rahl_ota::CHANNEL_STABLE, rahl_ota::BUILD, pack) {
+                        rahl_ota::Verdict::Newer => UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() },
+                        rahl_ota::Verdict::NeedsPack { min, max } => UpdateInfo::NeedsPack { version: m.version.clone(), min, max },
+                        rahl_ota::Verdict::UpToDate => UpdateInfo::UpToDate,
+                        rahl_ota::Verdict::Mismatch => return Reply::Failed("The server sent a release for another device.".into()),
                     };
                     self.net.manifest = Some(m);
                     Reply::Update(info)
@@ -322,7 +322,7 @@ impl Sim {
                 let mut data = Vec::new();
                 let mut last = Instant::now();
                 let client = self.net.client.clone();
-                let r = midad_net::download(&client, &m, |chunk| {
+                let r = rahl_net::download(&client, &m, |chunk| {
                     data.extend_from_slice(chunk);
                     Ok(())
                 }, |done, total| {
@@ -491,8 +491,8 @@ fn main() -> Result<()> {
     };
     let wifi_path = state_path.with_file_name("wifi.txt");
     let wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
-    let device = cli.update_device.clone().unwrap_or_else(|| if cli.kobo { midad_ota::DEVICE_KOBO.into() } else { midad_ota::DEVICE_X4PRO.into() });
-    let client = midad_net::Client::new(&cli.server, &format!("midad-sim/{}", midad_ota::VERSION)).context("bad --server URL")?;
+    let device = cli.update_device.clone().unwrap_or_else(|| if cli.kobo { rahl_ota::DEVICE_KOBO.into() } else { rahl_ota::DEVICE_X4PRO.into() });
+    let client = rahl_net::Client::new(&cli.server, &format!("rahl-sim/{}", rahl_ota::VERSION)).context("bad --server URL")?;
     let mut sim = Sim {
         idx_bytes,
         pages_bin,
@@ -514,7 +514,7 @@ fn main() -> Result<()> {
         net: SimNet { client, device, clock_set: !cli.clock_unset, manifest: None },
     };
     sim.app.wifi = wifi;
-    sim.app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
+    sim.app.firmware = (rahl_ota::VERSION, rahl_ota::BUILD);
     sim.app.caps.wifi = true;
     sim.app.caps.gray_test = cli.gray_test;
     sim.app.caps.clock = true;
@@ -667,7 +667,7 @@ fn main() -> Result<()> {
 
     // Square, so the sideways screen (800×480) fits as well as the portrait one.
     let side = w.max(h);
-    let mut win = Window::new("Midād", side, side, WindowOptions::default())?;
+    let mut win = Window::new("Raḥl", side, side, WindowOptions::default())?;
     win.set_target_fps(60);
     let mut frame = vec![0u32; side * side];
     // Clicks on the page wait a moment for a second one (double click =
@@ -711,7 +711,7 @@ fn main() -> Result<()> {
                 blit(&mut frame, &lum, cw, ch);
                 asleep = Some(now_unix() / 60);
             }
-            win.set_title("Midād — asleep (any key wakes)");
+            win.set_title("Raḥl — asleep (any key wakes)");
             win.update_with_buffer(&frame, side, side)?;
             continue;
         }
@@ -897,7 +897,7 @@ fn main() -> Result<()> {
             )
         };
         win.set_title(&format!(
-            "Midād — page {} — {} — {:.1} ms — cache {} glyphs / {} KiB — fonts {:?}",
+            "Raḥl — page {} — {} — {:.1} ms — cache {} glyphs / {} KiB — fonts {:?}",
             sim.app.page(),
             mode,
             last_ms,

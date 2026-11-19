@@ -1,18 +1,18 @@
 #!/bin/sh
-# Midād kiosk launcher. The patched /etc/init.d/rcS starts this instead of
-# the stock reader (nickel). Whatever happens to midad, the stock reader is
+# Raḥl kiosk launcher. The patched /etc/init.d/rcS starts this instead of
+# the stock reader (nickel). Whatever happens to rahl, the stock reader is
 # the fallback, so a crash or a USB hand-off never leaves a blank device.
 #
 # Escape hatches (files on the USB-visible partition):
-#   .adds/midad/disabled   boot straight into the stock reader
-#   .adds/midad/probe      run the panel/touch diagnostic once, log to midad.log
-BASE=/mnt/onboard/.adds/midad
-BIN=/usr/local/midad/midad
-LOG=$BASE/midad.log
-# midad's watchdog thread writes the uptime here (tmpfs) every half second
+#   .adds/rahl/disabled   boot straight into the stock reader
+#   .adds/rahl/probe      run the panel/touch diagnostic once, log to rahl.log
+BASE=/mnt/onboard/.adds/rahl
+BIN=/usr/local/rahl/rahl
+LOG=$BASE/rahl.log
+# rahl's watchdog thread writes the uptime here (tmpfs) every half second
 # while its main thread looks healthy. When the main thread is stuck inside
 # the kernel nothing in the process can end it, and this is how we know.
-HB=/tmp/midad.alive
+HB=/tmp/rahl.alive
 HB_STALE_S=60
 # A watchdog restart (exit 13) after a run shorter than this is "quick";
 # three in a row mean the fault survives a restart, so reboot instead, and
@@ -46,7 +46,7 @@ bounded() {
 	T=$1
 	shift
 	BOUNDED_N=$((BOUNDED_N + 1))
-	M=/tmp/midad.done.$$.$BOUNDED_N
+	M=/tmp/rahl.done.$$.$BOUNDED_N
 	rm -f "$M"
 	( "$@" 2>/dev/null; touch "$M" ) &
 	while [ "$T" -gt 0 ] && [ ! -e "$M" ]; do
@@ -86,6 +86,26 @@ reboot_device() {
 	done
 }
 
+# The project was called Midad: carry an older install's folder (pack,
+# settings, bookmarks, progress) into the new one, entry by entry, so a
+# .adds/rahl made by copying the pack first still gets the rest. What
+# .adds/rahl already holds wins; .adds/midad goes once it is empty.
+OLD=/mnt/onboard/.adds/midad
+if [ -d "$OLD" ]; then
+	mkdir -p "$BASE"
+	for f in "$OLD"/* "$OLD"/.[!.]*; do
+		[ -e "$f" ] || continue
+		n=${f##*/}
+		case $n in
+		midad.cfg) n=rahl.cfg ;;
+		midad.log) n=rahl.log ;;
+		midad.1.log) n=rahl.1.log ;;
+		esac
+		[ -e "$BASE/$n" ] || mv "$f" "$BASE/$n"
+	done
+	rmdir "$OLD" 2>/dev/null
+fi
+rm -rf /usr/local/midad
 [ -e "$BASE/disabled" ] && stock
 [ -x "$BIN" ] || stock
 mkdir -p "$BASE"
@@ -96,7 +116,7 @@ if [ -e "$BASE/quran/pack.idx.hold" ] && [ ! -e "$BASE/quran/pack.idx" ]; then
 	sync
 fi
 
-# Safety net for a fresh install: midad writes $BASE/ok once the panel has
+# Safety net for a fresh install: rahl writes $BASE/ok once the panel has
 # refreshed and a touch has arrived. Until then, every third boot goes to the
 # stock reader so USB access is always reachable for fixing the config.
 if [ ! -e "$BASE/ok" ]; then
@@ -142,7 +162,7 @@ monitor() {
 			STALE=0
 		fi
 		if [ "$STALE" -ge 2 ]; then
-			(echo "launcher: no heartbeat from midad for $((NOW - LAST)) s: rebooting" >> "$LOG"; sync) &
+			(echo "launcher: no heartbeat from rahl for $((NOW - LAST)) s: rebooting" >> "$LOG"; sync) &
 			sleep 3
 			reboot_device forced
 		fi
@@ -166,7 +186,7 @@ while :; do
 	kill "$MON" 2>/dev/null
 	T1=$(uptime_s)
 	RAN=$((T1 - T0))
-	echo "midad exited with $RC after $RAN s" >> "$LOG"
+	echo "rahl exited with $RC after $RAN s" >> "$LOG"
 	if [ "$RAN" -ge "$QUICK_S" ]; then
 		rm -f "$BASE/wd_reboots"
 	fi

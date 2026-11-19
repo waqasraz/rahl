@@ -25,7 +25,7 @@ M5Paper Color is a 4" colour panel, out of stock. M5Stack's current
 e-paper boards are PaperMono (3.97", touch + front light) and PaperDIY (4.7",
 no touch or light); both are in the table above.
 
-### PaperMono: fit for Midād (2026-10-24)
+### PaperMono: fit for Raḥl (2026-10-24)
 
 - **Rendering:** a drop-in for our current target. 480×800 is the size
   `LayoutConfig` and the simulator already use, and 4 gray levels is what the
@@ -43,7 +43,7 @@ no touch or light); both are in the table above.
   same SoC, panel size and resolution as the X4). It is also a credible
   fallback product if Xteink white-label terms fall through.
 
-### PaperDIY: fit for Midād (2026-10-24)
+### PaperDIY: fit for Raḥl (2026-10-24)
 
 - **Rendering:** better than the X4 on paper. 16 gray levels against the X4's
   4 tones, and ~234 ppi against 219. `quran-core` already supports this:

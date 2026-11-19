@@ -1,6 +1,6 @@
 // Platform services for the quran-x4 library: PSRAM-first heap, files on the
 // SD card through SdFat, a log that goes to the serial console and (in
-// batches) to /midad/midad.log, the millisecond clock, and the panic path.
+// batches) to /rahl/rahl.log, the millisecond clock, and the panic path.
 #include <Arduino.h>
 #include <SDCardManager.h>
 #include <esp_heap_caps.h>
@@ -10,7 +10,7 @@
 #include <cstring>
 
 #include "devlog.h"
-#include "midad.h"
+#include "rahl.h"
 #include "panel.h"
 
 extern "C" {
@@ -140,8 +140,8 @@ void x4_panic(const uint8_t* msg, size_t len) {
   char line[160];
   snprintf(line, sizeof line, "%.*s", static_cast<int>(len > 150 ? 150 : len), reinterpret_cast<const char*>(msg));
   x4_log(reinterpret_cast<const uint8_t*>(line), strlen(line));
-  midad_log_flush(true);
-  panel_message("MIDAD STOPPED", line, "restarting in 10 s");
+  rahl_log_flush(true);
+  panel_message("RAHL STOPPED", line, "restarting in 10 s");
   delay(10000);
   esp_restart();
   while (true) {
@@ -150,7 +150,7 @@ void x4_panic(const uint8_t* msg, size_t len) {
 
 }  // extern "C"
 
-void midad_log_setup(bool enabled, bool dev, uint32_t stallMs) {
+void rahl_log_setup(bool enabled, bool dev, uint32_t stallMs) {
   LogLocked lock;
   logEnabled = enabled;
   logDev = enabled && dev;
@@ -163,7 +163,7 @@ void midad_log_setup(bool enabled, bool dev, uint32_t stallMs) {
       logCap = 24 * 1024;
     }
   }
-  if (logDev) midad_logf("developer log on (stall threshold %lu ms)", static_cast<unsigned long>(stallMs));
+  if (logDev) rahl_logf("developer log on (stall threshold %lu ms)", static_cast<unsigned long>(stallMs));
 }
 
 static void vlogf(const char* fmt, va_list ap) {
@@ -172,14 +172,14 @@ static void vlogf(const char* fmt, va_list ap) {
   x4_log(reinterpret_cast<const uint8_t*>(buf), n < 0 ? 0 : (n >= static_cast<int>(sizeof buf) ? sizeof buf - 1 : n));
 }
 
-void midad_logf(const char* fmt, ...) {
+void rahl_logf(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vlogf(fmt, ap);
   va_end(ap);
 }
 
-void midad_devlogf(const char* fmt, ...) {
+void rahl_devlogf(const char* fmt, ...) {
   if (!logDev) return;
   va_list ap;
   va_start(ap, fmt);
@@ -187,30 +187,30 @@ void midad_devlogf(const char* fmt, ...) {
   va_end(ap);
 }
 
-void midad_log_pause(bool paused) { logPaused = paused; }
+void rahl_log_pause(bool paused) { logPaused = paused; }
 
-void midad_log_rescue(const char* line, bool toCard, uint32_t waitMs) {
+void rahl_log_rescue(const char* line, bool toCard, uint32_t waitMs) {
   Serial.printf("%s\n", line);
   if (xSemaphoreTakeRecursive(logLock, pdMS_TO_TICKS(waitMs)) != pdTRUE) return;
   // Held here, the nested takes in x4_log and the flush cannot wait.
   x4_log(reinterpret_cast<const uint8_t*>(line), strlen(line));
-  if (toCard) midad_log_flush(true);
+  if (toCard) rahl_log_flush(true);
   xSemaphoreGiveRecursive(logLock);
 }
 
-// Append the buffered lines to /midad/midad.log. The file is capped (256 KB,
-// 1 MB with the developer log): past that it moves to midad.1.log, which
+// Append the buffered lines to /rahl/rahl.log. The file is capped (256 KB,
+// 1 MB with the developer log): past that it moves to rahl.1.log, which
 // replaces the one before, so the last cap's worth is always there and a
 // chatty week cannot fill the card.
-void midad_log_flush(bool force) {
+void rahl_log_flush(bool force) {
   LogLocked lock;
   static uint32_t lastFlush = 0;
   if (!logDirty || logPaused || !logEnabled) return;
   if (!force && millis() - lastFlush < 2000) return;
   lastFlush = millis();
   if (!SdMan.ready()) return;
-  const char* path = "/midad/midad.log";
-  const char* older = "/midad/midad.1.log";
+  const char* path = "/rahl/rahl.log";
+  const char* older = "/rahl/rahl.1.log";
   const uint32_t cap = logDev ? 1024 * 1024 : 256 * 1024;
   FsFile f = SdMan.open(path, O_WRONLY | O_CREAT | O_APPEND);
   if (!f) return;

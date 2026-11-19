@@ -1,5 +1,5 @@
-# Midād OTA server. Build from this directory:
-#   docker build -t midad-ota-server .
+# Raḥl OTA server. Build from this directory:
+#   docker build -t rahl-ota-server .
 
 FROM rust:1-bookworm AS builder
 WORKDIR /build
@@ -23,10 +23,10 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=builder /build/target/release/midad-ota-server /usr/local/bin/midad-ota-server
+COPY --from=builder /build/target/release/rahl-ota-server /usr/local/bin/rahl-ota-server
 
 # Mount a persistent volume here. The server runs as root because Railway
 # mounts volumes owned by root.
 ENV DATA_DIR=/data
 EXPOSE 8080
-CMD ["/usr/local/bin/midad-ota-server"]
+CMD ["/usr/local/bin/rahl-ota-server"]

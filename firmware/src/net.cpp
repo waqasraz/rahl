@@ -19,17 +19,17 @@
 #include <cstring>
 
 #include "certs.h"
-#include "midad.h"
+#include "rahl.h"
 #include "panel.h"
 
-#ifndef MIDAD_UPDATE_SERVER
-#define MIDAD_UPDATE_SERVER "https://midad-ota-production.up.railway.app"
+#ifndef RAHL_UPDATE_SERVER
+#define RAHL_UPDATE_SERVER "https://midad-ota-production.up.railway.app"
 #endif
 
 namespace net {
 namespace {
 
-String gServer = MIDAD_UPDATE_SERVER;
+String gServer = RAHL_UPDATE_SERVER;
 bool gOn = false;
 uint32_t gOnSince = 0;
 bool (*gCancel)() = nullptr;
@@ -52,8 +52,8 @@ const char* userAgent() {
   static char ua[48];
   if (!ua[0]) {
     char v[24];
-    midad_version(v, sizeof v);
-    snprintf(ua, sizeof ua, "midad-x4/%s", v);
+    rahl_version(v, sizeof v);
+    snprintf(ua, sizeof ua, "rahl-x4/%s", v);
   }
   return ua;
 }
@@ -79,7 +79,7 @@ bool on() {
     hooked = true;
   }
   if (!WiFi.mode(WIFI_STA)) {
-    midad_logf("wifi: could not start the radio");
+    rahl_logf("wifi: could not start the radio");
     return false;
   }
   // The default would put the stack's config in NVS; RAM is enough.
@@ -87,7 +87,7 @@ bool on() {
   WiFi.setSleep(true);
   gOn = true;
   gOnSince = t;
-  midad_logf("wifi: on in %lu ms, free heap %u KiB", static_cast<unsigned long>(millis() - t),
+  rahl_logf("wifi: on in %lu ms, free heap %u KiB", static_cast<unsigned long>(millis() - t),
              static_cast<unsigned>(ESP.getFreeHeap() / 1024));
   return true;
 }
@@ -97,7 +97,7 @@ void off() {
   WiFi.disconnect(true, true);
   WiFi.mode(WIFI_OFF);
   gOn = false;
-  midad_logf("wifi: off after %lu s on, free heap %u KiB", static_cast<unsigned long>((millis() - gOnSince) / 1000),
+  rahl_logf("wifi: off after %lu s on, free heap %u KiB", static_cast<unsigned long>((millis() - gOnSince) / 1000),
              static_cast<unsigned>(ESP.getFreeHeap() / 1024));
 }
 
@@ -108,7 +108,7 @@ int scan(char* out, size_t cap) {
   out[0] = 0;
   const int n = WiFi.scanNetworks(/*async=*/false, /*show_hidden=*/false);
   if (n < 0) {
-    midad_logf("wifi: scan failed (%d)", n);
+    rahl_logf("wifi: scan failed (%d)", n);
     return -1;
   }
   size_t len = 0;
@@ -121,7 +121,7 @@ int scan(char* out, size_t cap) {
     len += w;
   }
   WiFi.scanDelete();
-  midad_logf("wifi: %d networks", n);
+  rahl_logf("wifi: %d networks", n);
   return n;
 }
 
@@ -137,14 +137,14 @@ bool join(const char* ssid, const char* pass, char* why, size_t whyCap) {
   WiFi.begin(ssid, (pass && *pass) ? pass : nullptr);
   while (millis() - t < 20000) {
     if (cancelled()) {
-      midad_logf("wifi: join %s cancelled after %lu ms", ssid, static_cast<unsigned long>(millis() - t));
+      rahl_logf("wifi: join %s cancelled after %lu ms", ssid, static_cast<unsigned long>(millis() - t));
       setWhy(why, whyCap, "Cancelled.");
       WiFi.disconnect(false, true);
       return false;
     }
     const wl_status_t st = WiFi.status();
     if (st == WL_CONNECTED) {
-      midad_logf("wifi: joined %s in %lu ms, %s, rssi %d", ssid, static_cast<unsigned long>(millis() - t),
+      rahl_logf("wifi: joined %s in %lu ms, %s, rssi %d", ssid, static_cast<unsigned long>(millis() - t),
                  WiFi.localIP().toString().c_str(), static_cast<int>(WiFi.RSSI()));
       return true;
     }
@@ -161,7 +161,7 @@ bool join(const char* ssid, const char* pass, char* why, size_t whyCap) {
     delay(100);
   }
   const int r = gDisconnectReason;
-  midad_logf("wifi: join %s failed, status %d, reason %d", ssid, static_cast<int>(WiFi.status()), r);
+  rahl_logf("wifi: join %s failed, status %d, reason %d", ssid, static_cast<int>(WiFi.status()), r);
   if (r == WIFI_REASON_NO_AP_FOUND) {
     setWhy(why, whyCap, "%s is not in reach. Move closer or choose another Wi-Fi network.", ssid);
   } else {
@@ -185,13 +185,13 @@ int64_t sntpTime(uint32_t timeoutMs) {
     if (sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
       esp_sntp_stop();
       const int64_t now = static_cast<int64_t>(time(nullptr));
-      midad_logf("sntp: %lld in %lu ms", static_cast<long long>(now), static_cast<unsigned long>(millis() - t));
+      rahl_logf("sntp: %lld in %lu ms", static_cast<long long>(now), static_cast<unsigned long>(millis() - t));
       return now;
     }
     delay(50);
   }
   esp_sntp_stop();
-  midad_logf("sntp: no answer in %lu ms", static_cast<unsigned long>(timeoutMs));
+  rahl_logf("sntp: no answer in %lu ms", static_cast<unsigned long>(timeoutMs));
   return 0;
 }
 
@@ -265,10 +265,10 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     return -1;
   }
   const int code = http.GET();
-  midad_devlogf("https %s: %d after %lu ms%s", path, code, static_cast<unsigned long>(millis() - tStart), verify ? "" : " (unverified)");
+  rahl_devlogf("https %s: %d after %lu ms%s", path, code, static_cast<unsigned long>(millis() - tStart), verify ? "" : " (unverified)");
   if (code <= 0) {
     setWhy(why, whyCap, "Could not reach the update server (%s).", http.errorToString(code).c_str());
-    midad_logf("https %s%s: %s", path, verify ? "" : " (unverified)", http.errorToString(code).c_str());
+    rahl_logf("https %s%s: %s", path, verify ? "" : " (unverified)", http.errorToString(code).c_str());
     http.end();
     return code < 0 ? code : -1;
   }
@@ -356,7 +356,7 @@ int fetch(const char* path, bool verify, size_t expect, Sink sink, Progress prog
     }
   }
   http.end();
-  midad_devlogf("https %s: %u bytes in %lu ms%s", path, static_cast<unsigned>(done), static_cast<unsigned long>(millis() - tStart),
+  rahl_devlogf("https %s: %u bytes in %lu ms%s", path, static_cast<unsigned>(done), static_cast<unsigned long>(millis() - tStart),
                 ok ? "" : " (incomplete)");
   if (!ok) {
     if (cancelled()) setWhy(why, whyCap, "Cancelled.");
