@@ -725,7 +725,7 @@ impl App {
                 self.update_found(&info);
                 match info {
                     UpdateInfo::UpToDate => {
-                        let mut l = String::from("Midad is up to date (");
+                        let mut l = String::from("Rahl is up to date (");
                         l.push_str(self.firmware.0);
                         l.push_str(").");
                         let _ = self.notice("Updates", alloc::vec![l], Screen::Network { cursor: 0 });
@@ -965,7 +965,7 @@ impl App {
                     };
                     ui.preference_row(i as u16, label, &value);
                 }
-                let mut v = String::from("This is Midad ");
+                let mut v = String::from("This is Rahl ");
                 v.push_str(self.firmware.0);
                 let _ = write!(v, " (build {}).", self.firmware.1);
                 let mut l = String::from("Clock set: ");

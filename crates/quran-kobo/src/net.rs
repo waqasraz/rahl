@@ -29,7 +29,7 @@ use crate::sys::Log;
 use crate::watchdog::{self, Phase};
 
 const CTRL_DIR: &str = "/var/run/wpa_supplicant";
-const CONF: &str = "/tmp/midad-wpa.conf";
+const CONF: &str = "/tmp/rahl-wpa.conf";
 pub const UPDATE_TARBALL: &str = "/mnt/onboard/.kobo/KoboRoot.tgz";
 
 /// Run a command, wait at most `timeout`, return its stdout. The stock
@@ -75,7 +75,7 @@ struct Ctrl {
 impl Ctrl {
     fn open(iface: &str) -> io::Result<Ctrl> {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let local = PathBuf::from(format!("/tmp/midad-wpa-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let local = PathBuf::from(format!("/tmp/rahl-wpa-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         let _ = fs::remove_file(&local);
         let sock = UnixDatagram::bind(&local)?;
         let ctrl = Ctrl { sock, local };
@@ -209,7 +209,7 @@ pub fn parse_scan_results(text: &str) -> Vec<Network> {
 fn psk_hex(ssid: &str, passphrase: &str) -> String {
     let mut key = [0u8; 32];
     pbkdf2::pbkdf2_hmac::<sha1::Sha1>(passphrase.as_bytes(), ssid.as_bytes(), 4096, &mut key);
-    midad_ota::hex(&key)
+    rahl_ota::hex(&key)
 }
 
 /// The private wpa_supplicant config: the control socket, and the network
@@ -218,7 +218,7 @@ fn write_conf(w: Option<&WifiConfig>) -> io::Result<()> {
     let mut c = format!("ctrl_interface={CTRL_DIR}\nupdate_config=0\n");
     if let Some(w) = w {
         c.push_str("network={\n");
-        c.push_str(&format!("\tssid={}\n\tscan_ssid=1\n", midad_ota::hex(w.ssid.as_bytes())));
+        c.push_str(&format!("\tssid={}\n\tscan_ssid=1\n", rahl_ota::hex(w.ssid.as_bytes())));
         if w.password.is_empty() {
             c.push_str("\tkey_mgmt=NONE\n");
         } else if w.password.len() == 64 && w.password.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -512,29 +512,29 @@ pub fn now() -> Option<i64> {
 /// The same in milliseconds.
 pub fn now_ms() -> Option<i64> {
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
-    (ms >= (midad_ota::TIME_FLOOR - 86_400) * 1000).then_some(ms)
+    (ms >= (rahl_ota::TIME_FLOOR - 86_400) * 1000).then_some(ms)
 }
 
 /// The update check's verdict for this device and pack.
-pub fn check_update(client: &midad_net::Client, pack_version: u16, log: &Log) -> Result<(UpdateInfo, Option<midad_ota::Manifest>), String> {
+pub fn check_update(client: &rahl_net::Client, pack_version: u16, log: &Log) -> Result<(UpdateInfo, Option<rahl_ota::Manifest>), String> {
     let _phase = watchdog::enter(Phase::Net, 0);
-    let m = midad_net::latest(client, midad_ota::DEVICE_KOBO, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, &[]).map_err(|e| format!("{e}"))?;
-    log.line(&format!("update: server has build {} ({}), this is {}", m.build, m.version, midad_ota::BUILD));
-    Ok(match midad_ota::verdict(&m, midad_ota::DEVICE_KOBO, midad_ota::CHANNEL_STABLE, midad_ota::BUILD, pack_version) {
-        midad_ota::Verdict::Newer => (UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() }, Some(m)),
-        midad_ota::Verdict::NeedsPack { min, max } => (UpdateInfo::NeedsPack { version: m.version.clone(), min, max }, None),
-        midad_ota::Verdict::UpToDate => (UpdateInfo::UpToDate, None),
-        midad_ota::Verdict::Mismatch => return Err("The server sent a release for another device.".into()),
+    let m = rahl_net::latest(client, rahl_ota::DEVICE_KOBO, rahl_ota::CHANNEL_STABLE, rahl_ota::BUILD, &[]).map_err(|e| format!("{e}"))?;
+    log.line(&format!("update: server has build {} ({}), this is {}", m.build, m.version, rahl_ota::BUILD));
+    Ok(match rahl_ota::verdict(&m, rahl_ota::DEVICE_KOBO, rahl_ota::CHANNEL_STABLE, rahl_ota::BUILD, pack_version) {
+        rahl_ota::Verdict::Newer => (UpdateInfo::Available { build: m.build, version: m.version.clone(), size: m.size, notes: m.notes.clone() }, Some(m)),
+        rahl_ota::Verdict::NeedsPack { min, max } => (UpdateInfo::NeedsPack { version: m.version.clone(), min, max }, None),
+        rahl_ota::Verdict::UpToDate => (UpdateInfo::UpToDate, None),
+        rahl_ota::Verdict::Mismatch => return Err("The server sent a release for another device.".into()),
     })
 }
 
 /// Download `m` (a signed KoboRoot.tgz) into `.kobo/` for rcS to install
 /// at the next boot. `progress(done, total)` is called as it arrives.
-pub fn stage_update(client: &midad_net::Client, m: &midad_ota::Manifest, log: &Log, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
+pub fn stage_update(client: &rahl_net::Client, m: &rahl_ota::Manifest, log: &Log, mut progress: impl FnMut(u64, u64)) -> Result<(), String> {
     let part = PathBuf::from(format!("{UPDATE_TARBALL}.part"));
     let mut f = fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
     let mut last = Instant::now();
-    let r = midad_net::download(
+    let r = rahl_net::download(
         client,
         m,
         |chunk| {

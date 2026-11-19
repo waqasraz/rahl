@@ -1,6 +1,6 @@
 //! Host implementations of the `x4_*` platform calls, so the library's
 //! tests exercise the real pack. `/quran/...` maps to `out/pack/...` and
-//! `/midad/...` to `target/midad_host/...` under the repository root.
+//! `/rahl/...` to `target/rahl_host/...` under the repository root.
 
 use std::ffi::{c_char, CStr};
 use std::fs;
@@ -21,8 +21,8 @@ fn map(path: *const c_char) -> Option<PathBuf> {
     let root = BASE.lock().unwrap().clone().unwrap_or_else(|| PathBuf::from("."));
     if let Some(rest) = p.strip_prefix("/quran/") {
         Some(root.join("out/pack").join(rest))
-    } else if let Some(rest) = p.strip_prefix("/midad/") {
-        let dir = root.join("target/midad_host");
+    } else if let Some(rest) = p.strip_prefix("/rahl/") {
+        let dir = root.join("target/rahl_host");
         let _ = fs::create_dir_all(&dir);
         Some(dir.join(rest))
     } else {
@@ -72,7 +72,7 @@ pub extern "C" fn x4_file_write(path: *const c_char, buf: *const u8, len: u32) -
 #[no_mangle]
 pub extern "C" fn x4_log(msg: *const u8, len: usize) {
     let s = unsafe { std::slice::from_raw_parts(msg, len) };
-    eprintln!("[midad] {}", String::from_utf8_lossy(s));
+    eprintln!("[rahl] {}", String::from_utf8_lossy(s));
 }
 
 #[no_mangle]

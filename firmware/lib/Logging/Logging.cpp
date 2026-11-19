@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-// From the quran-x4 library's platform contract (include/midad.h); declared
+// From the quran-x4 library's platform contract (include/rahl.h); declared
 // here because PlatformIO builds lib/ without the project include path.
 extern "C" void x4_log(const uint8_t* msg, size_t len);
 

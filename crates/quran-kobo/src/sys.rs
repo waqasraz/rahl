@@ -24,10 +24,10 @@ use crate::watchdog::{self, Phase};
 /// factory-reset screen.
 ///
 /// Past its cap (1 MB; 4 MB with the developer log) the file moves to
-/// `midad.1.log`, replacing the one before, so the last cap's worth of
+/// `rahl.1.log`, replacing the one before, so the last cap's worth of
 /// history is always there.
 ///
-/// The developer log (`devlog=1` in midad.cfg, for test devices) stamps
+/// The developer log (`devlog=1` in rahl.cfg, for test devices) stamps
 /// every line with the local wall-clock time, and the reader logs more
 /// through [`Log::dev_line`]: input-to-panel latencies, vitals once a
 /// minute, what a sleep cost the battery, how long each network step
@@ -88,7 +88,7 @@ impl Log {
         }
     }
 
-    /// `midad.log` → `midad.1.log` (the one before it goes). A rename that
+    /// `rahl.log` → `rahl.1.log` (the one before it goes). A rename that
     /// fails leaves both files as they were.
     fn rotate(&self) {
         let _ = fs::rename(&self.path, self.path.with_extension("1.log"));
@@ -169,7 +169,7 @@ impl Stamper {
         }
         let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) else { return String::new() };
         let secs = d.as_secs() as i64;
-        if secs < midad_ota::TIME_FLOOR - 86_400 {
+        if secs < rahl_ota::TIME_FLOOR - 86_400 {
             return String::new();
         }
         let Ok(tz) = self.tz.lock().map(|z| *z) else { return String::new() };

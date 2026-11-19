@@ -1,7 +1,7 @@
 //! Public keys whose signatures a device accepts.
 //!
 //! The release key's seed is the GitHub Actions secret `OTA_SIGNING_KEY`
-//! (made with `midad-release keygen`, 2026-10-30). To rotate it, add the new
+//! (made with `rahl-release keygen`, 2026-10-30). To rotate it, add the new
 //! key here, ship a build signed with the old one, then switch CI to the new
 //! seed and drop the old key in a later build. A device whose build does not
 //! know the current key can only be updated over USB.

@@ -1,4 +1,4 @@
-// Midād on the Xteink X4 family: hardware glue around the quran-x4 library.
+// Raḥl on the Xteink X4 family: hardware glue around the quran-x4 library.
 //
 // The FreeInk SDK (firmware/freeink-sdk, MIT) owns the panel, the buttons,
 // the touch controller, the SD card, the front light and deep sleep; the
@@ -34,7 +34,7 @@
 // Updates go into the other app slot and stay on trial until the new build
 // draws its first screen (ota.cpp).
 //
-// Config keys read here (/midad/midad.cfg): rotate=1|2 (CW default),
+// Config keys read here (/rahl/rahl.cfg): rotate=1|2 (CW default),
 // idle_sleep_min=10, usb_auto_s=20, log=1, antialias=1, touch_mirror_x,
 // touch_mirror_y (0/1), devlog=0 (the developer log on a test device,
 // devlog.h and docs/x4.md), devlog_stall_ms=100. The reader library reads
@@ -43,6 +43,7 @@
 // USB PHY selection registers: the OTG stack (USB drive mode) takes the
 // internal PHY, and the choice lives in the RTC domain, so it survives
 // esp_restart. See usbPhyToSerialJtag().
+#include <vector>
 #include <hal/gpio_ll.h>
 #include <soc/gpio_struct.h>
 #include <soc/rtc_cntl_reg.h>
@@ -75,14 +76,14 @@ static void usbPhyToSerialJtag();  // defined above setup()
 #include <sys/time.h>
 
 #include "devlog.h"
-#include "midad.h"
+#include "rahl.h"
 #include "net.h"
 #include "ota.h"
 #include "panel.h"
 #include "rtcclock.h"
 
-#ifndef MIDAD_VERSION
-#define MIDAD_VERSION "dev"
+#ifndef RAHL_VERSION
+#define RAHL_VERSION "dev"
 #endif
 
 // The reader runs on the Arduino loop task; the renderer and ttf-parser
@@ -94,7 +95,7 @@ SET_LOOP_TASK_STACK_SIZE(64 * 1024);
 // drawn a screen, so a build that cannot is rolled back (ota.cpp).
 extern "C" bool verifyRollbackLater() { return true; }
 
-// The id updates are fetched for (midad-ota device ids).
+// The id updates are fetched for (rahl-ota device ids).
 #if FREEINK_DEVICE_X4CLASSIC
 static constexpr const char* kDeviceId = "x4c";
 #else
@@ -109,11 +110,11 @@ static BatteryMonitor battery;
 static freeink::UsbMassStorage usbMsc;
 #endif
 
-static midad_reader* reader = nullptr;
+static rahl_reader* reader = nullptr;
 static uint8_t* planeBase = nullptr;
 static uint8_t* planeLsb = nullptr;
 static uint8_t* planeMsb = nullptr;
-static int rotation = MIDAD_ROT_CW;
+static int rotation = RAHL_ROT_CW;
 static bool antialias = true;
 static bool touchMirrorX = false;
 static bool touchMirrorY = false;
@@ -126,7 +127,7 @@ static uint32_t lastBackPress = 0;
 static bool backLongFired = false;
 static bool usbWasPresent = false;
 
-// Every midad_* call on `reader`, and every card access, happens under this
+// Every rahl_* call on `reader`, and every card access, happens under this
 // lock: the prefetch task renders the neighbouring pages on the other core
 // while this core waits on the panel (SdFat and the library are not
 // thread-safe on their own).
@@ -137,13 +138,13 @@ static TaskHandle_t prefetchTask = nullptr;
 // new screen).
 static bool inputHold = false;
 static void holdPrefetch() {
-  if (!inputHold) midad_prefetch_pause(1);
+  if (!inputHold) rahl_prefetch_pause(1);
   inputHold = true;
 }
 static void releasePrefetch() {
   if (!inputHold) return;
   inputHold = false;
-  midad_prefetch_pause(0);
+  rahl_prefetch_pause(0);
   if (prefetchTask) xTaskNotifyGive(prefetchTask);
 }
 // The loop's side: when the prefetch holds the lock, it is asked to stop
@@ -158,9 +159,9 @@ struct Locked {
   Locked() {
     if (xSemaphoreTake(readerLock, 0) != pdTRUE) {
       waited = true;
-      midad_prefetch_pause(1);
+      rahl_prefetch_pause(1);
       xSemaphoreTake(readerLock, portMAX_DELAY);
-      midad_prefetch_pause(0);
+      rahl_prefetch_pause(0);
     }
   }
   ~Locked() {
@@ -174,9 +175,9 @@ static bool readerWaited = false;
 void reader_lock() {
   bool waited = xSemaphoreTake(readerLock, 0) != pdTRUE;
   if (waited) {
-    midad_prefetch_pause(1);
+    rahl_prefetch_pause(1);
     xSemaphoreTake(readerLock, portMAX_DELAY);
-    midad_prefetch_pause(0);
+    rahl_prefetch_pause(0);
   }
   readerWaited = waited;
 }
@@ -321,7 +322,7 @@ static constexpr uint32_t kPowerRescueMs = 10000;
       card = took = true;
     }
   }
-  midad_log_rescue(line, card, 500);
+  rahl_log_rescue(line, card, 500);
   if (took) xSemaphoreGive(readerLock);
   holdPowerLatch();  // or on battery the restart is a power-off
   esp_restart();
@@ -380,36 +381,36 @@ struct BootMarks {
       if (w > 0) len += static_cast<size_t>(w);
     }
     buf[sizeof buf - 1] = 0;
-    midad_devlogf("boot timeline (ms since the app started): %s", buf);
+    rahl_devlogf("boot timeline (ms since the app started): %s", buf);
   }
 };
 static BootMarks bootMarks;
 
 static const char* evName(int ev) {
   switch (ev) {
-    case MIDAD_EV_NEXT:
+    case RAHL_EV_NEXT:
       return "next";
-    case MIDAD_EV_PREV:
+    case RAHL_EV_PREV:
       return "prev";
-    case MIDAD_EV_MENU:
+    case RAHL_EV_MENU:
       return "menu";
-    case MIDAD_EV_UP:
+    case RAHL_EV_UP:
       return "up";
-    case MIDAD_EV_DOWN:
+    case RAHL_EV_DOWN:
       return "down";
-    case MIDAD_EV_SELECT:
+    case RAHL_EV_SELECT:
       return "select";
-    case MIDAD_EV_BACK:
+    case RAHL_EV_BACK:
       return "back";
-    case MIDAD_EV_DIGIT:
+    case RAHL_EV_DIGIT:
       return "digit";
-    case MIDAD_EV_BOOKMARK:
+    case RAHL_EV_BOOKMARK:
       return "bookmark";
-    case MIDAD_EV_TAP:
+    case RAHL_EV_TAP:
       return "tap";
-    case MIDAD_EV_SWIPE:
+    case RAHL_EV_SWIPE:
       return "swipe";
-    case MIDAD_EV_SCROLL:
+    case RAHL_EV_SCROLL:
       return "scroll";
     default:
       return "?";
@@ -448,7 +449,7 @@ static void show(bool full, bool gray) {
 void panel_message(const char* l1, const char* l2, const char* l3) {
   if (!planeBase) return;
   planesArePage = false;
-  midad_message(planeBase, rotation, l1, l2, l3);
+  rahl_message(planeBase, rotation, l1, l2, l3);
   show(true, false);
 }
 
@@ -461,7 +462,7 @@ static void messageLocked(const char* l1, const char* l2, const char* l3) {
   planesArePage = false;
   {
     Locked lock;
-    midad_message(planeBase, rotation, l1, l2, l3);
+    rahl_message(planeBase, rotation, l1, l2, l3);
   }
   show(true, false);
 }
@@ -477,13 +478,13 @@ static void redraw(bool full, bool keepPrefetch) {
   bool reading;
   {
     Locked lock;
-    kind = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
+    kind = rahl_render(reader, planeBase, planeLsb, planeMsb, rotation);
     if (kind < 0) {
       planesArePage = false;
-      logf("render failed: %s", midad_error());
+      logf("render failed: %s", rahl_error());
       return;
     }
-    reading = midad_is_reading(reader) != 0;
+    reading = rahl_is_reading(reader) != 0;
   }
   planesArePage = reading;
   planesGray = kind == 0 && antialias;
@@ -506,7 +507,7 @@ static void redraw(bool full, bool keepPrefetch) {
 // Core-pinned worker: on each notification, prefetch until the library has
 // nothing left to do, one slice per lock hold. A slice draws or converts
 // part of a neighbouring page and ends after 30 ms, or after the glyph it
-// is on as soon as anyone waits for the lock (midad_prefetch_pause), so a
+// is on as soon as anyone waits for the lock (rahl_prefetch_pause), so a
 // key press gets in even when its frame is cached; a page half drawn is
 // picked up where it stopped, or finished by the render that needs it.
 static void prefetchTaskFn(void*) {
@@ -515,7 +516,7 @@ static void prefetchTaskFn(void*) {
     for (;;) {
       int more;
       xSemaphoreTake(readerLock, portMAX_DELAY);
-      more = midad_prefetch(reader);
+      more = rahl_prefetch(reader);
       xSemaphoreGive(readerLock);
       if (!more) break;
       delay(1);
@@ -527,7 +528,7 @@ static void prefetchTaskFn(void*) {
 
 // Panel-native normalized touch (0..1 on the 800x480 scan) → portrait pixels.
 static void touchToPortrait(float nx, float ny, int& x, int& y) {
-  if (rotation == MIDAD_ROT_CCW) {
+  if (rotation == RAHL_ROT_CCW) {
     x = static_cast<int>(ny * PORTRAIT_W);
     y = static_cast<int>((1.0f - nx) * PORTRAIT_H);
   } else {
@@ -682,18 +683,18 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
     static const char* const kKeys[] = {"back", "confirm", "left", "right", "left side", "right side", "power"};
     const uint32_t late = millis() - f.ms;
     for (uint8_t b = 0; b < 7; b++) {
-      if (pressed(b)) midad_devlogf("key %s down (%lu ms ago)", kKeys[b], static_cast<unsigned long>(late));
-      if (released(b)) midad_devlogf("key %s up (%lu ms ago)", kKeys[b], static_cast<unsigned long>(late));
+      if (pressed(b)) rahl_devlogf("key %s down (%lu ms ago)", kKeys[b], static_cast<unsigned long>(late));
+      if (released(b)) rahl_devlogf("key %s up (%lu ms ago)", kKeys[b], static_cast<unsigned long>(late));
     }
 #if FREEINK_CAP_TOUCH
     if (f.touchDown) {
       touchDownMs = now;
       int x, y;
       touchToPortrait(f.tx, f.ty, x, y);
-      midad_devlogf("touch down %d,%d (%lu ms ago)", x, y, static_cast<unsigned long>(late));
+      rahl_devlogf("touch down %d,%d (%lu ms ago)", x, y, static_cast<unsigned long>(late));
     }
-    if (f.touchUp) midad_devlogf("touch up after %lu ms", static_cast<unsigned long>(now - touchDownMs));
-    if (f.homeDown) midad_devlogf("home pad down");
+    if (f.touchUp) rahl_devlogf("touch up after %lu ms", static_cast<unsigned long>(now - touchDownMs));
+    if (f.homeDown) rahl_devlogf("home pad down");
 #endif
   }
 
@@ -717,13 +718,13 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
 
   // Side keys: Left (BTN_UP) turns forward, Right (BTN_DOWN) back; the
   // reader applies the direction setting and moves list cursors itself.
-  if (pressed(InputManager::BTN_UP)) out.push(MIDAD_EV_NEXT);
-  if (pressed(InputManager::BTN_DOWN)) out.push(MIDAD_EV_PREV);
+  if (pressed(InputManager::BTN_UP)) out.push(RAHL_EV_NEXT);
+  if (pressed(InputManager::BTN_DOWN)) out.push(RAHL_EV_PREV);
   // Bottom cluster (X4 Classic, X4 and X3): Left/Right page too so a
   // one-handed grip works either way; Confirm selects / opens the menu.
-  if (pressed(InputManager::BTN_LEFT)) out.push(MIDAD_EV_NEXT);
-  if (pressed(InputManager::BTN_RIGHT)) out.push(MIDAD_EV_PREV);
-  if (pressed(InputManager::BTN_CONFIRM)) out.push(MIDAD_EV_SELECT);
+  if (pressed(InputManager::BTN_LEFT)) out.push(RAHL_EV_NEXT);
+  if (pressed(InputManager::BTN_RIGHT)) out.push(RAHL_EV_PREV);
+  if (pressed(InputManager::BTN_CONFIRM)) out.push(RAHL_EV_SELECT);
   // Back: short = back, held one second = toggle bookmark (fires once,
   // while held from checkHolds, or here when the release shows the hold).
   if (pressed(InputManager::BTN_BACK)) {
@@ -731,29 +732,29 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
     backLongFired = false;
   }
   if (released(InputManager::BTN_BACK)) {
-    if (lastBackPress && !backLongFired) out.push(msSince(lastBackPress, now) >= 1000 ? MIDAD_EV_BOOKMARK : MIDAD_EV_BACK);
+    if (lastBackPress && !backLongFired) out.push(msSince(lastBackPress, now) >= 1000 ? RAHL_EV_BOOKMARK : RAHL_EV_BACK);
     lastBackPress = 0;
   }
 
 #if FREEINK_CAP_TOUCH
   // Capacitive Home pad (X4 Pro): tap = menu, hold = bookmark.
-  if (f.homeTap) out.push(MIDAD_EV_MENU);
-  if (f.homeLong) out.push(MIDAD_EV_BOOKMARK);
+  if (f.homeTap) out.push(RAHL_EV_MENU);
+  if (f.homeLong) out.push(RAHL_EV_BOOKMARK);
   if (f.swipe) {
     int x0, y0, x1, y1;
     touchToPortrait(f.nx, f.ny, x0, y0);
     touchToPortrait(f.ex, f.ey, x1, y1);
     const int dx = x1 - x0, dy = y1 - y0;
     if (abs(dx) >= abs(dy)) {
-      out.push(MIDAD_EV_SWIPE, dx);
+      out.push(RAHL_EV_SWIPE, dx);
     } else {
-      out.push(MIDAD_EV_SCROLL, dy < 0 ? 1 : 0);
+      out.push(RAHL_EV_SCROLL, dy < 0 ? 1 : 0);
     }
     logf("swipe (%d,%d)->(%d,%d)", x0, y0, x1, y1);
   } else if (f.tap) {
     int x, y;
     touchToPortrait(f.nx, f.ny, x, y);
-    out.push(MIDAD_EV_TAP, x, y);
+    out.push(RAHL_EV_TAP, x, y);
     logf("tap %d,%d (raw %.3f,%.3f)", x, y, f.nx, f.ny);
   }
 #endif
@@ -768,7 +769,7 @@ static bool checkHolds(Pending& out, uint32_t* at) {
   if (lastBackPress && !backLongFired && keyDown(InputManager::BTN_BACK) && msSince(lastBackPress, now) >= 1000) {
     backLongFired = true;
     if (out.n < 8) at[out.n] = now;
-    out.push(MIDAD_EV_BOOKMARK);
+    out.push(RAHL_EV_BOOKMARK);
   }
   if (powerIgnoreUntilRelease && !keyDown(InputManager::BTN_POWER) && !powerKeyDown()) {
     powerIgnoreUntilRelease = false;
@@ -786,7 +787,7 @@ static bool checkHolds(Pending& out, uint32_t* at) {
 // syncs), or 0 while it was never set.
 static int64_t clockNow() {
   const int64_t t = static_cast<int64_t>(time(nullptr));
-  return t >= midad_time_floor() - 86400 ? t : 0;
+  return t >= rahl_time_floor() - 86400 ? t : 0;
 }
 
 static int batteryPercent() {
@@ -798,8 +799,8 @@ static int batteryPercent() {
 static void pushTime(bool withBattery) {
   const int b = withBattery ? batteryPercent() : -2;
   Locked lock;
-  midad_set_time(reader, clockNow());
-  if (b != -2) midad_set_battery(reader, b);
+  rahl_set_time(reader, clockNow());
+  if (b != -2) rahl_set_battery(reader, b);
 }
 
 static bool usbPresent();
@@ -809,7 +810,7 @@ static void redraw(bool full, bool keepPrefetch = false);
 // Under the reader lock.
 static void syncLogZone() {
   char posix[96];
-  midad_zone_posix(reader, posix, sizeof posix);
+  rahl_zone_posix(reader, posix, sizeof posix);
   devlog::setZone(posix);
 }
 
@@ -822,9 +823,9 @@ static void installProgress(size_t done, size_t total) {
   int res;
   {
     Locked lock;
-    res = midad_reply_progress(reader, done, total);
+    res = rahl_reply_progress(reader, done, total);
   }
-  if (res & MIDAD_RESULT_REDRAW) redraw(false);
+  if (res & RAHL_RESULT_REDRAW) redraw(false);
 }
 
 // "key=value" lines of /v1/time.
@@ -844,11 +845,11 @@ static void timeFields(char* body, int64_t* unix, char* tz, size_t tzCap, char* 
 static int fetchManifest(char* buf, size_t cap, size_t* len, char* why, size_t whyCap) {
   char path[96];
   snprintf(path, sizeof path, "/v1/manifest/%s/stable?build=%lu", kDeviceId,
-           static_cast<unsigned long>(midad_version(nullptr, 0)));
+           static_cast<unsigned long>(rahl_version(nullptr, 0)));
   return net::get(path, buf, cap, len, why, whyCap);
 }
 
-// Do one request and answer it; returns the answer's MIDAD_RESULT_* bits.
+// Do one request and answer it; returns the answer's RAHL_RESULT_* bits.
 // An installed update restarts the device and never returns.
 static int doRequest(int req, bool background) {
   static char buf[4096];
@@ -857,25 +858,25 @@ static int doRequest(int req, bool background) {
   int has;
   {
     Locked lock;
-    has = midad_wifi_target(reader, ssid, sizeof ssid, pass, sizeof pass);
+    has = rahl_wifi_target(reader, ssid, sizeof ssid, pass, sizeof pass);
   }
   auto fail = [](const char* w) {
     Locked lock;
-    return midad_reply_failed(reader, w);
+    return rahl_reply_failed(reader, w);
   };
-  if (req == MIDAD_REQ_SCAN) {
+  if (req == RAHL_REQ_SCAN) {
     if (net::scan(buf, sizeof buf) < 0) return fail("Wi-Fi could not look for networks.");
     Locked lock;
-    return midad_reply_networks(reader, buf);
+    return rahl_reply_networks(reader, buf);
   }
   if (!has) return fail("No Wi-Fi network is set up.");
   if (!net::join(ssid, pass, why, sizeof why)) return fail(why);
   switch (req) {
-    case MIDAD_REQ_JOIN: {
+    case RAHL_REQ_JOIN: {
       Locked lock;
-      return midad_reply_joined(reader);
+      return rahl_reply_joined(reader);
     }
-    case MIDAD_REQ_SYNC: {
+    case RAHL_REQ_SYNC: {
       const int64_t before = clockNow();
       const uint32_t t0 = millis();
       int64_t now = net::sntpTime(8000);
@@ -883,7 +884,7 @@ static int doRequest(int req, bool background) {
       int zoneAuto;
       {
         Locked lock;
-        zoneAuto = midad_zone_auto(reader);
+        zoneAuto = rahl_zone_auto(reader);
       }
       // The server's clock when NTP is blocked; its time-zone guess when
       // the zone is automatic.
@@ -892,7 +893,7 @@ static int doRequest(int req, bool background) {
         if (net::get("/v1/time", buf, sizeof buf, &len, why, sizeof why) == 200) {
           int64_t unix = 0;
           timeFields(buf, &unix, tz, sizeof tz, posix, sizeof posix);
-          if (now == 0 && unix >= midad_time_floor()) {
+          if (now == 0 && unix >= rahl_time_floor()) {
             now = unix;
             struct timeval tv = {static_cast<time_t>(now), 0};
             settimeofday(&tv, nullptr);
@@ -910,25 +911,25 @@ static int doRequest(int req, bool background) {
         return fail("The clock chip did not take the time; try again.");
       }
       Locked lock;
-      const int res = midad_reply_time(reader, now, tz, posix);
+      const int res = rahl_reply_time(reader, now, tz, posix);
       syncLogZone();
       return res;
     }
-    case MIDAD_REQ_CHECK: {
+    case RAHL_REQ_CHECK: {
       size_t len = 0;
       const int code = fetchManifest(buf, sizeof buf, &len, why, sizeof why);
       if (code == 404) return fail("The update server has no release for this reader yet.");
       if (code != 200) return fail(why);
       Locked lock;
-      return midad_reply_manifest(reader, reinterpret_cast<const uint8_t*>(buf), len);
+      return rahl_reply_manifest(reader, reinterpret_cast<const uint8_t*>(buf), len);
     }
-    case MIDAD_REQ_INSTALL: {
+    case RAHL_REQ_INSTALL: {
       const int pct = batteryPercent();
       if (!usbPresent() && pct >= 0 && pct < 25) return fail("Charge the reader to 25% or more (or plug it in) first.");
       bool known;
       {
         Locked lock;
-        known = midad_update_file(reader, nullptr, 0, nullptr, nullptr) != 0;
+        known = rahl_update_file(reader, nullptr, 0, nullptr, nullptr) != 0;
       }
       if (!known) {
         // After a restart the app remembers the version it found, not the
@@ -940,7 +941,7 @@ static int doRequest(int req, bool background) {
         int res = 0, ready;
         {
           Locked lock;
-          ready = midad_take_manifest(reader, reinterpret_cast<const uint8_t*>(buf), len, &res);
+          ready = rahl_take_manifest(reader, reinterpret_cast<const uint8_t*>(buf), len, &res);
         }
         if (!ready) return res;
       }
@@ -948,8 +949,8 @@ static int doRequest(int req, bool background) {
       net::off();
       {
         Locked lock;
-        midad_save(reader);
-        midad_log_flush(true);
+        rahl_save(reader);
+        rahl_log_flush(true);
       }
       if (!background) messageLocked("UPDATE INSTALLED", "Restarting into the new version.", nullptr);
       delay(300);
@@ -973,21 +974,21 @@ static void serveRequests(bool background) {
     {
       Locked lock;
       // The upkeep gives way to the power key; what it still had queued is
-      // dropped (the next one is due in six hours, see midad_upkeep_at).
+      // dropped (the next one is due in six hours, see rahl_upkeep_at).
       if (background && wakeRequested()) {
-        while (midad_take_request(reader) != MIDAD_REQ_NONE) {
+        while (rahl_take_request(reader) != RAHL_REQ_NONE) {
         }
         logf("upkeep stopped: the power key");
         break;
       }
-      req = midad_take_request(reader);
+      req = rahl_take_request(reader);
     }
-    if (req == MIDAD_REQ_NONE) break;
+    if (req == RAHL_REQ_NONE) break;
     any = true;
     logf("request %d%s", req, background ? " (upkeep)" : "");
     const int res = doRequest(req, background);
     pushTime(false);
-    if (!background && (res & MIDAD_RESULT_REDRAW)) redraw((res & MIDAD_RESULT_FULL) != 0);
+    if (!background && (res & RAHL_RESULT_REDRAW)) redraw((res & RAHL_RESULT_FULL) != 0);
   }
   if (any) net::off();
 }
@@ -1001,13 +1002,13 @@ static void upkeep() {
   const int before = devlog::on() ? batteryPercent() : -1;
   {
     Locked lock;
-    midad_start_upkeep(reader);
+    rahl_start_upkeep(reader);
   }
   net::setCancel(wakeRequested);
   serveRequests(true);
   net::setCancel(nullptr);
   if (devlog::on()) {
-    midad_devlogf("upkeep: %s after %lu ms, battery %d%% -> %d%%", wakeRequested() ? "stopped" : "done",
+    rahl_devlogf("upkeep: %s after %lu ms, battery %d%% -> %d%%", wakeRequested() ? "stopped" : "done",
                   static_cast<unsigned long>(millis() - t), before, batteryPercent());
   }
 }
@@ -1029,8 +1030,8 @@ static void applyFrontlight() {
   int bri, warm;
   {
     Locked lock;
-    bri = midad_get(reader, MIDAD_GET_BRIGHTNESS);
-    warm = midad_get(reader, MIDAD_GET_WARMTH);
+    bri = rahl_get(reader, RAHL_GET_BRIGHTNESS);
+    warm = rahl_get(reader, RAHL_GET_WARMTH);
   }
   if (bri <= 0) {
     frontlight.off();
@@ -1048,11 +1049,11 @@ static int showSleepScreen(int64_t t) {
   planesArePage = false;
   {
     Locked lock;
-    midad_set_time(reader, t);
-    kind = midad_sleep_screen(reader, planeBase, planeLsb, planeMsb, rotation);
+    rahl_set_time(reader, t);
+    kind = rahl_sleep_screen(reader, planeBase, planeLsb, planeMsb, rotation);
     if (kind < 0) {
       // No card: leave the page on the panel, not whatever prompt was up.
-      const int k = midad_render(reader, planeBase, planeLsb, planeMsb, rotation);
+      const int k = rahl_render(reader, planeBase, planeLsb, planeMsb, rotation);
       if (k >= 0) kind = k;  // not the clock (no 4 bit)
     }
   }
@@ -1063,11 +1064,11 @@ static int showSleepScreen(int64_t t) {
 // ---------------------------------------------------------------- wake frame
 
 // The page as it was on the panel when the reader went to sleep, kept in
-// memory and on the card under its midad_wake_key (with this firmware
+// memory and on the card under its rahl_wake_key (with this firmware
 // image, the turn and the tones mixed in). A wake whose key still matches
 // puts it straight back up, before the reader has loaded a font or drawn
 // a glyph: the panel starts changing within a second of the press.
-static constexpr const char* kWakeFile = "/midad/wake.bin";
+static constexpr const char* kWakeFile = "/rahl/wake.bin";
 static constexpr char kWakeMagic[4] = {'M', 'W', 'K', '1'};
 
 struct WakeHeader {
@@ -1092,7 +1093,7 @@ static bool wakeAlloc() {
 
 // Under the reader lock. 0 off the page.
 static uint64_t wakeKeyLocked() {
-  uint64_t h = midad_wake_key(reader);
+  uint64_t h = rahl_wake_key(reader);
   if (!h) return 0;
   // FNV-1a over what the library does not know.
   auto mix = [&h](uint8_t b) {
@@ -1215,13 +1216,13 @@ static void goToSleep(const char* why, bool keyAsked) {
   int due, wantClock, wantProgress;
   {
     Locked lock;
-    due = midad_upkeep_due(reader) && !upkeepTried;
-    wantClock = midad_get(reader, MIDAD_GET_SLEEP_CLOCK) == 1;
-    wantProgress = midad_get(reader, MIDAD_GET_SLEEP_PROGRESS) == 1;
-    logf("sleep (%s), page %u", why, midad_page(reader));
+    due = rahl_upkeep_due(reader) && !upkeepTried;
+    wantClock = rahl_get(reader, RAHL_GET_SLEEP_CLOCK) == 1;
+    wantProgress = rahl_get(reader, RAHL_GET_SLEEP_PROGRESS) == 1;
+    logf("sleep (%s), page %u", why, rahl_page(reader));
     {
       devlog::Stage stage("state save");
-      midad_save(reader);
+      rahl_save(reader);
     }
     // Before the sleep screen replaces it: the page, for a quick wake.
     devlog::Stage stage("wake frame keep");
@@ -1262,7 +1263,7 @@ static void goToSleep(const char* why, bool keyAsked) {
     pushTime(true);
     {
       Locked lock;
-      midad_save(reader);  // the try: a failing upkeep waits before the next
+      rahl_save(reader);  // the try: a failing upkeep waits before the next
     }
     // The clock set for the first time: the clock face can show, and the
     // reading progress gains its days and finishing date.
@@ -1279,21 +1280,21 @@ static void goToSleep(const char* why, bool keyAsked) {
     return;
   }
   const bool clock = kind >= 0 && (kind & 4) != 0;
-  midad_prefetch_pause(1);  // the prefetch stops after its current step
+  rahl_prefetch_pause(1);  // the prefetch stops after its current step
   xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the end: deep sleep follows
-  midad_prefetch_pause(0);
+  rahl_prefetch_pause(0);
   // A build on trial has now drawn its screens: keep it.
   ota::markHealthy();
   const int64_t now = clockNow();
   // What wakes the device besides the power key: the clock's next minute,
   // or the next upkeep (a day after the clock was set; six hours after a
   // try that failed) while a hadith shows.
-  const int64_t upkeepAt = midad_upkeep_at(reader);
+  const int64_t upkeepAt = rahl_upkeep_at(reader);
   rtcclock::State st{};
   st.isClock = clock ? 1 : 0;
   st.rotation = static_cast<uint8_t>(rotation);
   st.gray = antialias && panelHasGray();
-  st.blobLen = static_cast<uint16_t>(midad_clock_blob(reader, st.blob, sizeof st.blob));
+  st.blobLen = static_cast<uint16_t>(rahl_clock_blob(reader, st.blob, sizeof st.blob));
   st.shown = drawn / 60 * 60;
   st.upkeepAt = (upkeepAt > 0 && now > 0) ? (upkeepAt > now + 60 ? upkeepAt : now + 60) : INT64_MAX;
   // The upkeep may have corrected the clock under the face: the first wake
@@ -1316,7 +1317,7 @@ static void goToSleep(const char* why, bool keyAsked) {
     // sleep that was called off at the last moment).
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
   }
-  midad_log_flush(true);
+  rahl_log_flush(true);
   // The last moment the reader can simply carry on.
   if (wakeRequested()) {
     xSemaphoreGive(readerLock);
@@ -1385,7 +1386,7 @@ static void clockWake() {
     // the sleep screen back.
     st.rtcFails++;
     now = static_cast<int64_t>(time(nullptr));
-    if (now < midad_time_floor() || now < st.shown) {
+    if (now < rahl_time_floor() || now < st.shown) {
       rtcclock::save(st);  // the counts, for the boot's log
       upkeepWake = true;
       return;
@@ -1405,12 +1406,12 @@ static void clockWake() {
     if (!planeBase || !planeLsb || !planeMsb || !oldBase) return;  // a full boot sorts it out
     setUpPanelController();
     display.begin();
-    const bool full = st.ticks >= 59 || midad_clock_needs_full(st.blob, st.blobLen, st.shown, minute) != 0;
+    const bool full = st.ticks >= 59 || rahl_clock_needs_full(st.blob, st.blobLen, st.shown, minute) != 0;
     if (full) {
-      const int kind = midad_clock_face(st.blob, st.blobLen, minute, batteryPercent(), planeBase, planeLsb, planeMsb, st.rotation);
+      const int kind = rahl_clock_face(st.blob, st.blobLen, minute, batteryPercent(), planeBase, planeLsb, planeMsb, st.rotation);
       if (kind >= 0) show(true, kind == 0 && st.gray);
       st.ticks = 0;
-    } else if (midad_clock_minute(st.blob, st.blobLen, st.shown, minute, oldBase, planeBase, st.rotation) == 0) {
+    } else if (rahl_clock_minute(st.blob, st.blobLen, st.shown, minute, oldBase, planeBase, st.rotation) == 0) {
       // The controller's "previous frame" is the old time box and its "next"
       // the new one, white elsewhere in both, and only the time box's window
       // is refreshed: the rest of the face, grays and all, is not driven at
@@ -1421,7 +1422,7 @@ static void clockWake() {
       // displayBuffer into a non-differential clean, and skipInitialResync
       // does not reach that flag; its window path always diffs.
       uint16_t wx = 0, wy = 0, ww = 0, wh = 0;
-      if (midad_clock_window(st.blob, st.blobLen, st.rotation, &wx, &wy, &ww, &wh) != 0 || ww == 0 || wh == 0) {
+      if (rahl_clock_window(st.blob, st.blobLen, st.rotation, &wx, &wy, &ww, &wh) != 0 || ww == 0 || wh == 0) {
         wx = 0;
         wy = 0;
         ww = display.getDisplayWidth();
@@ -1462,15 +1463,15 @@ static void usbDrive() {
   inputPause();  // the power key is read here, below
   xSemaphoreTake(readerLock, portMAX_DELAY);  // held to the restart: the host owns the card
   logf("usb drive: handing the card to the host");
-  if (reader) midad_save(reader);
-  midad_log_flush(true);
-  midad_log_pause(true);
-  panel_message("USB DRIVE", "The card is open on the computer: quran holds the pack, midad the settings and log.",
+  if (reader) rahl_save(reader);
+  rahl_log_flush(true);
+  rahl_log_pause(true);
+  panel_message("USB DRIVE", "The card is open on the computer: quran holds the pack, rahl the settings and log.",
                 "Eject or unplug to go back to reading.");
   auto* dev = SdMan.detachFilesystemForRawAccess();
   if (!dev || !usbMsc.begin(dev)) {
     logf("usb drive failed to start");
-    midad_log_pause(false);
+    rahl_log_pause(false);
     SdMan.begin();
     xSemaphoreGive(readerLock);  // redraw takes it again
     if (reader) redraw(true);
@@ -1546,7 +1547,7 @@ static const char* wakeReason() {
 
 static void haltWithMessage(const char* l1, const char* l2) {
   panel_message(l1, l2, "sleeping in 60 s");
-  midad_log_flush(true);
+  rahl_log_flush(true);
   const uint32_t t = millis();
   while (millis() - t < 60000) {
     input.update();
@@ -1575,6 +1576,35 @@ static void usbPhyToSerialJtag() {
                       RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE);
 }
 
+// The project was called Midad: carry an older card's /midad (settings,
+// bookmarks, progress, Wi-Fi) into /rahl. Entry by entry, so a card that
+// already has /rahl (make_sd.py, a failed earlier try) still gets the rest;
+// what /rahl already holds wins, and /midad goes once it is empty.
+static void migrateOldFolder() {
+  if (!SdMan.exists("/midad")) return;
+  SdMan.mkdir("/rahl");
+  std::vector<String> names;
+  {
+    FsFile dir = SdMan.open("/midad", O_RDONLY);
+    if (!dir) return;
+    FsFile e;
+    char name[96];
+    while (e.openNext(&dir, O_RDONLY)) {
+      if (e.getName(name, sizeof name)) names.emplace_back(name);
+      e.close();
+    }
+  }
+  for (const String& n : names) {
+    String to = n == "midad.cfg" ? "rahl.cfg" : n == "midad.log" ? "rahl.log" : n == "midad.1.log" ? "rahl.1.log" : n;
+    const String from = "/midad/" + n;
+    to = "/rahl/" + to;
+    if (!SdMan.exists(to.c_str()) && !SdMan.rename(from.c_str(), to.c_str())) {
+      logf("migrate: could not move %s", from.c_str());
+    }
+  }
+  SdMan.rmdir("/midad");  // only when empty: leftovers stay for the next boot
+}
+
 void setup() {
   driveLatchHigh();
   BoardConfig::holdPowerRails();
@@ -1601,8 +1631,8 @@ void setup() {
   // gets answered from this block rather than by guessing.
   {
     char version[32];
-    const uint32_t build = midad_version(version, sizeof version);
-    logf("midad %s (build %lu) on %s, %s, wake: %s%s, heap %u KiB, psram %u KiB", version, static_cast<unsigned long>(build),
+    const uint32_t build = rahl_version(version, sizeof version);
+    logf("rahl %s (build %lu) on %s, %s, wake: %s%s, heap %u KiB, psram %u KiB", version, static_cast<unsigned long>(build),
          BoardConfig::ACTIVE.name, esp_ota_get_running_partition()->label, wakeReason(), upkeepWake ? " (upkeep)" : "",
          static_cast<unsigned>(ESP.getFreeHeap() / 1024), static_cast<unsigned>(ESP.getFreePsram() / 1024));
   }
@@ -1632,9 +1662,10 @@ void setup() {
     haltWithMessage("NO SD CARD", "insert the card with /quran and restart");
   }
   bootMarks.mark("card");
-  SdMan.mkdir("/midad");
-  midad_log_setup(midad_cfg_int("log", 1) != 0, midad_cfg_int("devlog", 0) != 0,
-                  static_cast<uint32_t>(midad_cfg_int("devlog_stall_ms", 100)));
+  migrateOldFolder();
+  SdMan.mkdir("/rahl");
+  rahl_log_setup(rahl_cfg_int("log", 1) != 0, rahl_cfg_int("devlog", 0) != 0,
+                  static_cast<uint32_t>(rahl_cfg_int("devlog_stall_ms", 100)));
   // A test device: what the previous run left (a crash's last lines and
   // its core dump, the sleep's length and what it cost the battery).
   devlog::bootReport(clockNow(), batteryPercent());
@@ -1654,15 +1685,15 @@ void setup() {
   if (sleepAfterInstall) watchPowerKey(true);
   {
     char server[160];
-    midad_cfg_str("update_server", nullptr, server, sizeof server);
+    rahl_cfg_str("update_server", nullptr, server, sizeof server);
     net::setServer(server);
   }
-  rotation = midad_cfg_int("rotate", MIDAD_ROT_CW);
-  antialias = midad_cfg_int("antialias", 1) != 0;
-  touchMirrorX = midad_cfg_int("touch_mirror_x", 0) != 0;
-  touchMirrorY = midad_cfg_int("touch_mirror_y", 0) != 0;
-  idleSleepMs = static_cast<uint32_t>(midad_cfg_int("idle_sleep_min", 10)) * 60u * 1000u;
-  usbAutoMs = static_cast<uint32_t>(midad_cfg_int("usb_auto_s", 20)) * 1000u;
+  rotation = rahl_cfg_int("rotate", RAHL_ROT_CW);
+  antialias = rahl_cfg_int("antialias", 1) != 0;
+  touchMirrorX = rahl_cfg_int("touch_mirror_x", 0) != 0;
+  touchMirrorY = rahl_cfg_int("touch_mirror_y", 0) != 0;
+  idleSleepMs = static_cast<uint32_t>(rahl_cfg_int("idle_sleep_min", 10)) * 60u * 1000u;
+  usbAutoMs = static_cast<uint32_t>(rahl_cfg_int("usb_auto_s", 20)) * 1000u;
   logf("card %llu MB, battery %u%%, usb %s", static_cast<unsigned long long>(SdMan.sdTotalBytes() >> 20),
        battery.readPercentage(), usbPresent() ? "present" : "absent");
   bootMarks.mark("cfg");
@@ -1679,21 +1710,21 @@ void setup() {
   }
 #endif
 
-  uint32_t caps = MIDAD_CAP_GRAY * (panelHasGray() ? 1 : 0);
-  if (frontlight.present()) caps |= MIDAD_CAP_FRONTLIGHT;
-  if (input.hasTouch()) caps |= MIDAD_CAP_TOUCH;
-  caps |= MIDAD_CAP_WIFI;
-  if (rtcclock::present()) caps |= MIDAD_CAP_CLOCK;
-  if (ota::otherSlot() == ota::Other::Foreign) caps |= MIDAD_CAP_STOCK_SLOT;
+  uint32_t caps = RAHL_CAP_GRAY * (panelHasGray() ? 1 : 0);
+  if (frontlight.present()) caps |= RAHL_CAP_FRONTLIGHT;
+  if (input.hasTouch()) caps |= RAHL_CAP_TOUCH;
+  caps |= RAHL_CAP_WIFI;
+  if (rtcclock::present()) caps |= RAHL_CAP_CLOCK;
+  if (ota::otherSlot() == ota::Other::Foreign) caps |= RAHL_CAP_STOCK_SLOT;
   const uint32_t t = millis();
-  reader = midad_open(caps);
+  reader = rahl_open(caps);
   if (!reader) {
-    logf("reader failed to open: %s", midad_error());
-    haltWithMessage(midad_error(), "put the pack in /quran on the card");
+    logf("reader failed to open: %s", rahl_error());
+    haltWithMessage(rahl_error(), "put the pack in /quran on the card");
   }
-  logf("reader open in %lu ms, page %u", static_cast<unsigned long>(millis() - t), midad_page(reader));
+  logf("reader open in %lu ms, page %u", static_cast<unsigned long>(millis() - t), rahl_page(reader));
   bootMarks.mark("reader");
-  midad_set_device(reader, kDeviceId);
+  rahl_set_device(reader, kDeviceId);
   {
     Locked lock;
     syncLogZone();
@@ -1806,16 +1837,16 @@ void loop() {
     bool connect = false, decline = false;
     for (int i = 0; i < pending.n; i++) {
       switch (pending.ev[i]) {
-        case MIDAD_EV_SELECT:
-        case MIDAD_EV_MENU:
+        case RAHL_EV_SELECT:
+        case RAHL_EV_MENU:
           connect = true;
           break;
-        case MIDAD_EV_BACK:
-        case MIDAD_EV_NEXT:
-        case MIDAD_EV_PREV:
+        case RAHL_EV_BACK:
+        case RAHL_EV_NEXT:
+        case RAHL_EV_PREV:
           decline = true;
           break;
-        case MIDAD_EV_TAP:
+        case RAHL_EV_TAP:
           if (pending.b[i] < PORTRAIT_H / 2) connect = true;
           else decline = true;
           break;
@@ -1854,11 +1885,11 @@ void loop() {
     tLock = millis() - t;
     devlog::Stage stage("event handling");
     for (int i = 0; i < pending.n; i++) {
-      result |= midad_event_at(reader, pending.ev[i], pending.a[i], pending.b[i], at[i]);
+      result |= rahl_event_at(reader, pending.ev[i], pending.a[i], pending.b[i], at[i]);
     }
     tEvents = millis() - t - tLock;
     if (devlog::on()) syncLogZone();  // a zone picked on the clock screen
-    tapHeld = (result & MIDAD_RESULT_HELD) != 0;
+    tapHeld = (result & RAHL_RESULT_HELD) != 0;
   } else if (tapHeld) {
     // A tap queued since the drain may be the held tap's second: leave the
     // tick to the next pass, which takes it first. The reader lock before
@@ -1866,21 +1897,21 @@ void loop() {
     Locked lock;
     xSemaphoreTake(inputGate, portMAX_DELAY);
     if (uxQueueMessagesWaiting(inputQueue) == 0) {
-      result = midad_tick(reader);
-      tapHeld = (result & MIDAD_RESULT_HELD) != 0;
+      result = rahl_tick(reader);
+      tapHeld = (result & RAHL_RESULT_HELD) != 0;
     }
     xSemaphoreGive(inputGate);
   }
   // A tap still held for a double tap keeps the hold: it may redraw soon.
-  if (!(result & MIDAD_RESULT_REDRAW) && !tapHeld) releasePrefetch();
-  if (result & MIDAD_RESULT_REDRAW) {
+  if (!(result & RAHL_RESULT_REDRAW) && !tapHeld) releasePrefetch();
+  if (result & RAHL_RESULT_REDRAW) {
     const uint32_t t = millis();
-    redraw((result & MIDAD_RESULT_FULL) != 0, tapHeld);
+    redraw((result & RAHL_RESULT_FULL) != 0, tapHeld);
     if (!tapHeld) releasePrefetch();  // a failed render returns before letting it go
     if (devlog::on()) {
       // From the update that saw the edge to the panel done with the
       // frame (the press itself was up to a poll earlier).
-      char evs[80] = "held tap";  // a tap handed over by midad_tick
+      char evs[80] = "held tap";  // a tap handed over by rahl_tick
       size_t len = 0;
       for (int i = 0; i < pending.n && len < sizeof evs - 1; i++) {
         const int w = snprintf(evs + len, sizeof evs - len, "%s%s", i ? "+" : "", evName(pending.ev[i]));
@@ -1889,9 +1920,9 @@ void loop() {
       uint16_t page;
       {
         Locked lock;
-        page = midad_page(reader);
+        page = rahl_page(reader);
       }
-      midad_devlogf("latency: %s -> page %u on the panel %lu ms after the input (lock wait %lu, events %lu, redraw %lu: render %lu, panel %lu)",
+      rahl_devlogf("latency: %s -> page %u on the panel %lu ms after the input (lock wait %lu, events %lu, redraw %lu: render %lu, panel %lu)",
                     evs, page, static_cast<unsigned long>(millis() - (pending.n ? at[0] : now)), static_cast<unsigned long>(tLock),
                     static_cast<unsigned long>(tEvents), static_cast<unsigned long>(millis() - t), static_cast<unsigned long>(lastRenderMs),
                     static_cast<unsigned long>(lastPanelMs));
@@ -1924,7 +1955,7 @@ void loop() {
   // than waiting here; the flush comes round again in a moment.
   if (xSemaphoreTake(readerLock, 0) == pdTRUE) {
     devlog::Stage stage("log flush", 300);
-    midad_log_flush(false);
+    rahl_log_flush(false);
     xSemaphoreGive(readerLock);
   }
   if (idleSleepMs && now - lastActivity >= idleSleepMs) {

@@ -96,7 +96,7 @@ def main():
     fb.setupOS2(sTypoAscender=800, sTypoDescender=-200, usWinAscent=800, usWinDescent=200)
     fb.setupNameTable(
         {
-            "familyName": "Midad Ornaments",
+            "familyName": "Rahl Ornaments",
             "styleName": "Regular",
             "copyright": "Artwork from quran-ios (github.com/quran/quran-ios), Apache License 2.0",
             "description": "Surah header frame (U+E000) and ayah number ring (U+E001), traced from quran-ios",

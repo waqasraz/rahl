@@ -1,6 +1,6 @@
 // Over-the-air updates on the X4. See ota.h.
 //
-// Slots: the stock table has app0 and app1. `flash.py install` put Midād in
+// Slots: the stock table has app0 and app1. `flash.py install` put Raḥl in
 // the slot stock did not boot from; the first update therefore goes into
 // the stock firmware's slot (the user is warned, and the computer backup
 // restores it), and from then on updates alternate between the two.
@@ -27,7 +27,7 @@
 namespace ota {
 namespace {
 
-constexpr const char* kTrial = "/midad/ota_trial.txt";
+constexpr const char* kTrial = "/rahl/ota_trial.txt";
 constexpr int kMaxTrialBoots = 3;
 
 struct Trial {
@@ -66,7 +66,7 @@ bool writeTrial(const Trial& t) {
 
 struct Download {
   esp_ota_handle_t handle;
-  midad_reader* reader;
+  rahl_reader* reader;
   void (*progress)(size_t, size_t);
   esp_err_t err;
 };
@@ -75,7 +75,7 @@ bool toFlash(void* ctx, const uint8_t* data, size_t len) {
   auto* d = static_cast<Download*>(ctx);
   {
     ReaderLock lock;
-    midad_hash_update(d->reader, data, len);
+    rahl_hash_update(d->reader, data, len);
   }
   d->err = esp_ota_write(d->handle, data, len);
   return d->err == ESP_OK;
@@ -98,9 +98,9 @@ Other otherSlot() {
   if (esp_ota_get_partition_description(next, &desc) != ESP_OK) return Other::Foreign;
   const esp_app_desc_t* mine = esp_app_get_description();
   const bool same = strncmp(desc.project_name, mine->project_name, sizeof desc.project_name) == 0;
-  midad_logf("ota: running %s, other slot %s holds \"%s\" %s (%s)", run->label, next->label, desc.project_name, desc.version,
-             same ? "Midad" : "another firmware");
-  return same ? Other::Midad : Other::Foreign;
+  rahl_logf("ota: running %s, other slot %s holds \"%s\" %s (%s)", run->label, next->label, desc.project_name, desc.version,
+             same ? "Rahl" : "another firmware");
+  return same ? Other::Rahl : Other::Foreign;
 }
 
 void bootCheck(bool* sleepAfter) {
@@ -110,19 +110,19 @@ void bootCheck(bool* sleepAfter) {
   const esp_partition_t* run = esp_ota_get_running_partition();
   if (strcmp(run->label, t.slot) != 0) {
     // The bootloader went back on its own, or the unit was reflashed.
-    midad_logf("ota: build %lu in %s did not stay; running %s", static_cast<unsigned long>(t.build), t.slot, run->label);
+    rahl_logf("ota: build %lu in %s did not stay; running %s", static_cast<unsigned long>(t.build), t.slot, run->label);
     SdMan.remove(kTrial);
     return;
   }
   t.boots++;
-  midad_logf("ota: build %lu on trial, boot %d", static_cast<unsigned long>(t.build), t.boots);
+  rahl_logf("ota: build %lu on trial, boot %d", static_cast<unsigned long>(t.build), t.boots);
   if (t.boots > kMaxTrialBoots) {
     const esp_partition_t* prev = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_ANY, t.prev);
     if (prev && esp_ota_set_boot_partition(prev) == ESP_OK) {
-      midad_logf("ota: build %lu never reached a page in %d boots: back to %s", static_cast<unsigned long>(t.build),
+      rahl_logf("ota: build %lu never reached a page in %d boots: back to %s", static_cast<unsigned long>(t.build),
                  kMaxTrialBoots, t.prev);
       SdMan.remove(kTrial);
-      midad_log_flush(true);
+      rahl_log_flush(true);
       panel_message("UPDATE FAILED", "The new version did not start. Going back to the previous one.", nullptr);
       delay(2000);
       esp_restart();
@@ -142,11 +142,11 @@ void markHealthy() {
   // (it never moves the state on), kept tidy all the same.
   if (esp_ota_get_state_partition(run, &st) == ESP_OK && (st == ESP_OTA_IMG_PENDING_VERIFY || st == ESP_OTA_IMG_NEW)) {
     esp_ota_mark_app_valid_cancel_rollback();
-    midad_logf("ota: %s marked good", run->label);
+    rahl_logf("ota: %s marked good", run->label);
   }
   Trial t;
   if (readTrial(t)) {
-    midad_logf("ota: build %lu works", static_cast<unsigned long>(t.build));
+    rahl_logf("ota: build %lu works", static_cast<unsigned long>(t.build));
     SdMan.remove(kTrial);
   }
 }
@@ -156,15 +156,15 @@ void wakeAfterInstall() {
   Trial t;
   if (!readTrial(t) || !t.sleep) return;
   t.sleep = false;
-  if (writeTrial(t)) midad_logf("ota: woken during the install: build %lu will show the page", static_cast<unsigned long>(t.build));
+  if (writeTrial(t)) rahl_logf("ota: woken during the install: build %lu will show the page", static_cast<unsigned long>(t.build));
 }
 
-bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep, char* why, size_t whyCap) {
+bool install(rahl_reader* r, void (*progress)(size_t, size_t), bool duringSleep, char* why, size_t whyCap) {
   char path[160];
   uint32_t size = 0, build = 0;
   {
     ReaderLock lock;
-    if (!midad_update_file(r, path, sizeof path, &size, &build)) {
+    if (!rahl_update_file(r, path, sizeof path, &size, &build)) {
       snprintf(why, whyCap, "Check for updates first.");
       return false;
     }
@@ -179,7 +179,7 @@ bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep
     snprintf(why, whyCap, "The update (%lu KB) does not fit the slot.", static_cast<unsigned long>(size / 1024));
     return false;
   }
-  midad_logf("ota: installing build %lu (%lu bytes) into %s", static_cast<unsigned long>(build),
+  rahl_logf("ota: installing build %lu (%lu bytes) into %s", static_cast<unsigned long>(build),
              static_cast<unsigned long>(size), next->label);
   Download d{0, r, progress, ESP_OK};
   // Erases as it writes, so a big slot does not cost a long erase up front.
@@ -190,20 +190,20 @@ bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep
   }
   {
     ReaderLock lock;
-    midad_hash_begin(r);
+    rahl_hash_begin(r);
   }
   const uint32_t t = millis();
   const long got = net::download(path, size, toFlash, onProgress, &d, why, whyCap);
   bool ok;
   {
     ReaderLock lock;
-    ok = midad_hash_ok(r) != 0;
+    ok = rahl_hash_ok(r) != 0;
   }
   if (got < 0 || d.err != ESP_OK || !ok) {
     esp_ota_abort(d.handle);
     if (d.err != ESP_OK) snprintf(why, whyCap, "Writing the update failed (%s).", esp_err_to_name(d.err));
     else if (got >= 0) snprintf(why, whyCap, "The download does not match the signed release; nothing was installed.");
-    midad_logf("ota: failed after %ld bytes: %s", got, why);
+    rahl_logf("ota: failed after %ld bytes: %s", got, why);
     return false;
   }
   // esp_ota_end checks the image itself (header, segments, its SHA-256).
@@ -219,7 +219,7 @@ bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep
   trial.sleep = duringSleep;
   {
     ReaderLock lock;  // the card: the prefetch task may be reading it
-    if (!writeTrial(trial)) midad_logf("ota: could not write the trial file (no boot counting)");
+    if (!writeTrial(trial)) rahl_logf("ota: could not write the trial file (no boot counting)");
   }
   e = esp_ota_set_boot_partition(next);
   if (e != ESP_OK) {
@@ -230,7 +230,7 @@ bool install(midad_reader* r, void (*progress)(size_t, size_t), bool duringSleep
     snprintf(why, whyCap, "Could not switch to the new firmware (%s).", esp_err_to_name(e));
     return false;
   }
-  midad_logf("ota: build %lu installed in %lu ms; restarting into %s", static_cast<unsigned long>(build),
+  rahl_logf("ota: build %lu installed in %lu ms; restarting into %s", static_cast<unsigned long>(build),
              static_cast<unsigned long>(millis() - t), next->label);
   return true;
 }

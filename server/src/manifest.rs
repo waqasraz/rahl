@@ -2,7 +2,7 @@
 //! about the newest build for it.
 //!
 //! ```text
-//! midad-ota 1
+//! rahl-ota 1
 //! device=x4pro
 //! channel=stable
 //! build=123
@@ -13,7 +13,7 @@
 //! sig=<128 lowercase hex: Ed25519 signature>
 //! ```
 //!
-//! The first line is exactly `midad-ota 1`, then `key=value` lines in any
+//! The first line is exactly `rahl-ota 1`, then `key=value` lines in any
 //! order, and the last line is `sig=`. The signature covers every byte before
 //! the `sig=` line. The parser is strict on purpose: whatever the server
 //! accepts, the small parsers on the devices must be able to read.
@@ -25,7 +25,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use crate::storage::{is_valid_file_name, is_valid_name, parse_u32, parse_u64};
 
 /// The first line of every manifest.
-pub const HEADER: &str = "midad-ota 1";
+pub const HEADER: &str = "rahl-ota 1";
 
 /// The fields the server understands; other keys are allowed and ignored.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,7 +212,7 @@ mod tests {
 
     fn unsigned() -> String {
         format!(
-            "midad-ota 1\ndevice=x4pro\nchannel=stable\nbuild=123\nversion=0.2.123\n\
+            "rahl-ota 1\ndevice=x4pro\nchannel=stable\nbuild=123\nversion=0.2.123\n\
              commit=2bab77c\ndate=2026-10-31T12:00:00Z\nfile=firmware.bin\nsize=734512\n\
              sha256={SHA}\npack_min=2\npack_max=3\nnotes=First release\n"
         )
@@ -253,7 +253,7 @@ mod tests {
     #[test]
     fn optional_keys_may_be_missing_and_unknown_keys_are_ignored() {
         let text = dummy_signed(&format!(
-            "midad-ota 1\nfile=fw.bin\nsize=1\nsha256={SHA}\nfuture-key=x=y\nbuild=0\n\
+            "rahl-ota 1\nfile=fw.bin\nsize=1\nsha256={SHA}\nfuture-key=x=y\nbuild=0\n\
              version=1\nchannel=beta\ndevice=kobo\nnotes=\n"
         ));
         let m = Manifest::parse(text.as_bytes()).unwrap();
@@ -295,12 +295,12 @@ mod tests {
         let cases: Vec<(String, &str)> = vec![
             (dummy_signed(&good).replace('\n', "\r\n"), "LF line endings"),
             (
-                dummy_signed(&good.replacen("midad-ota 1", "midad-ota 2", 1)),
+                dummy_signed(&good.replacen("rahl-ota 1", "rahl-ota 2", 1)),
                 "first line",
             ),
             (dummy_signed(&format!("\n{good}")), "first line"),
             (good.clone(), "last line must be sig="),
-            ("midad-ota 1\n".to_owned(), "last line must be sig="),
+            ("rahl-ota 1\n".to_owned(), "last line must be sig="),
             (
                 format!("{}notes2=after\n", dummy_signed(&good)),
                 "last line must be sig=",
@@ -395,7 +395,7 @@ mod tests {
                 "{text:?}: got {err:?}, expected {expected:?}"
             );
         }
-        assert!(Manifest::parse(b"midad-ota 1\n\xff\n")
+        assert!(Manifest::parse(b"rahl-ota 1\n\xff\n")
             .unwrap_err()
             .to_string()
             .contains("UTF-8"));

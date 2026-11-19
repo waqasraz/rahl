@@ -1,6 +1,6 @@
-# Midād OTA server
+# Raḥl OTA server
 
-The firmware-update server for Midād devices: the Xteink X4 Pro/Classic
+The firmware-update server for Raḥl devices: the Xteink X4 Pro/Classic
 (ESP32-S3) and the Kobo Mini kiosk. A device downloads a small signed text
 manifest for its device and channel; when the manifest names a newer build,
 it downloads that build's file, checks size and SHA-256, and installs it.
@@ -72,7 +72,7 @@ request. Every manifest request, a 404 included, is a *check-in*. The last
 200 are kept in memory and all are appended to `checkins.jsonl`:
 
 ```json
-{"t":"2026-10-31T12:00:00Z","device":"x4pro","channel":"stable","build":122,"ip":"203.0.113.7","ua":"Midad-X4/0.2.122"}
+{"t":"2026-10-31T12:00:00Z","device":"x4pro","channel":"stable","build":122,"ip":"203.0.113.7","ua":"Rahl-X4/0.2.122"}
 ```
 
 ### `GET /v1/files/{device}/{build}/{name}` and `HEAD`
@@ -140,7 +140,7 @@ address (`203.0.113.x`); `checkins.jsonl` keeps the full address.
 UTF-8 text with LF line endings:
 
 ```
-midad-ota 1
+rahl-ota 1
 device=x4pro
 channel=stable
 build=123
@@ -156,7 +156,7 @@ notes=one line of free text (optional)
 sig=<128 lowercase hex: Ed25519 signature>
 ```
 
-* The first line is exactly `midad-ota 1`.
+* The first line is exactly `rahl-ota 1`.
 * Then come `key=value` lines in any order, split at the first `=`. Keys are
   lowercase letters, digits, `_` and `-`. Unknown keys are allowed and
   ignored. Repeated keys, empty lines and control characters are not allowed.
@@ -262,7 +262,7 @@ curl --fail-with-body -H "Authorization: Bearer $TOKEN" -T "$FILE" \
 
 # 2. Write the manifest: everything before the sig= line.
 cat > manifest.unsigned <<EOF
-midad-ota 1
+rahl-ota 1
 device=$DEVICE
 channel=$CHANNEL
 build=$BUILD

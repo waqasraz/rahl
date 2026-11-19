@@ -1,4 +1,4 @@
-# Midād — Quran reader for the Xteink X4 Pro (and Kobo)
+# Raḥl — Quran reader for the Xteink X4 Pro (and Kobo)
 
 Offline Quran reader firmware (Rust app, C drivers) whose only job is correct,
 crisp, fast rendering of the Madinah Mushaf. See `REQUIREMENTS.md`.
@@ -12,8 +12,8 @@ crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pa
 crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
 crates/quran-kobo    Kobo kiosk frontend (framebuffer, e-ink refresh, touch); see docs/kobo.md
 crates/quran-x4      Xteink X4 family frontend as a C static library (no_std); see docs/x4.md
-crates/midad-ota     signed update manifests (Ed25519), build identity, `midad-release` signing tool
-crates/midad-net     HTTPS (pure-Rust TLS), SNTP and the update server's API for the Kobo and the simulator
+crates/rahl-ota     signed update manifests (Ed25519), build identity, `rahl-release` signing tool
+crates/rahl-net     HTTPS (pure-Rust TLS), SNTP and the update server's API for the Kobo and the simulator
 firmware/            PlatformIO project: FreeInk SDK (submodule) + C++ glue around quran-x4
 server/              the update server (Rust, on Railway); see server/README.md
 .github/workflows    CI: tests and builds on every pull request; on main, signs and publishes the builds

@@ -1,4 +1,4 @@
-//! Signed update manifests for Midād firmware.
+//! Signed update manifests for Raḥl firmware.
 //!
 //! A device asks the update server for `/v1/manifest/{device}/{channel}` and
 //! gets a short text file naming the newest build, its size and SHA-256 and
@@ -10,7 +10,7 @@
 //! not) therefore only has to deliver the bytes.
 //!
 //! ```text
-//! midad-ota 1
+//! rahl-ota 1
 //! device=x4pro
 //! channel=stable
 //! build=123
@@ -29,7 +29,7 @@
 //! The signature covers every byte before the `sig=` line. Unknown keys are
 //! ignored, so a later format can add fields that older firmware skips.
 //!
-//! `no_std` + `alloc`; the `cli` feature adds the `midad-release` tool that
+//! `no_std` + `alloc`; the `cli` feature adds the `rahl-release` tool that
 //! CI uses to sign manifests.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -45,7 +45,7 @@ use core::fmt::Write as _;
 use sha2::Digest as _;
 
 /// First line of every manifest.
-pub const HEADER: &str = "midad-ota 1";
+pub const HEADER: &str = "rahl-ota 1";
 /// Largest manifest a device accepts (a real one is ~400 bytes).
 pub const MAX_LEN: usize = 4096;
 
@@ -74,25 +74,25 @@ const fn parse_u64(s: Option<&str>) -> u64 {
     v
 }
 
-/// This build's number. CI sets `MIDAD_BUILD` (the commit count of main)
+/// This build's number. CI sets `RAHL_BUILD` (the commit count of main)
 /// when it compiles a release; a local build is 0, older than any release.
-pub const BUILD: u32 = parse_u64(option_env!("MIDAD_BUILD")) as u32;
-/// Human-readable version (`MIDAD_VERSION`, e.g. "0.2.123").
-pub const VERSION: &str = match option_env!("MIDAD_VERSION") {
+pub const BUILD: u32 = parse_u64(option_env!("RAHL_BUILD")) as u32;
+/// Human-readable version (`RAHL_VERSION`, e.g. "0.2.123").
+pub const VERSION: &str = match option_env!("RAHL_VERSION") {
     Some(v) => v,
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
 };
-/// Short commit hash of the build (`MIDAD_COMMIT`).
-pub const COMMIT: &str = match option_env!("MIDAD_COMMIT") {
+/// Short commit hash of the build (`RAHL_COMMIT`).
+pub const COMMIT: &str = match option_env!("RAHL_COMMIT") {
     Some(c) => c,
     None => "local",
 };
 /// No real clock can read earlier than this: the release's build time
-/// (`MIDAD_BUILD_TIME`, Unix seconds), or 2026-10-30 for a local build. A
+/// (`RAHL_BUILD_TIME`, Unix seconds), or 2026-10-30 for a local build. A
 /// device whose clock is behind it knows the clock was never set, and a
 /// TLS check of a certificate's validity dates uses this floor instead.
 pub const TIME_FLOOR: i64 = {
-    let t = parse_u64(option_env!("MIDAD_BUILD_TIME"));
+    let t = parse_u64(option_env!("RAHL_BUILD_TIME"));
     if t == 0 {
         1_793_318_400
     } else {
@@ -433,7 +433,7 @@ mod tests {
     fn sign_and_verify() {
         let m = sample();
         let text = sign(&m.to_text(), &SEED);
-        assert!(text.starts_with("midad-ota 1\ndevice=x4pro\n"));
+        assert!(text.starts_with("rahl-ota 1\ndevice=x4pro\n"));
         assert!(text.contains("notes=Wi-Fi updates and a clock\n"), "notes stay on one line");
         let key = public_key(&SEED);
         let got = verify(text.as_bytes(), &[key]).unwrap();
@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn parse_rules() {
-        let ok = "midad-ota 1\ndevice=kobo\nchannel=stable\nbuild=5\nversion=0.2.5\nfile=KoboRoot.tgz\nsize=10\nsha256=" ;
+        let ok = "rahl-ota 1\ndevice=kobo\nchannel=stable\nbuild=5\nversion=0.2.5\nfile=KoboRoot.tgz\nsize=10\nsha256=" ;
         let full = format!("{ok}{}\nfuture_key=whatever\n", hex(&[0xab; 32]));
         let m = Manifest::parse_unsigned(&full).unwrap();
         assert_eq!((m.device.as_str(), m.build, m.size), ("kobo", 5, 10));
@@ -476,7 +476,7 @@ mod tests {
         assert_eq!(Manifest::parse_unsigned(&full.replace("file=KoboRoot.tgz", "file=../../etc/passwd")), Err(Error::Bad("file")));
         assert_eq!(Manifest::parse_unsigned(&full.replace("build=5\n", "")), Err(Error::Missing("build")));
         assert_eq!(Manifest::parse_unsigned(&full.replace("build=5", "build=-1")), Err(Error::Bad("build")));
-        assert_eq!(Manifest::parse_unsigned("midad-ota 2\n"), Err(Error::NotAManifest));
+        assert_eq!(Manifest::parse_unsigned("rahl-ota 2\n"), Err(Error::NotAManifest));
         let crlf = full.replace('\n', "\r\n");
         assert_eq!(Manifest::parse_unsigned(&crlf).unwrap(), m);
     }

@@ -6,7 +6,7 @@
 
 Writes to --out (default out/kobo):
 
-  KoboRoot.tgz          install: the static `midad` binary, the launcher and a
+  KoboRoot.tgz          install: the static `rahl` binary, the launcher and a
                         patched /etc/init.d/rcS that runs the launcher
                         instead of the stock reader. For a device already on
                         the firmware the rcS came from (--rcs).
@@ -16,7 +16,7 @@ Writes to --out (default out/kobo):
                         Mini's on a Glo HD would stop it from booting.
   restore-KoboRoot.tgz  the stock rcS only (back to the stock reader).
   full/                 with --official: the whole official 3.19.5761 update
-                        (its KoboRoot.tgz with Midād's files appended, plus
+                        (its KoboRoot.tgz with Raḥl's files appended, plus
                         its manifest and `upgrade/` kernel folder) for a
                         device on any older firmware, e.g. after a factory
                         reset. Copy the folder's contents into `.kobo/`.
@@ -39,7 +39,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 NICKEL_LINE = "/usr/local/Kobo/nickel -platform kobo -skipFontLoad &"
-LAUNCH_LINE = "/usr/local/midad/start.sh &"
+LAUNCH_LINE = "/usr/local/rahl/start.sh &"
 
 
 def tarinfo(name, mode, size=0, kind=tarfile.REGTYPE):
@@ -93,7 +93,7 @@ def main():
     """Build the install, update and restore packages (and the full one with
     --official) from the binary, the launcher and the stock rcS."""
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default=os.path.join(ROOT, "target", "armv7-unknown-linux-musleabihf", "kiosk", "midad"))
+    ap.add_argument("--bin", default=os.path.join(ROOT, "target", "armv7-unknown-linux-musleabihf", "kiosk", "rahl"))
     ap.add_argument("--rcs", default=os.path.join(HERE, "rcS.3.19.5761"), help="stock rcS from the firmware package")
     ap.add_argument("--out", default=os.path.join(ROOT, "out", "kobo"))
     ap.add_argument("--official", help="official kobo-update-3.19.5761.zip: also build the full package")
@@ -112,17 +112,17 @@ def main():
         start = f.read().replace(b"\r\n", b"\n")
 
     program_entries = [
-        ("usr/local/midad/midad", binary, 0o755),
-        ("usr/local/midad/start.sh", start, 0o755),
+        ("usr/local/rahl/rahl", binary, 0o755),
+        ("usr/local/rahl/start.sh", start, 0o755),
     ]
-    midad_entries = program_entries + [
+    rahl_entries = program_entries + [
         ("etc/init.d/rcS", rcs_patched, 0o755),
         ("etc/init.d/rcS.stock", rcs_stock, 0o755),
     ]
 
     os.makedirs(a.out, exist_ok=True)
     install = os.path.join(a.out, "KoboRoot.tgz")
-    write_tgz(install, midad_entries)
+    write_tgz(install, rahl_entries)
     update = os.path.join(a.out, "update-KoboRoot.tgz")
     write_tgz(update, program_entries)
     restore = os.path.join(a.out, "restore-KoboRoot.tgz")
@@ -158,10 +158,10 @@ def main():
                 with z.open(n) as src, open(dest, "wb") as dst:
                     shutil.copyfileobj(src, dst)
         combined = os.path.join(full, "KoboRoot.tgz")
-        write_full(combined, official_tgz, midad_entries)
+        write_full(combined, official_tgz, rahl_entries)
         os.remove(official_tgz)
         files = list_files(combined)
-        ours = [n for n in files if "midad" in n or n.endswith("rcS") or n.endswith("rcS.stock")]
+        ours = [n for n in files if "rahl" in n or n.endswith("rcS") or n.endswith("rcS.stock")]
         print(f"{combined}: {os.path.getsize(combined)} bytes, {len(files)} files, including {ours}")
         for dirpath, _, fnames in os.walk(full):
             for fn in fnames:

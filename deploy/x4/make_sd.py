@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Put the render pack and the reader's folder on a microSD card.
 
-    python deploy/x4/make_sd.py E:            copy out/pack -> E:/quran, create E:/midad
+    python deploy/x4/make_sd.py E:            copy out/pack -> E:/quran, create E:/rahl
     python deploy/x4/make_sd.py E: --pack out/pack_all
 
 Only files whose contents differ are copied (size first, then a byte
@@ -10,7 +10,7 @@ the pack: files the pack no longer has (an older pack's fonts, say) are
 removed, as are the 600x800 Kobo sleep cards when the pack has the X4's
 480x800 ones, and macOS's `._*` metadata files; `--keep-extra` leaves them.
 Only the files the pack lists are copied, whatever else its directory holds.
-`midad/` (settings, state, log) and the stock firmware's folders are never
+`rahl/` (settings, state, log) and the stock firmware's folders are never
 touched. The card must be FAT32/exFAT formatted as it came.
 """
 import argparse
@@ -22,7 +22,7 @@ import sys
 
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
-DEFAULT_CFG = """# Midad on the Xteink X4 (see docs/x4.md). All keys optional.
+DEFAULT_CFG = """# Rahl on the Xteink X4 (see docs/x4.md). All keys optional.
 # rotate=1            1 = 90 deg clockwise (default), 2 = counter-clockwise
 # idle_sleep_min=10   0 disables the idle sleep
 # usb_auto_s=20       seconds until a detected cable connects by itself (0 = ask only)
@@ -38,7 +38,7 @@ DEFAULT_CFG = """# Midad on the Xteink X4 (see docs/x4.md). All keys optional.
 # devlog=0            1 = the developer log on a test device (docs/x4.md); devlog_stall_ms=100
 #
 # Wi-Fi (used only to set the clock and fetch updates): Menu > Wi-Fi & updates,
-# or a file midad/wifi.txt with two lines:  ssid=NETWORK  and  password=SECRET
+# or a file rahl/wifi.txt with two lines:  ssid=NETWORK  and  password=SECRET
 """
 
 
@@ -97,7 +97,7 @@ def pack_fonts(src):
         raw = idx[off + i * 48 + 16: off + i * 48 + 48]
         rel = os.path.normpath(raw.split(b"\0", 1)[0].decode("utf-8"))
         # Paths are relative to the pack; one that is absolute or climbs out
-        # (`../midad/midad.cfg`) would be written outside the card's quran/.
+        # (`../rahl/rahl.cfg`) would be written outside the card's quran/.
         if os.path.isabs(rel) or os.path.splitdrive(rel)[0] or rel == os.pardir or rel.startswith(os.pardir + os.sep):
             raise ValueError("pack.idx lists a font outside the pack: %r" % rel)
         paths.add(rel)
@@ -229,15 +229,29 @@ def main():
     if not a.keep_extra:
         gone = remove_extra(a.pack, os.path.join(root, "quran"))
         print("quran/: %d files removed%s" % (len(gone), ": " + summarize(gone) if gone else ""))
-    for f in os.listdir(os.path.join(root, "midad")) if os.path.isdir(os.path.join(root, "midad")) else []:
-        if f.startswith("._"):  # macOS metadata next to midad.cfg etc.
+    for f in os.listdir(os.path.join(root, "rahl")) if os.path.isdir(os.path.join(root, "rahl")) else []:
+        if f.startswith("._"):  # macOS metadata next to rahl.cfg etc.
             try:
-                os.remove(os.path.join(root, "midad", f))
+                os.remove(os.path.join(root, "rahl", f))
             except FileNotFoundError:
                 pass
-    midad = os.path.join(root, "midad")
-    os.makedirs(midad, exist_ok=True)
-    cfg = os.path.join(midad, "midad.cfg")
+    rahl = os.path.join(root, "rahl")
+    os.makedirs(rahl, exist_ok=True)
+    # The project was called Midad: move an older card's midad/ (settings,
+    # Wi-Fi, bookmarks, progress) into rahl/ as the firmware would.
+    old = os.path.join(root, "midad")
+    if os.path.isdir(old):
+        names = {"midad.cfg": "rahl.cfg", "midad.log": "rahl.log", "midad.1.log": "rahl.1.log"}
+        for f in os.listdir(old):
+            to = os.path.join(rahl, names.get(f, f))
+            if not os.path.exists(to):
+                os.rename(os.path.join(old, f), to)
+        try:
+            os.rmdir(old)
+            print("moved midad/ to rahl/")
+        except OSError:
+            print("moved midad/ into rahl/; entries rahl/ already had are left in midad/")
+    cfg = os.path.join(rahl, "rahl.cfg")
     if not os.path.exists(cfg):
         with open(cfg, "w") as f:
             f.write(DEFAULT_CFG)

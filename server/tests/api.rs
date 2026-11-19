@@ -16,7 +16,7 @@ use axum::routing::get;
 use axum::Router;
 use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt;
-use midad_ota_server::{app, AppState, Config};
+use rahl_ota_server::{app, AppState, Config};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -198,7 +198,7 @@ fn sha256_hex(data: &[u8]) -> String {
 
 fn unsigned(device: &str, channel: &str, build: u32, data: &[u8], extra: &str) -> String {
     format!(
-        "midad-ota 1\ndevice={device}\nchannel={channel}\nbuild={build}\nversion=0.2.{build}\n\
+        "rahl-ota 1\ndevice={device}\nchannel={channel}\nbuild={build}\nversion=0.2.{build}\n\
          commit=2bab77c\ndate=2026-10-31T12:00:00Z\nfile=firmware.bin\nsize={}\nsha256={}\n\
          pack_min=2\npack_max=3\n{extra}",
         data.len(),
@@ -558,7 +558,7 @@ async fn oversized_bodies_are_refused() {
 
     // Manifests are limited to 4 KiB, what the devices accept.
     let big = format!(
-        "midad-ota 1\nnotes={}\nsig={}\n",
+        "rahl-ota 1\nnotes={}\nsig={}\n",
         "x".repeat(4 * 1024),
         "0".repeat(128)
     );
@@ -644,7 +644,7 @@ async fn malformed_manifests_are_rejected() {
         String::new(),
         "hello".to_owned(),
         good.replace('\n', "\r\n"),
-        good.replacen("midad-ota 1", "midad-ota 2", 1),
+        good.replacen("rahl-ota 1", "rahl-ota 2", 1),
         good.replace("build=1\n", "build=1\nbuild=2\n"),
         good.replace("version=0.2.1\n", ""),
         format!("{good}notes=after the signature\n"),
@@ -957,7 +957,7 @@ async fn manifest_requests_are_logged_as_checkins() {
     let s = Server::new();
     // Logged even when nothing is published yet.
     let headers = [
-        ("user-agent", "Midad-X4/0.2.41"),
+        ("user-agent", "Rahl-X4/0.2.41"),
         ("x-real-ip", "203.0.113.7"),
     ];
     assert_eq!(
@@ -976,7 +976,7 @@ async fn manifest_requests_are_logged_as_checkins() {
     assert_eq!(log[0]["channel"], "stable");
     assert_eq!(log[0]["build"], 41);
     assert_eq!(log[0]["ip"], "203.0.113.7");
-    assert_eq!(log[0]["ua"], "Midad-X4/0.2.41");
+    assert_eq!(log[0]["ua"], "Rahl-X4/0.2.41");
     assert_eq!(
         log[1]["build"],
         serde_json::Value::Null,
@@ -1002,7 +1002,7 @@ async fn manifest_requests_are_logged_as_checkins() {
     config.keep_builds = 3;
     let restarted = app(AppState::new(config).unwrap());
     let page = send(&restarted, Request::get("/").body(Body::empty()).unwrap()).await;
-    assert!(page.text().contains("Midad-X4/0.2.41"));
+    assert!(page.text().contains("Rahl-X4/0.2.41"));
 }
 
 #[tokio::test]

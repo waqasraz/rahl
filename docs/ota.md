@@ -34,14 +34,14 @@ Every merge to `main` runs `.github/workflows/ci.yml`:
 
 Pull requests run 1 and 2, never 3. The build number is the commit count
 (`tools/ci_identity.sh`: build, `0.2.<build>`, commit, commit time), baked
-into the binaries (`crates/midad-ota`: `BUILD`, `VERSION`, `COMMIT`), so
+into the binaries (`crates/rahl-ota`: `BUILD`, `VERSION`, `COMMIT`), so
 a device knows exactly which build it runs and every merge is newer than
 the last. A local build is build 0, older than any release.
 
 ### Manifest and signature
 
 ```
-midad-ota 1
+rahl-ota 1
 device=x4pro
 channel=stable
 build=123
@@ -58,8 +58,8 @@ sig=…
 ```
 
 `sig` is an Ed25519 signature over every byte before it (format and code:
-`crates/midad-ota`). Devices check it against the release public key
-compiled into them (`crates/midad-ota/src/keys.rs`), refuse anything for
+`crates/rahl-ota`). Devices check it against the release public key
+compiled into them (`crates/rahl-ota/src/keys.rs`), refuse anything for
 another device or channel, anything not newer than what runs, and anything
 that needs a Quran pack version the card does not have (`pack_min`..
 `pack_max`, from `quran_pack::MIN_VERSION`/`VERSION`). The download must
@@ -74,9 +74,9 @@ Mozilla's roots plus the same Let's Encrypt roots.
 | What | Where |
 |---|---|
 | release signing key (Ed25519 seed) | GitHub secret `OTA_SIGNING_KEY`; the copy it came from: `out/keys/ota-signing.key` (gitignored, keep a backup) |
-| release public key | `crates/midad-ota/src/keys.rs` (compiled into every build) |
+| release public key | `crates/rahl-ota/src/keys.rs` (compiled into every build) |
 | upload token | GitHub secret `OTA_RELEASE_TOKEN` and the server's `RELEASE_TOKEN`; copy: `out/keys/ota-release-token` |
-| server URL | GitHub variable `OTA_SERVER` (optional), firmware default, `update_server=` in `midad.cfg` |
+| server URL | GitHub variable `OTA_SERVER` (optional), firmware default, `update_server=` in `rahl.cfg` |
 
 Set the secrets once (from the repository root):
 
@@ -94,7 +94,7 @@ over USB. Losing the seed means the same.
 ## The update server
 
 `server/` (Rust, axum; `server/README.md` has the API). It runs on Railway,
-project **midad**, service **midad-ota**, with a volume at `/data` holding
+project **rahl**, service **rahl-ota**, with a volume at `/data` holding
 every file, manifest and the check-in log, and the domain
 `https://midad-ota-production.up.railway.app`. Variables: `RELEASE_TOKEN`,
 `OTA_PUBLIC_KEY` (the server refuses manifests that do not verify),
@@ -110,8 +110,8 @@ every file, manifest and the check-in log, and the domain
 
 Publishing by hand (testing): any channel other than `stable` is invisible
 to devices, e.g. `OTA_CHANNEL=e2e tools/publish_release.sh DIR` with
-`MIDAD_BUILD` etc. set (`export $(tools/ci_identity.sh)`), and
-`cargo run -p midad-net --example fetch_release -- kobo e2e` checks what
+`RAHL_BUILD` etc. set (`export $(tools/ci_identity.sh)`), and
+`cargo run -p rahl-net --example fetch_release -- kobo e2e` checks what
 a device would get.
 
 ## On the devices
@@ -148,13 +148,13 @@ reach, say) waits six hours before the next try (`last_try` in
   running (`esp_ota_*`), hashing every byte through the library; the boot
   slot changes only when the bytes are the signed release and ESP-IDF's
   own image check passes. Battery must be at 25% or the cable in.
-- **Slots and the stock firmware.** `flash.py install` put Midād into the
+- **Slots and the stock firmware.** `flash.py install` put Raḥl into the
   slot stock did not boot from. The first update therefore goes into the
   stock firmware's slot (the confirmation says so; `flash.py restore` with
   the backup brings stock back), and later updates alternate.
 - **Trial and rollback.** A new build stays on trial until it has opened
   the pack and drawn a screen: the Arduino core's automatic "this build is
-  fine" is turned off (`verifyRollbackLater`). `/midad/ota_trial.txt`
+  fine" is turned off (`verifyRollbackLater`). `/rahl/ota_trial.txt`
   counts the boots and switches back to the previous slot after three
   that never get that far.
   `flash.py` never writes the bootloader, so whether the bootloader rolls

@@ -13,7 +13,7 @@
 #include <cstring>
 #include <ctime>
 
-#include "midad.h"
+#include "rahl.h"
 #include "panel.h"
 
 namespace devlog {
@@ -98,14 +98,14 @@ bool crashed(esp_reset_reason_t r) {
 
 void breadcrumbs(esp_reset_reason_t r, bool rescued) {
   if ((!crashed(r) && !rescued) || !ringValid() || gRing.len == 0) return;
-  // midad_logf feeds the ring, so copy the previous run's tail out first
+  // rahl_logf feeds the ring, so copy the previous run's tail out first
   // and start this run's ring empty.
   static char tail[sizeof gRing.buf];
   const uint32_t len = gRing.len;
   const uint32_t start = (gRing.head + sizeof gRing.buf - len) % sizeof gRing.buf;
   for (uint32_t i = 0; i < len; i++) tail[i] = gRing.buf[(start + i) % sizeof gRing.buf];
   ringReset();
-  midad_logf("%s: %s reset; the last %lu bytes the previous run logged:", rescued ? "rescue" : "crash",
+  rahl_logf("%s: %s reset; the last %lu bytes the previous run logged:", rescued ? "rescue" : "crash",
              rescued ? "software" : resetName(r), static_cast<unsigned long>(len));
   char line[200];
   size_t n = 0;
@@ -114,7 +114,7 @@ void breadcrumbs(esp_reset_reason_t r, bool rescued) {
     if (c == '\n' || n == sizeof line - 1) {
       if (n) {
         line[n] = 0;
-        midad_logf("  | %s", line);
+        rahl_logf("  | %s", line);
       }
       n = 0;
       if (c != '\n') line[n++] = c;
@@ -124,7 +124,7 @@ void breadcrumbs(esp_reset_reason_t r, bool rescued) {
   }
   if (n) {
     line[n] = 0;
-    midad_logf("  | %s", line);
+    rahl_logf("  | %s", line);
   }
 }
 
@@ -160,7 +160,7 @@ void coreDumpReport() {
   const esp_err_t chk = esp_core_dump_image_check();
   if (chk != ESP_OK) {
     if (chk == ESP_ERR_INVALID_CRC) {
-      midad_logf("crash dump: present but corrupt; cleared");
+      rahl_logf("crash dump: present but corrupt; cleared");
       esp_core_dump_image_erase();
     }
     return;
@@ -174,7 +174,7 @@ void coreDumpReport() {
     const char* theirs = reinterpret_cast<const char*>(s->app_elf_sha256);
     const bool same = strncmp(mine, theirs, 8) == 0;
     const char* name = causeName(s->ex_info.exc_cause);
-    midad_logf("crash dump: task \"%.16s\" at pc 0x%08lx, cause %lu%s%s%s, address 0x%08lx, elf %.9s (%s)", s->exc_task,
+    rahl_logf("crash dump: task \"%.16s\" at pc 0x%08lx, cause %lu%s%s%s, address 0x%08lx, elf %.9s (%s)", s->exc_task,
                static_cast<unsigned long>(s->exc_pc), static_cast<unsigned long>(s->ex_info.exc_cause), *name ? " (" : "", name,
                *name ? ")" : "", static_cast<unsigned long>(s->ex_info.exc_vaddr), theirs,
                same ? "this build" : "another build");
@@ -184,11 +184,11 @@ void coreDumpReport() {
     for (uint32_t i = 0; i < depth && len < sizeof bt - 12; i++) {
       len += snprintf(bt + len, sizeof bt - len, "%s0x%08lx", i ? " " : "", static_cast<unsigned long>(s->exc_bt_info.bt[i]));
     }
-    midad_logf("crash backtrace: %s%s", bt, s->exc_bt_info.corrupted ? " (corrupted)" : "");
-    midad_logf("  resolve with: xtensa-esp32s3-elf-addr2line -pfiaC -e firmware.elf <addresses> (the ELF of build %lu)",
-               static_cast<unsigned long>(midad_version(nullptr, 0)));
+    rahl_logf("crash backtrace: %s%s", bt, s->exc_bt_info.corrupted ? " (corrupted)" : "");
+    rahl_logf("  resolve with: xtensa-esp32s3-elf-addr2line -pfiaC -e firmware.elf <addresses> (the ELF of build %lu)",
+               static_cast<unsigned long>(rahl_version(nullptr, 0)));
   } else {
-    midad_logf("crash dump: present but its summary could not be read");
+    rahl_logf("crash dump: present but its summary could not be read");
   }
   free(s);
   esp_core_dump_image_erase();
@@ -216,7 +216,7 @@ void setZone(const char* posix) {
     unsetenv("TZ");
   }
   tzset();
-  if (gOn) midad_logf("devlog: times are %s", *gZone ? gZone : "UTC");
+  if (gOn) rahl_logf("devlog: times are %s", *gZone ? gZone : "UTC");
 }
 
 void remember(const char* line, size_t n) {
@@ -240,7 +240,7 @@ size_t stamp(char* out, size_t cap) {
   if (!gOn || !out || cap == 0) return 0;
   struct timeval tv;
   gettimeofday(&tv, nullptr);
-  if (tv.tv_sec < midad_time_floor() - 86400) return 0;
+  if (tv.tv_sec < rahl_time_floor() - 86400) return 0;
   struct tm tm;
   const time_t t = tv.tv_sec;
   localtime_r(&t, &tm);
@@ -254,7 +254,7 @@ void bootReport(int64_t now, int batteryPct) {
   const bool rescued = gRescue.magic == kRescueMagic && r == ESP_RST_SW;
   if (rescued) {
     gRescue.why[sizeof gRescue.why - 1] = 0;
-    midad_logf("rescue restart: %s", gRescue.why);
+    rahl_logf("rescue restart: %s", gRescue.why);
   }
   gRescue.magic = 0;
   if (gOn) {
@@ -267,10 +267,10 @@ void bootReport(int64_t now, int batteryPct) {
       }
       if (gSleep.at > 0 && now >= gSleep.at) {
         const long long slept = now - gSleep.at;
-        midad_logf("slept %lldh%02lldm%s; the run before was awake %lu s", slept / 3600, slept % 3600 / 60, cost,
+        rahl_logf("slept %lldh%02lldm%s; the run before was awake %lu s", slept / 3600, slept % 3600 / 60, cost,
                    static_cast<unsigned long>(gSleep.awakeMs / 1000));
       } else {
-        midad_logf("slept (clock unknown)%s; the run before was awake %lu s", cost, static_cast<unsigned long>(gSleep.awakeMs / 1000));
+        rahl_logf("slept (clock unknown)%s; the run before was awake %lu s", cost, static_cast<unsigned long>(gSleep.awakeMs / 1000));
       }
     }
   }
@@ -301,7 +301,7 @@ void vitals(const char* when, TaskHandle_t other, int batteryPct, int batteryMv,
   // ESP-IDF counts stack in bytes.
   const unsigned stackMine = uxTaskGetStackHighWaterMark(nullptr);
   const unsigned stackOther = other ? uxTaskGetStackHighWaterMark(other) : 0;
-  midad_logf("vitals (%s): heap %u KiB free (min %u, largest %u), psram %u KiB (largest %u), stack free %u / %u B, battery %d%% %d mV, usb %s, up %lu s",
+  rahl_logf("vitals (%s): heap %u KiB free (min %u, largest %u), psram %u KiB (largest %u), stack free %u / %u B, battery %d%% %d mV, usb %s, up %lu s",
              when, heap, heapMin, heapBig, psram, psramBig, stackMine, stackOther, batteryPct, batteryMv, usb ? "yes" : "no",
              static_cast<unsigned long>(millis() / 1000));
 }
@@ -311,7 +311,7 @@ Stage::Stage(const char* what, uint32_t limitMs) : what_(what), t0_(millis()), l
 Stage::~Stage() {
   if (!gOn) return;
   const uint32_t dt = millis() - t0_;
-  if (dt > limit_) midad_logf("stall: %s took %lu ms", what_, static_cast<unsigned long>(dt));
+  if (dt > limit_) rahl_logf("stall: %s took %lu ms", what_, static_cast<unsigned long>(dt));
 }
 
 }  // namespace devlog

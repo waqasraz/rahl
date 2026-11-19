@@ -8,8 +8,8 @@
 //! Certificates are checked as usual except for one thing: a device whose
 //! clock was never set (a Kobo RTC that reads 2011) would reject every
 //! certificate as "not yet valid", so the check uses the later of the clock
-//! and [`midad_ota::TIME_FLOOR`]. Everything installed is also signed (see
-//! `midad-ota`), so TLS is not the only line of defence.
+//! and [`rahl_ota::TIME_FLOOR`]. Everything installed is also signed (see
+//! `rahl-ota`), so TLS is not the only line of defence.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -136,7 +136,7 @@ fn tls_config() -> Result<Arc<ClientConfig>, Error> {
         let _ = roots.add(rustls::pki_types::CertificateDer::from(der.to_vec()));
     }
     let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().map_err(|e| Error::Tls(e.to_string()))?;
-    let verifier = Arc::new(FloorVerifier { inner, floor: UnixTime::since_unix_epoch(Duration::from_secs(midad_ota::TIME_FLOOR as u64)) });
+    let verifier = Arc::new(FloorVerifier { inner, floor: UnixTime::since_unix_epoch(Duration::from_secs(rahl_ota::TIME_FLOOR as u64)) });
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::Tls(e.to_string()))?
@@ -362,8 +362,8 @@ mod tests {
 
     #[test]
     fn urls() {
-        let u = Url::parse("https://midad.up.railway.app").unwrap();
-        assert_eq!((u.tls, u.host.as_str(), u.port, u.prefix.as_str()), (true, "midad.up.railway.app", 443, ""));
+        let u = Url::parse("https://rahl.up.railway.app").unwrap();
+        assert_eq!((u.tls, u.host.as_str(), u.port, u.prefix.as_str()), (true, "rahl.up.railway.app", 443, ""));
         let u = Url::parse("http://127.0.0.1:8080/ota/").unwrap();
         assert_eq!((u.tls, u.host.as_str(), u.port, u.prefix.as_str()), (false, "127.0.0.1", 8080, "/ota"));
         assert!(Url::parse("ftp://x").is_none());
