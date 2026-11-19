@@ -43,6 +43,7 @@
 // USB PHY selection registers: the OTG stack (USB drive mode) takes the
 // internal PHY, and the choice lives in the RTC domain, so it survives
 // esp_restart. See usbPhyToSerialJtag().
+#include <vector>
 #include <hal/gpio_ll.h>
 #include <soc/gpio_struct.h>
 #include <soc/rtc_cntl_reg.h>
@@ -1575,6 +1576,35 @@ static void usbPhyToSerialJtag() {
                       RTC_CNTL_SW_HW_USB_PHY_SEL | RTC_CNTL_SW_USB_PHY_SEL | RTC_CNTL_USB_PAD_ENABLE);
 }
 
+// The project was called Midad: carry an older card's /midad (settings,
+// bookmarks, progress, Wi-Fi) into /rahl. Entry by entry, so a card that
+// already has /rahl (make_sd.py, a failed earlier try) still gets the rest;
+// what /rahl already holds wins, and /midad goes once it is empty.
+static void migrateOldFolder() {
+  if (!SdMan.exists("/midad")) return;
+  SdMan.mkdir("/rahl");
+  std::vector<String> names;
+  {
+    FsFile dir = SdMan.open("/midad", O_RDONLY);
+    if (!dir) return;
+    FsFile e;
+    char name[96];
+    while (e.openNext(&dir, O_RDONLY)) {
+      if (e.getName(name, sizeof name)) names.emplace_back(name);
+      e.close();
+    }
+  }
+  for (const String& n : names) {
+    String to = n == "midad.cfg" ? "rahl.cfg" : n == "midad.log" ? "rahl.log" : n == "midad.1.log" ? "rahl.1.log" : n;
+    const String from = "/midad/" + n;
+    to = "/rahl/" + to;
+    if (!SdMan.exists(to.c_str()) && !SdMan.rename(from.c_str(), to.c_str())) {
+      logf("migrate: could not move %s", from.c_str());
+    }
+  }
+  SdMan.rmdir("/midad");  // only when empty: leftovers stay for the next boot
+}
+
 void setup() {
   driveLatchHigh();
   BoardConfig::holdPowerRails();
@@ -1632,13 +1662,7 @@ void setup() {
     haltWithMessage("NO SD CARD", "insert the card with /quran and restart");
   }
   bootMarks.mark("card");
-  // The project was called Midad: carry an older card's folder (settings,
-  // bookmarks, progress, Wi-Fi) over to the new name once.
-  if (!SdMan.exists("/rahl") && SdMan.exists("/midad") && SdMan.rename("/midad", "/rahl")) {
-    SdMan.rename("/rahl/midad.cfg", "/rahl/rahl.cfg");
-    SdMan.rename("/rahl/midad.log", "/rahl/rahl.log");
-    SdMan.rename("/rahl/midad.1.log", "/rahl/rahl.1.log");
-  }
+  migrateOldFolder();
   SdMan.mkdir("/rahl");
   rahl_log_setup(rahl_cfg_int("log", 1) != 0, rahl_cfg_int("devlog", 0) != 0,
                   static_cast<uint32_t>(rahl_cfg_int("devlog_stall_ms", 100)));

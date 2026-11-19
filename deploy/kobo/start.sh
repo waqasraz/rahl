@@ -87,13 +87,23 @@ reboot_device() {
 }
 
 # The project was called Midad: carry an older install's folder (pack,
-# settings, bookmarks, progress) over to the new name once.
+# settings, bookmarks, progress) into the new one, entry by entry, so a
+# .adds/rahl made by copying the pack first still gets the rest. What
+# .adds/rahl already holds wins; .adds/midad goes once it is empty.
 OLD=/mnt/onboard/.adds/midad
-if [ -d "$OLD" ] && [ ! -e "$BASE" ]; then
-	mv "$OLD" "$BASE"
-	[ -e "$BASE/midad.cfg" ] && mv "$BASE/midad.cfg" "$BASE/rahl.cfg"
-	[ -e "$BASE/midad.log" ] && mv "$BASE/midad.log" "$BASE/rahl.log"
-	[ -e "$BASE/midad.1.log" ] && mv "$BASE/midad.1.log" "$BASE/rahl.1.log"
+if [ -d "$OLD" ]; then
+	mkdir -p "$BASE"
+	for f in "$OLD"/* "$OLD"/.[!.]*; do
+		[ -e "$f" ] || continue
+		n=${f##*/}
+		case $n in
+		midad.cfg) n=rahl.cfg ;;
+		midad.log) n=rahl.log ;;
+		midad.1.log) n=rahl.1.log ;;
+		esac
+		[ -e "$BASE/$n" ] || mv "$f" "$BASE/$n"
+	done
+	rmdir "$OLD" 2>/dev/null
 fi
 rm -rf /usr/local/midad
 [ -e "$BASE/disabled" ] && stock

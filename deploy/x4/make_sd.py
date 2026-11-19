@@ -237,6 +237,20 @@ def main():
                 pass
     rahl = os.path.join(root, "rahl")
     os.makedirs(rahl, exist_ok=True)
+    # The project was called Midad: move an older card's midad/ (settings,
+    # Wi-Fi, bookmarks, progress) into rahl/ as the firmware would.
+    old = os.path.join(root, "midad")
+    if os.path.isdir(old):
+        names = {"midad.cfg": "rahl.cfg", "midad.log": "rahl.log", "midad.1.log": "rahl.1.log"}
+        for f in os.listdir(old):
+            to = os.path.join(rahl, names.get(f, f))
+            if not os.path.exists(to):
+                os.rename(os.path.join(old, f), to)
+        try:
+            os.rmdir(old)
+            print("moved midad/ to rahl/")
+        except OSError:
+            print("moved midad/ into rahl/; entries rahl/ already had are left in midad/")
     cfg = os.path.join(rahl, "rahl.cfg")
     if not os.path.exists(cfg):
         with open(cfg, "w") as f:
