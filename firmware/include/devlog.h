@@ -1,5 +1,5 @@
-// Developer log, for test devices (devlog=1 in /midad/midad.cfg): what the
-// ordinary /midad/midad.log leaves out. With it on, every line carries the
+// Developer log, for test devices (devlog=1 in /rahl/rahl.cfg): what the
+// ordinary /rahl/rahl.log leaves out. With it on, every line carries the
 // local wall-clock time, the boot and every input are timed stage by stage,
 // a step that holds the loop up is reported as a stall, heap, stacks and
 // battery are logged once a minute while awake and at each sleep, a boot
@@ -19,7 +19,7 @@
 namespace devlog {
 
 bool on();
-// From midad_log_setup, once the card's config has been read. A step
+// From rahl_log_setup, once the card's config has been read. A step
 // longer than `stallMs` is a stall (devlog_stall_ms, default 100).
 void setup(bool on, uint32_t stallMs);
 // The POSIX rule of the local time zone (the library's), for the stamps;

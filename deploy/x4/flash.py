@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install, back up and restore Midād on an Xteink X4 family device.
+"""Install, back up and restore Raḥl on an Xteink X4 family device.
 
 The device is never erased and its bootloader and partition table are never
 touched. The reader goes into the app slot the stock boot selector does not
@@ -92,18 +92,18 @@ def slot_empty(data, chip, slot):
 
 
 def slot_kind(data, chip, slot):
-    """What a slot of a flash dump holds: 'empty', 'stock', 'midad' or 'unknown'.
+    """What a slot of a flash dump holds: 'empty', 'stock', 'rahl' or 'unknown'.
 
-    Midad's image carries its USB product string; the Xteink images carry
+    Rahl's image carries its USB product string; the Xteink images carry
     their board tags. The boot selector is deliberately not used for this:
-    a dump taken after an install has the selector on Midad's slot.
+    a dump taken after an install has the selector on Rahl's slot.
     """
     off, length = SLOTS[chip][slot]
     if data[off] == 0xFF:
         return "empty"
     img = data[off:off + length]
-    if b"Midad_X4" in img:
-        return "midad"
+    if b"Rahl_X4" in img or b"Midad_X4" in img:  # Midad: the old name
+        return "rahl"
     if b"ESP32S3_X4" in img or b"xteink" in img.lower():
         return "stock"
     return "unknown"
@@ -227,11 +227,11 @@ def backup_intact(path, meta):
 
 
 def backup_pristine(path, meta, chip):
-    """True when no slot of the dump holds Midad (taken before any install)."""
+    """True when no slot of the dump holds Rahl (taken before any install)."""
     if "pristine" in meta:
         return bool(meta["pristine"])
     with open(path, "rb") as f:
-        return "midad" not in slot_kinds(f.read(), chip)
+        return "rahl" not in slot_kinds(f.read(), chip)
 
 
 def corrupt_backups(dev):
@@ -246,7 +246,7 @@ def corrupt_backups(dev):
 
 def latest_backup(dev, pristine=False):
     """The newest intact backup taken from this very unit (by MAC); with
-    `pristine`, the newest one taken before Midad was ever installed, which
+    `pristine`, the newest one taken before Rahl was ever installed, which
     is what `restore` must write back. None if there is none."""
     for path in sorted(glob.glob(os.path.join(BACKUP_DIR, "flash-*.bin")), reverse=True):
         meta = backup_meta(path)
@@ -301,7 +301,7 @@ def do_backup(dev, baud, out=None):
     import json
     with open(os.path.splitext(out)[0] + ".json", "w") as f:
         json.dump({"chip": chip, "mac": dev.mac, "sha256": a, "taken": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                   "slots": kinds, "pristine": "midad" not in kinds}, f, indent=1)
+                   "slots": kinds, "pristine": "rahl" not in kinds}, f, indent=1)
     env, model = model_from_image(data)
     print("backup OK: %s (%s), sha256 %s, model %s, slots %s" % (out, size, a[:16], model, "/".join(kinds)))
     return out, env
@@ -311,7 +311,7 @@ def do_install(dev, baud, env, backup):
     port, chip = dev.port, dev.chip
     if not backup:
         # A corrupt backup is not the same as none: a fresh dump taken now
-        # could already hold Midad, and the pre-install state would be gone.
+        # could already hold Rahl, and the pre-install state would be gone.
         bad = corrupt_backups(dev)
         if bad:
             sys.exit("the backup of this unit is damaged (%s); move it away or name a good one with --backup before installing"
@@ -333,7 +333,7 @@ def do_install(dev, baud, env, backup):
     # Keep the stock firmware where it is: install into the other slot and
     # point the selector there. The stock slot is identified by its image,
     # not by the boot selector: a backup taken after an earlier install has
-    # the selector on Midad's slot, and "the other one" would then be stock.
+    # the selector on Rahl's slot, and "the other one" would then be stock.
     kinds = slot_kinds(data, chip)
     stock_slots = [i for i, k in enumerate(kinds) if k == "stock"]
     if len(stock_slots) != 1:
@@ -342,9 +342,9 @@ def do_install(dev, baud, env, backup):
     stock = stock_slots[0]
     slot = 1 - stock
     if kinds[slot] == "unknown":
-        sys.exit("slot app%d holds an image that is neither stock nor Midad; refusing to overwrite it" % slot)
-    if kinds[slot] == "midad":
-        print("note: slot app%d holds an earlier Midad; it will be replaced" % slot)
+        sys.exit("slot app%d holds an image that is neither stock nor Rahl; refusing to overwrite it" % slot)
+    if kinds[slot] == "rahl":
+        print("note: slot app%d holds an earlier Rahl; it will be replaced" % slot)
     off, length = SLOTS[chip][slot]
     size = os.path.getsize(fw)
     if size > length:
@@ -356,7 +356,7 @@ def do_install(dev, baud, env, backup):
           % (env, size // 1024, slot, hex(off), slot, stock, backup))
     run(["write-flash", "--flash-mode", "dio", "--flash-size", "16MB",
          hex(OTADATA_OFF), otadata, hex(off), fw], port=port, chip=chip, baud=baud)
-    print("done. The device restarts into Midad. Restore with: flash.py restore")
+    print("done. The device restarts into Rahl. Restore with: flash.py restore")
 
 
 def do_restore(dev, baud, backup, full):
@@ -368,8 +368,8 @@ def do_restore(dev, baud, backup, full):
     if len(data) != FLASH_SIZE:
         sys.exit("backup has the wrong size")
     kinds = slot_kinds(data, chip)
-    if "midad" in kinds:
-        sys.exit("REFUSING: this backup already holds Midad (app0: %s, app1: %s); restoring it would not bring stock "
+    if "rahl" in kinds:
+        sys.exit("REFUSING: this backup already holds Rahl (app0: %s, app1: %s); restoring it would not bring stock "
                  "back. Name a pre-install dump with --backup." % (kinds[0], kinds[1]))
     print("restoring from", backup)
     # `keep` so esptool writes the dump byte for byte: with explicit
@@ -377,7 +377,7 @@ def do_restore(dev, baud, backup, full):
     if full:
         run(["write-flash", "--flash-mode", "keep", "--flash-size", "keep", "0x0", backup], port=port, chip=chip, baud=baud)
         return
-    # The selector alone brings stock back when Midad went into the other
+    # The selector alone brings stock back when Rahl went into the other
     # slot; both app slots are rewritten too, so the flash matches the backup.
     parts = []
     regions = [(OTADATA_OFF, OTADATA_LEN, "otadata")]

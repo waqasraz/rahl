@@ -5,9 +5,9 @@
 //! exports the storage partition over USB (through Kobo's own hotplug script)
 //! when a cable is detected.
 //!
-//!   midad [--base DIR]        run the reader (default DIR: /mnt/onboard/.adds/midad)
-//!   midad [--base DIR] probe  panel / touch diagnostics for 30 s, logged to DIR/midad.log
-//!   midad message LINE...     show the lines on the panel and exit (the launcher's
+//!   rahl [--base DIR]        run the reader (default DIR: /mnt/onboard/.adds/rahl)
+//!   rahl [--base DIR] probe  panel / touch diagnostics for 30 s, logged to DIR/rahl.log
+//!   rahl message LINE...     show the lines on the panel and exit (the launcher's
 //!                             reboot steps; touches nothing on the card)
 //!
 //! Exit codes: 0 normal, 11 = restart me (after a USB session the pack and
@@ -15,7 +15,7 @@
 //! 13 = the watchdog restarted me (a step hung or a loop spun),
 //! anything else = failure (the boot wrapper then starts the stock reader).
 //!
-//! Config (`DIR/midad.cfg`, key=value, all optional):
+//! Config (`DIR/rahl.cfg`, key=value, all optional):
 //!   fb=/dev/fb0  touch_dev=/dev/input/event1  keys_dev=auto
 //!   touch=swapxy,mirrorx      raw touch → screen mapping (see input.rs)
 //!   rotate=auto|none|cw|ccw   framebuffer orientation handling
@@ -69,13 +69,13 @@ const EXIT_REBOOT: i32 = 12;
 /// The watchdog ended the reader: the launcher restarts it, and reboots
 /// the device after three quick ones in a row.
 const EXIT_WATCHDOG: i32 = 13;
-const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
+const DEFAULT_BASE: &str = "/mnt/onboard/.adds/rahl";
 /// A blocking step (font read, render, panel wait, log write) that lasts
 /// this long is a hang: the watchdog restarts the reader. Every armed step
 /// normally finishes in under a second; the panel wait gives up after 4 s.
 const DEFAULT_WATCHDOG_S: u32 = 20;
 /// Heartbeat for the launcher (tmpfs): see `watchdog`.
-const HEARTBEAT: &str = "/tmp/midad.alive";
+const HEARTBEAT: &str = "/tmp/rahl.alive";
 /// The USB product id of this model (set once the model is known).
 static USB_PRODUCT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 const UPDATE_TARBALL: &str = net::UPDATE_TARBALL;
@@ -691,7 +691,7 @@ fn show_message(fb: &mut Framebuffer, lines: &[&str], divider: bool) {
 fn fail(fb: &mut Option<Framebuffer>, log: &Log, msg: &str, code: i32) -> ! {
     log.line(&format!("fatal: {msg}"));
     if let Some(fb) = fb {
-        show_message(fb, &["MIDAD", "COULD NOT START", msg, "STARTING STOCK READER"], false);
+        show_message(fb, &["RAHL", "COULD NOT START", msg, "STARTING STOCK READER"], false);
     }
     process::exit(code)
 }
@@ -1435,8 +1435,8 @@ fn sleep_cycle_lit(
 /// Wi-Fi, the update server and the release the last check found.
 struct Online {
     wifi: net::Wifi,
-    client: Option<midad_net::Client>,
-    manifest: Option<midad_ota::Manifest>,
+    client: Option<rahl_net::Client>,
+    manifest: Option<rahl_ota::Manifest>,
     pack_version: u16,
     /// Written before rebooting to install an update found during sleep,
     /// so the reader goes back to sleep after the reboot.
@@ -1451,8 +1451,8 @@ enum Done {
 }
 
 impl Online {
-    fn client(&self) -> Result<&midad_net::Client, String> {
-        self.client.as_ref().ok_or_else(|| "No update server is configured (update_server in midad.cfg).".to_string())
+    fn client(&self) -> Result<&rahl_net::Client, String> {
+        self.client.as_ref().ok_or_else(|| "No update server is configured (update_server in rahl.cfg).".to_string())
     }
 
     fn run(&mut self, req: Request, target: &WifiConfig, zone_auto: bool, log: &Log, progress: &mut dyn FnMut(u64, u64), cancel: &mut dyn FnMut() -> bool) -> Result<Done, String> {
@@ -1469,7 +1469,7 @@ impl Online {
             Request::SyncTime => {
                 let before = net::now_ms();
                 let t = Instant::now();
-                let (ms, source, st) = midad_net::sync_time(self.client()?, zone_auto).map_err(|e| format!("Could not reach a time server: {e}"))?;
+                let (ms, source, st) = rahl_net::sync_time(self.client()?, zone_auto).map_err(|e| format!("Could not reach a time server: {e}"))?;
                 log.line(&format!("clock: {ms} ms from {source:?}, zone {:?}", st.as_ref().and_then(|s| s.tz.clone())));
                 // How far the clock the RTC kept had drifted since it was last set.
                 if let Some(b) = before {
@@ -1569,7 +1569,7 @@ fn probe(mut fb: Framebuffer, touch: Option<Touch>, mut keys: Vec<Device>, log: 
     for i in 0..16 {
         canvas.fill_rect((i * w / 16) as i32, 40, (w / 16) as i32 + 1, 60, (i * 17) as u8);
     }
-    uifont::draw_text_centered(&mut canvas, "MIDAD PROBE", (w / 2) as i32, 130, 4, 255);
+    uifont::draw_text_centered(&mut canvas, "RAHL PROBE", (w / 2) as i32, 130, 4, 255);
     uifont::draw_text_centered(&mut canvas, "TAP THE CORNERS", (w / 2) as i32, 180, 3, 255);
     canvas.stroke_rect(0, 0, w as i32, h as i32, 2, 255);
     let lum = to_gray(&canvas, &ToneCurve::default(), 16);
@@ -1724,7 +1724,7 @@ fn start_watchdog(cfg: &Config, log: &Log) {
             let line = f.panel_line();
             let _ = std::thread::Builder::new().stack_size(256 * 1024).spawn(move || {
                 if let Ok(mut fb) = Framebuffer::open(&fb_path, "none") {
-                    show_message(&mut fb, &["MIDAD", &line, "RESTARTING"], false);
+                    show_message(&mut fb, &["RAHL", &line, "RESTARTING"], false);
                 }
                 let _ = tx.send(());
             });
@@ -1759,7 +1759,7 @@ fn main() {
         }
         i += 1;
     }
-    let cfg = Config::load(&base.join("midad.cfg"));
+    let cfg = Config::load(&base.join("rahl.cfg"));
     if let Some(lines) = message {
         // The launcher announces each step of a reboot this way: the panel
         // keeps the last message through a kernel hang, so it names the
@@ -1771,8 +1771,8 @@ fn main() {
         }
         return;
     }
-    let log = Log::new(&base.join("midad.log"), cfg.get("log", "1") == "1", cfg.get("devlog", "0") == "1");
-    log.line(&format!("midad start, base {}", base.display()));
+    let log = Log::new(&base.join("rahl.log"), cfg.get("log", "1") == "1", cfg.get("devlog", "0") == "1");
+    log.line(&format!("rahl start, base {}", base.display()));
     if log.dev() {
         log.line("developer log on");
     }
@@ -1869,20 +1869,20 @@ fn main() {
     // A front light (brightness only) on the Glo HD; Mode B is not rendered
     // by this build. Both have Wi-Fi and an RTC: the clock and updates.
     app.caps = Caps { frontlight: model.frontlight(), warmth: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false, gray_test: false };
-    app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
+    app.firmware = (rahl_ota::VERSION, rahl_ota::BUILD);
     let wifi_path = base.join("wifi.txt");
     app.wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
     app.now = net::now();
     app.battery = sys::battery_percent();
     log.set_tz(app.tz());
     let pack_version = PackIndex::parse(&idx_bytes).map(|i| i.version()).unwrap_or(0);
-    let server = cfg.get("update_server", midad_net::DEFAULT_SERVER);
-    let client = midad_net::Client::new(&server, &format!("midad-kobo/{}", midad_ota::VERSION));
+    let server = cfg.get("update_server", rahl_net::DEFAULT_SERVER);
+    let client = rahl_net::Client::new(&server, &format!("rahl-kobo/{}", rahl_ota::VERSION));
     if client.is_none() {
         log.line(&format!("update_server {server:?} is not a URL"));
     }
     let mut online = Online { wifi: net::Wifi::from_env(), client, manifest: None, pack_version, sleep_marker: base.join("sleep_after_update") };
-    log.line(&format!("midad {} build {} ({}), clock {}", midad_ota::VERSION, midad_ota::BUILD, midad_ota::COMMIT, if app.now.is_some() { "set" } else { "not set" }));
+    log.line(&format!("rahl {} build {} ({}), clock {}", rahl_ota::VERSION, rahl_ota::BUILD, rahl_ota::COMMIT, if app.now.is_some() { "set" } else { "not set" }));
     // A reader that exited in the middle of a request (the watchdog, a
     // crash) left Wi-Fi on; the first suspend must not find it loaded.
     online.wifi.down(&log);
@@ -1965,7 +1965,7 @@ fn main() {
     let mut gestures: Vec<Gesture> = Vec::new();
     let mut lines: Vec<String> = Vec::new();
     // Taps on the page wait a moment for a second one (double tap: magnify
-    // a line); double_tap_ms=0 in midad.cfg makes them act at once.
+    // a line); double_tap_ms=0 in rahl.cfg makes them act at once.
     let mut taps = TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000));
     let clock_start = Instant::now();
     let clock_ms = || clock_start.elapsed().as_millis() as u32;
@@ -2336,7 +2336,7 @@ mod tests {
         let idx_bytes = fs::read(dir.join("pack.idx")).ok()?;
         let pages_bin = fs::read(dir.join("pages.bin")).ok()?;
         let paths = PackIndex::parse(&idx_bytes).ok()?.fonts().map(|f| (f.id, f.path)).collect();
-        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_kobo_test");
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/rahl_kobo_test");
         fs::create_dir_all(&base).ok()?;
         let mut app = App::new(Persisted { page, ..Default::default() });
         app.cfg = LayoutConfig::kobo_mini();
@@ -2365,7 +2365,7 @@ mod tests {
     }
 
     fn quiet_log() -> Log {
-        Log::new(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/midad_kobo_test/midad.log"), false, false)
+        Log::new(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/rahl_kobo_test/rahl.log"), false, false)
     }
 
     /// `app`'s reading frame drawn from scratch by a reader of its own.

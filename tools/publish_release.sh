@@ -6,10 +6,10 @@
 #
 # DIR holds the build outputs: x4pro/firmware.bin, x4c/firmware.bin,
 # kobo/KoboRoot.tgz. Environment:
-#   MIDAD_BUILD, MIDAD_VERSION, MIDAD_COMMIT   the build identity the binaries were compiled with
+#   RAHL_BUILD, RAHL_VERSION, RAHL_COMMIT   the build identity the binaries were compiled with
 #   OTA_SIGNING_KEY    Ed25519 seed (64 hex digits) the devices' release key comes from
 #   OTA_RELEASE_TOKEN  the server's RELEASE_TOKEN
-#   OTA_SERVER         default https://midad-ota-production.up.railway.app
+#   OTA_SERVER         default https://rahl-ota-production.up.railway.app
 #   OTA_CHANNEL        default stable
 #
 # Each file is uploaded first and its manifest published second, so a
@@ -21,9 +21,9 @@
 set -eu
 
 dir=${1:?usage: publish_release.sh DIR}
-server=${OTA_SERVER:-https://midad-ota-production.up.railway.app}
+server=${OTA_SERVER:-https://rahl-ota-production.up.railway.app}
 channel=${OTA_CHANNEL:-stable}
-: "${MIDAD_BUILD:?}" "${MIDAD_VERSION:?}" "${MIDAD_COMMIT:?}" "${OTA_SIGNING_KEY:?}" "${OTA_RELEASE_TOKEN:?}"
+: "${RAHL_BUILD:?}" "${RAHL_VERSION:?}" "${RAHL_COMMIT:?}" "${OTA_SIGNING_KEY:?}" "${OTA_RELEASE_TOKEN:?}"
 
 cd "$(dirname "$0")/.."
 # The pack versions this build reads, from the reader's own constants.
@@ -34,8 +34,8 @@ pack_min=$(sed -n 's/^pub const MIN_VERSION: u16 = \([0-9]*\);.*/\1/p' crates/qu
 notes=$(git log -1 --format=%s | tr -d '\r\n\t' | cut -c1-160)
 date=$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)
 
-cargo build -q --release -p midad-ota --features cli --bin midad-release
-tool=target/release/midad-release
+cargo build -q --release -p rahl-ota --features cli --bin rahl-release
+tool=target/release/rahl-release
 mkdir -p out/release
 
 put() {
@@ -56,16 +56,16 @@ publish() {
 	device=$1 file=$2 name=$3
 	[ -f "$file" ] || { echo "$file missing" >&2; exit 1; }
 	manifest=out/release/$device.manifest
-	$tool manifest --device "$device" --channel "$channel" --build "$MIDAD_BUILD" --version "$MIDAD_VERSION" \
-		--commit "$MIDAD_COMMIT" --date "$date" --file "$file" --name "$name" --pack-min "$pack_min" --pack-max "$pack_max" \
+	$tool manifest --device "$device" --channel "$channel" --build "$RAHL_BUILD" --version "$RAHL_VERSION" \
+		--commit "$RAHL_COMMIT" --date "$date" --file "$file" --name "$name" --pack-min "$pack_min" --pack-max "$pack_max" \
 		--notes "$notes" --key-env OTA_SIGNING_KEY --out "$manifest"
 	# The manifest must verify against the key compiled into the firmware.
 	$tool verify --manifest "$manifest" --file "$file"
-	put "$server/v1/files/$device/$MIDAD_BUILD/$name" "$file"
+	put "$server/v1/files/$device/$RAHL_BUILD/$name" "$file"
 	put "$server/v1/manifest/$device/$channel" "$manifest"
 }
 
-echo "publishing build $MIDAD_BUILD ($MIDAD_VERSION, $MIDAD_COMMIT) to $server ($channel)"
+echo "publishing build $RAHL_BUILD ($RAHL_VERSION, $RAHL_COMMIT) to $server ($channel)"
 publish x4pro "$dir/x4pro/firmware.bin" firmware.bin
 publish x4c "$dir/x4c/firmware.bin" firmware.bin
 publish kobo "$dir/kobo/KoboRoot.tgz" KoboRoot.tgz

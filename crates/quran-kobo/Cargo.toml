@@ -7,14 +7,14 @@ publish.workspace = true
 description = "Kobo (Linux/ARM) kiosk frontend: framebuffer + mxcfb e-ink refresh + evdev touch"
 
 [[bin]]
-name = "midad"
+name = "rahl"
 path = "src/main.rs"
 
 [dependencies]
 quran-pack = { workspace = true, features = ["std"] }
 quran-core = { workspace = true, features = ["std"] }
-midad-ota = { workspace = true, features = ["std"] }
-midad-net = { workspace = true }
+rahl-ota = { workspace = true, features = ["std"] }
+rahl-net = { workspace = true }
 libc = "0.2"
 # WPA-PSK keys from passphrases (so wpa_supplicant's config never quotes one).
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }

@@ -129,7 +129,7 @@ position, at a period the eye is most sensitive to (~0.5 mm), is the stripe.
 It is ordinary aliasing ("jaggies"), made coarse by having only four tones.
 
 Fix (`quran_core::output::diffuse_planes`, the default; `diffuse=0` in
-`midad.cfg` goes back to the bands): Floyd–Steinberg error diffusion,
+`rahl.cfg` goes back to the bands): Floyd–Steinberg error diffusion,
 serpentine, run on the ink after the tone curve. Each ink pixel takes the
 tone nearest its ink plus the error its neighbours gave it, and passes its
 own rounding error to its ink neighbours only (shares renormalised among
@@ -158,10 +158,10 @@ start as an evenly spaced guess; measuring them sharpens the diffusion.
 
 ## Measuring the two grays (2026-11-03)
 
-`gray_light` / `gray_dark` in `midad.cfg` (ink %, defaults 81 / 93 since the measurement below; 33 / 67 before) set the
+`gray_light` / `gray_dark` in `rahl.cfg` (ink %, defaults 81 / 93 since the measurement below; 33 / 67 before) set the
 levels the diffusion rounds against (`quran_core::output::GrayLevels`; the
 simulator takes `--gray-light` / `--gray-dark`). To measure them, put
-`gray_test=1` in `midad.cfg`: Settings then ends with a **Gray test** row.
+`gray_test=1` in `rahl.cfg`: Settings then ends with a **Gray test** row.
 The screen is drawn in exact tones, with no curve and no diffusion
 (`App::raw_tones`, `output::raw_planes`):
 

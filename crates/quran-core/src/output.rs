@@ -818,7 +818,7 @@ mod tests {
     }
 
     /// Curves the tables are checked under: the base, the ink settings'
-    /// steeper ones, and some a midad.cfg could ask for.
+    /// steeper ones, and some a rahl.cfg could ask for.
     fn curves() -> Vec<ToneCurve> {
         let base = ToneCurve::default();
         let mut v = alloc::vec![base, LINEAR, base.with_ink(Ink::Dark), base.with_ink(Ink::Bold)];

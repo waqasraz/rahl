@@ -19,7 +19,7 @@ int64_t syncSystem();
 
 // What the sleep clock needs across deep sleep.
 struct State {
-  uint8_t blob[96];  // midad_clock_blob()
+  uint8_t blob[96];  // rahl_clock_blob()
   uint16_t blobLen;
   uint8_t rotation;
   uint8_t gray;

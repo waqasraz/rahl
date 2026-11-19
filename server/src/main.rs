@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
 
-use midad_ota_server::{app, AppState, Config};
+use rahl_ota_server::{app, AppState, Config};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn, Level};
 use tracing_subscriber::filter::Targets;

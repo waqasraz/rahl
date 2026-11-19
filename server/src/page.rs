@@ -12,7 +12,7 @@ const HEAD: &str = r#"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Midād OTA</title>
+<title>Raḥl OTA</title>
 <style>
 :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #6e6e73; --line: #e2e2e6; --head: #f4f4f6; --bg: #ffffff; }
 @media (prefers-color-scheme: dark) {
@@ -43,7 +43,7 @@ pub fn render(releases: &[Manifest], checkins: &[Checkin], generated: &str) -> S
     html.push_str(HEAD);
     let _ = writeln!(
         html,
-        "<h1>Midād OTA</h1>\n<p class=\"meta\">Updated {} UTC · <a href=\"/v1/releases\">releases as JSON</a></p>",
+        "<h1>Raḥl OTA</h1>\n<p class=\"meta\">Updated {} UTC · <a href=\"/v1/releases\">releases as JSON</a></p>",
         escape(&readable(generated))
     );
 
