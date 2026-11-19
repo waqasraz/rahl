@@ -742,7 +742,11 @@ impl Hifz {
                 }
                 e.to = p.to;
             }
-            e.learned = e.learned.max(l.to.min(p.to));
+            // The learned prefix grows only when the lesson continues it:
+            // a lesson that skips ayat leaves them, and the part, to come.
+            if l.from <= e.learned.max(p.from - 1) + 1 {
+                e.learned = e.learned.max(l.to.min(p.to));
+            }
             if e.learned >= p.to && e.stage == Stage::Learning {
                 e.stage = Stage::Ready;
                 e.level = 0;
@@ -915,41 +919,66 @@ impl Hifz {
             return false;
         }
         self.entries.retain(|e| !cat.is_paged(e.key.surah) || fits(e));
-        for old in stray {
-            let (from, to) = (old.key.from, old.to);
-            for p in cat.of_surah(old.key.surah).filter(|p| p.to >= from && p.from <= to) {
-                if self.record(p.key()).is_some() {
-                    continue;
+        // Every part a stray record touches, once, unless it kept a record
+        // of its own; each is made from all the stray records over it.
+        let mut parts: Vec<&Part> = Vec::new();
+        for old in &stray {
+            for p in cat.of_surah(old.key.surah).filter(|p| p.to >= old.key.from && p.from <= old.to) {
+                if self.record(p.key()).is_none() && !parts.iter().any(|q| q.key() == p.key()) {
+                    parts.push(p);
                 }
-                // How far the record reaches into the part: its learning,
-                // or the whole of it when it was learned in full.
-                let reached = if old.stage.reviewed() { to } else { old.learned };
-                let whole = from <= p.from && to >= p.to;
-                let mut e = Entry::new(p);
-                e.weak = old.weak.iter().copied().filter(|w| (p.from..=p.to).contains(&w.ayah)).collect();
-                if whole && old.stage.reviewed() {
-                    e.stage = old.stage;
-                    e.learned = p.to;
-                    e.level = old.level;
-                    e.last = old.last;
-                    e.stamped = old.stamped;
-                } else if from <= p.from && reached >= p.to {
-                    e.stage = Stage::Ready;
-                    e.learned = p.to;
-                    e.last = old.last;
-                } else if from <= p.from && reached >= p.from {
-                    e.stage = Stage::Learning;
-                    e.learned = reached;
-                } else if old.stage != Stage::New && p.from == from {
-                    // Begun, nothing learned yet: the first part is the one
-                    // being learned.
-                    e.stage = Stage::Learning;
-                } else {
-                    continue;
-                }
-                let i = self.entries.binary_search_by_key(&e.key, |x| x.key).unwrap_or_else(|i| i);
-                self.entries.insert(i, e);
             }
+        }
+        for p in parts {
+            let mut olds: Vec<&Entry> =
+                stray.iter().filter(|o| o.key.surah == p.key().surah && o.to >= p.from && o.key.from <= p.to).collect();
+            olds.sort_by_key(|o| o.key.from);
+            // How far the records reach into the part from its start,
+            // without a gap: each its learning, or the whole of it when it
+            // was learned in full.
+            let mut reached = p.from - 1;
+            for o in &olds {
+                let r = if o.stage.reviewed() { o.to } else { o.learned };
+                if o.key.from <= reached + 1 && r > reached {
+                    reached = r;
+                }
+            }
+            let reached = reached.min(p.to);
+            let mut e = Entry::new(p);
+            for o in &olds {
+                let words: Vec<WordRef> = o.weak.iter().copied().filter(|w| (p.from..=p.to).contains(&w.ayah)).collect();
+                e.note_weak(&words);
+            }
+            let last = olds.iter().filter_map(|o| o.last).min();
+            let weakest = olds.iter().min_by_key(|o| o.level).expect("a part has a record over it");
+            if reached >= p.to && olds.iter().all(|o| o.stage == Stage::Memorized) {
+                // Memorized in full: as the weakest of its records.
+                e.stage = Stage::Memorized;
+                e.learned = p.to;
+                e.level = weakest.level;
+                e.last = last;
+                e.stamped = weakest.stamped;
+            } else if reached >= p.to {
+                // Learned in full, but some of it only ready: ready, at the
+                // level of its weakest record when all of it was reviewed.
+                e.stage = Stage::Ready;
+                e.learned = p.to;
+                if olds.iter().all(|o| o.stage.reviewed()) {
+                    e.level = weakest.level;
+                }
+                e.last = last;
+            } else if reached >= p.from {
+                e.stage = Stage::Learning;
+                e.learned = reached;
+            } else if olds.iter().any(|o| o.stage != Stage::New && o.key.from == p.from) {
+                // Begun, nothing learned yet: the first part is the one
+                // being learned.
+                e.stage = Stage::Learning;
+            } else {
+                continue;
+            }
+            let i = self.entries.binary_search_by_key(&e.key, |x| x.key).unwrap_or_else(|i| i);
+            self.entries.insert(i, e);
         }
         true
     }
@@ -2063,6 +2092,45 @@ mod tests {
         assert!(h.fit(&c));
         assert!(pages.iter().all(|p| h.entry_of(p).stage == Stage::Memorized));
         assert!(c.of_surah(3).all(|p| h.entry_of(p).stage == Stage::Memorized));
+    }
+
+    /// A lesson that skips ayat does not learn the part past them.
+    #[test]
+    fn a_lesson_that_skips_ayat_leaves_the_part_learning() {
+        let c = cat();
+        let p = part(&c, 114);
+        let mut h = Hifz::default();
+        h.set_lesson(&c, 114, 6, 6, Some(D));
+        h.lesson_learned(&c, Some(D));
+        assert_eq!((h.entry_of(&p).stage, h.entry_of(&p).learned), (Stage::Learning, 0));
+        h.set_lesson(&c, 114, 1, 5, Some(D + 1));
+        h.lesson_learned(&c, Some(D + 1));
+        assert_eq!((h.entry_of(&p).stage, h.entry_of(&p).learned), (Stage::Learning, 5));
+        h.set_lesson(&c, 114, 6, 6, Some(D + 2));
+        h.lesson_learned(&c, Some(D + 2));
+        assert_eq!(h.entry_of(&p).stage, Stage::Ready);
+    }
+
+    /// Records that one part now covers are combined, not the first kept.
+    #[test]
+    fn fitting_combines_the_records_of_one_part() {
+        let c = cat();
+        let p = part(&c, 114);
+        let mut h = read("hifz_part=114,1,3,memorized,3,5,20390,-,1:2\nhifz_part=114,4,6,memorized,6,3,20380,-,5:1\n");
+        assert!(h.fit(&c));
+        let e = h.entry_of(&p);
+        assert_eq!((e.stage, e.learned, e.level, e.last, e.weak.len()), (Stage::Memorized, 6, 3, Some(20380), 2));
+        // One record still being learned: the part is learned as far as
+        // the records reach without a gap.
+        let mut h = read("hifz_part=114,1,3,memorized,3,5,20390,-,\nhifz_part=114,4,6,learning,5,0,-,-,\n");
+        assert!(h.fit(&c));
+        assert_eq!((h.entry_of(&p).stage, h.entry_of(&p).learned), (Stage::Learning, 5));
+        // Memorized in part, ready in part: ready, at the weaker level,
+        // with no stamp from the memorized half.
+        let mut h = read("hifz_part=114,1,3,memorized,3,2,20390,20380,\nhifz_part=114,4,6,ready,6,4,20385,-,\n");
+        assert!(h.fit(&c));
+        let e = h.entry_of(&p);
+        assert_eq!((e.stage, e.learned, e.level, e.last, e.stamped), (Stage::Ready, 6, 2, Some(20385), None));
     }
 
     /// The first build's state lines still read.
