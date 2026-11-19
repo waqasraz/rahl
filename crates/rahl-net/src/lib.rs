@@ -19,7 +19,7 @@ use rahl_ota::{Hasher, Manifest};
 pub use http::Client;
 
 /// The update server CI publishes to.
-pub const DEFAULT_SERVER: &str = "https://midad-ota-production.up.railway.app";
+pub const DEFAULT_SERVER: &str = "https://rahl-ota-production.up.railway.app";
 
 #[derive(Debug)]
 pub enum Error {
