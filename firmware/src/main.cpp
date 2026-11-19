@@ -1220,13 +1220,20 @@ static void goToSleep(const char* why, bool keyAsked) {
     wantClock = rahl_get(reader, RAHL_GET_SLEEP_CLOCK) == 1;
     wantProgress = rahl_get(reader, RAHL_GET_SLEEP_PROGRESS) == 1;
     logf("sleep (%s), page %u", why, rahl_page(reader));
+    bool stale;
     {
       devlog::Stage stage("state save");
-      rahl_save(reader);
+      stale = rahl_save(reader) == 1;
     }
-    // Before the sleep screen replaces it: the page, for a quick wake.
+    // Before the sleep screen replaces it: the page, for a quick wake. Not
+    // when the save brought the saved state back: the panel shows the old.
     devlog::Stage stage("wake frame keep");
-    keepWakeFrame();
+    if (stale) {
+      wakeKept = 0;
+      wakeOnCard = true;
+    } else {
+      keepWakeFrame();
+    }
   }
   if (frontlight.present()) frontlight.off();
   // A sleep the user did not ask for gives way to any press at once.

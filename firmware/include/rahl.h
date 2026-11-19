@@ -79,7 +79,9 @@ int rahl_prefetch(rahl_reader* r);
 void rahl_prefetch_pause(int on);
 int rahl_sleep_card(rahl_reader* r, uint8_t* base, uint8_t* lsb, uint8_t* msb, int rotation);
 void rahl_invalidate(rahl_reader* r);
-void rahl_save(rahl_reader* r);
+// Saves the state if it changed. 1 = the state file, unreadable at start-up,
+// read again: the panel shows the old state until the next render.
+int rahl_save(rahl_reader* r);
 int rahl_is_reading(rahl_reader* r);
 // Fingerprint of everything the reading page depends on (never 0 on the
 // page, 0 off it): a frame kept under the same key is what rahl_render
