@@ -79,6 +79,79 @@ What the Midād part of the tarball contains:
 | `/etc/init.d/rcS` | stock boot script with one line changed: it starts `start.sh` instead of `nickel` |
 | `/etc/init.d/rcS.stock` | untouched original, for reference |
 
+## Kobo Glo HD
+
+The same binary runs on the Glo HD (N437 "alyssum", Mark 6: i.MX6
+SoloLite, 1072×1448 Carta panel at 300 ppi, firmware 4.38). The reader
+tells the model from rcS's `PRODUCT` (else the device id ending
+`.kobo/version`: 371 Glo HD, 340 Mini; else the panel size) and logs
+`model GloHd` at start. What differs, and how it is handled:
+
+- Layout: `LayoutConfig::kobo_glohd`, the Mini's scaled by the width
+  (×1.79); the glyph cache defaults to 32 MB (`cache_kib`). Menus are
+  still drawn at the Mini's pixel sizes (rows stretch, text does not).
+- Sleep cards: `hadith_1072x1448.bin` next to `hadith.bin` (`cargo run
+  --release -p quran-build -- hadith --out out/pack_all --width 1072
+  --height 1448`); cards of another size are refused, as on the X4.
+- Touch: a zForce IR panel speaking multi-touch protocol A, a
+  SYN_MT_REPORT after each finger. Only the first finger counts; only
+  SYN_REPORT ends a report. Coordinates are pixels of the landscape
+  panel, so `touch=swapxy,mirrorx` (the default) holds here too. After a
+  resume the IR grid is woken through `neocmd` on i2c bus 1 (bus 0 on
+  early boards; both are tried).
+- Power button: press and release (the Mini has a slide switch); sleep
+  comes on the release either way. The sleep cover's sensor is `KEY_F1`:
+  closing it sleeps, opening it wakes.
+- Front light: Settings → Front light (0-100 %, no warmth), set with
+  ioctl 241 on `/dev/ntx_io`. The kernel neither reports the level nor
+  restores it after a suspend: the reader turns it off for sleep and sets
+  it again on waking.
+- USB: the export script is told product `0x4223` (the Mini's is
+  `0x4183`).
+- Firmware 4.38: rcS exports `PLATFORM=mx6sl-ntx`, `INTERFACE`,
+  `WIFI_MODULE` as before; wpa_supplicant is 2.9 (still `-D wext`), and
+  rcS starts nickel as `LIBC_FATAL_STDERR_=1 /usr/local/Kobo/nickel …`,
+  the line the build patches.
+
+### Install on the Glo HD
+
+1. Build the kiosk binary as above, then the Glo HD packages from its
+   firmware's rcS (`deploy/kobo/rcS.4.38.23852`, md5 `6a5530…`) and the
+   official update (`https://ereaderfiles.kobo.com/firmwares/kobo6/Oct2026/kobo-update-4.38.23852.zip`,
+   kept in `out/kobo-firmware/`):
+   `python deploy/kobo/build_koboroot.py --rcs deploy/kobo/rcS.4.38.23852 --out out/kobo/glohd --official out/kobo-firmware/kobo-update-4.38.23852.zip`
+2. Read the device's firmware (Settings → Device information, or the
+   third field of `.kobo/version`). On 4.38.23852: copy
+   `out/kobo/glohd/KoboRoot.tgz` to `.kobo/`. On anything else: copy
+   everything inside `out/kobo/glohd/full/` into `.kobo/` (the official
+   update with Midād folded in, kernel folder included).
+3. Pack and settings: `out/pack_all/*` → `.adds/midad/quran/` (with
+   `hadith_1072x1448.bin`), `deploy/kobo/midad.cfg` → `.adds/midad/`.
+   Put `devlog=1` in it for the first days.
+4. Eject and unplug; the device unpacks the update and reboots into the
+   reader.
+
+On 4.x the boot script unpacks `KoboRoot.tgz` only when `pickel
+can-upgrade` agrees (its rules are not documented), and an update cut
+short boots to recovery. A device fresh from the box first wants Kobo's
+setup; whether its "connect to a computer" step exposes the drive is to
+be seen on the device.
+
+### First boot on the Glo HD: what to check
+
+- `midad.log`: `model GloHd`; the `fb` line should end `-> logical
+  1072x1448 rotation None` (driver rotate 3, stride 2176 at 16 bpp).
+- Touch: with `devlog=1` every tap is logged; tap near each corner and
+  check the page turns the right way (else `touch=` in `midad.cfg`).
+- Settings → Front light: the slider changes the light.
+- Sleep with the button: the light goes off, the card shows; the button
+  wakes it with the light back. Then the cover, if the unit has one
+  (`sleep cover closed` in the log).
+- Wi-Fi & updates: join, set the clock.
+- USB cable: the prompt, then the computer sees `KOBOeReader`.
+- If anything goes wrong: `.adds/midad/disabled` boots the stock reader;
+  `out/kobo/glohd/restore-KoboRoot.tgz` puts its rcS back.
+
 ## Using it
 
 - Tap zones and swipes as in the simulator: left third forward (reading is

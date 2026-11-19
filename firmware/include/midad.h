@@ -153,6 +153,7 @@ void midad_message(uint8_t* base, int rotation, const char* l1, const char* l2, 
 // Platform services the library imports.
 void* x4_alloc(size_t size, size_t align);
 void x4_free(void* p);
+// Size of a file; -1 if it is not there, -2 if it is but will not open.
 int64_t x4_file_size(const char* path);
 int x4_file_read(const char* path, uint32_t offset, uint8_t* buf, uint32_t len);
 int x4_file_write(const char* path, const uint8_t* buf, uint32_t len);

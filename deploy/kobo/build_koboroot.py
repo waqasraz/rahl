@@ -6,10 +6,14 @@
 
 Writes to --out (default out/kobo):
 
-  KoboRoot.tgz          update: the static `midad` binary, the launcher and a
+  KoboRoot.tgz          install: the static `midad` binary, the launcher and a
                         patched /etc/init.d/rcS that runs the launcher
                         instead of the stock reader. For a device already on
-                        firmware 3.19.5761.
+                        the firmware the rcS came from (--rcs).
+  update-KoboRoot.tgz   over-the-air update: the binary and the launcher
+                        only. Every Kobo model takes the same one, so it must
+                        never carry an rcS: each firmware has its own, and a
+                        Mini's on a Glo HD would stop it from booting.
   restore-KoboRoot.tgz  the stock rcS only (back to the stock reader).
   full/                 with --official: the whole official 3.19.5761 update
                         (its KoboRoot.tgz with Midād's files appended, plus
@@ -39,6 +43,7 @@ LAUNCH_LINE = "/usr/local/midad/start.sh &"
 
 
 def tarinfo(name, mode, size=0, kind=tarfile.REGTYPE):
+    """A root-owned tar header for `name`, stamped now."""
     info = tarfile.TarInfo(name)
     info.type = kind
     info.size = size
@@ -62,6 +67,7 @@ def add_entries(tar, entries, dirs):
 
 
 def write_tgz(path, entries):
+    """Write `entries` (name, bytes, mode) as a gzipped tar at `path`."""
     with open(path, "wb") as f, tarfile.open(fileobj=f, mode="w:gz") as tar:
         add_entries(tar, entries, set())
 
@@ -78,11 +84,14 @@ def write_full(path, official_tgz, entries):
 
 
 def list_files(path):
+    """The regular files a tarball holds."""
     with tarfile.open(path) as t:
         return [m.name for m in t.getmembers() if m.isfile()]
 
 
 def main():
+    """Build the install, update and restore packages (and the full one with
+    --official) from the binary, the launcher and the stock rcS."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--bin", default=os.path.join(ROOT, "target", "armv7-unknown-linux-musleabihf", "kiosk", "midad"))
     ap.add_argument("--rcs", default=os.path.join(HERE, "rcS.3.19.5761"), help="stock rcS from the firmware package")
@@ -102,9 +111,11 @@ def main():
     with open(os.path.join(HERE, "start.sh"), "rb") as f:
         start = f.read().replace(b"\r\n", b"\n")
 
-    midad_entries = [
+    program_entries = [
         ("usr/local/midad/midad", binary, 0o755),
         ("usr/local/midad/start.sh", start, 0o755),
+    ]
+    midad_entries = program_entries + [
         ("etc/init.d/rcS", rcs_patched, 0o755),
         ("etc/init.d/rcS.stock", rcs_stock, 0o755),
     ]
@@ -112,9 +123,11 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     install = os.path.join(a.out, "KoboRoot.tgz")
     write_tgz(install, midad_entries)
+    update = os.path.join(a.out, "update-KoboRoot.tgz")
+    write_tgz(update, program_entries)
     restore = os.path.join(a.out, "restore-KoboRoot.tgz")
     write_tgz(restore, [("etc/init.d/rcS", rcs_stock, 0o755)])
-    for p in (install, restore):
+    for p in (install, update, restore):
         print(f"{p}: {os.path.getsize(p)} bytes, {list_files(p)}")
 
     if a.official:

@@ -108,6 +108,9 @@ sheets of the Mode B reflow.
 
 ## Clock, Wi-Fi and updates
 
+Every sleep screen (hadith, clock, reading progress, Memorize) shows the
+battery level as the device went to sleep, when the device reports one.
+
 The sleep screen can show a clock instead of a hadith (Menu → Clock &
 sleep): the time inside a pointed arch on a tiled wall of eight-pointed
 stars, the day in Arabic and English, the Hijri date (Umm al-Qura, with a
@@ -146,6 +149,12 @@ day) is shown with how long the khatam would take at each choice and the
 day it would be complete. Only khatam pages count toward it; review is
 extra.
 
+The page's running header has a small bar between the juz and the surah
+name (Settings → Progress bar): the pages left in the surah, in the juz,
+or the day's pages toward the goal ("3 of 5 today", then "goal met"). The
+goal's bar shows the surah's while there is no goal, khatam or date to
+count by.
+
 Chosen as the sleep screen (Clock & sleep, or Reading progress → Sleep
 screen), it shows the khatam as a ring of the 30 juz on the clock's star
 lattice, the day's goal and the pages left in the current juz as bars,
@@ -159,6 +168,108 @@ daily upkeep redraws it, also when it sets the clock for the first time.
 Without the clock set it shows the khatam and the totals. `cargo run -p
 quran-sim --example progress_preview` renders its states for the X4 (also
 sideways) and the Kobo.
+
+## Memorize
+
+Menu → Memorize helps a learner keep up hifz (`quran_core::hifz`, the
+screens in `quran_core::app::hifz`). Settings & goals → What to memorize picks the
+set and its order: Juz Amma from An-Nas back (the default, as most
+children begin) or from An-Naba on, Juz 29-30, or the whole Quran from
+Al-Baqarah on or from An-Nas back.
+
+The dashboard keeps the lesson, Start next review, the surah/page library,
+Choose / change lesson, Progress map, Next goal and Settings & goals in fixed
+positions, the day's work first. Start next review shows the remaining
+scheduled count; when none are scheduled, the same row opens the library
+for optional practice. After a review the cursor waits on the next one, and
+the day's last review ends on a "Done for today" screen. What is reviewed
+today comes off the Daily review amount, so the day does finish even with a
+backlog.
+
+Next goal sets a near goal, where Finish by is for the whole set. It asks
+how far to get from the first part not yet memorized (the next surah or
+page, 2, 3, 5 or 10 of them, the rest of a long surah, the rest of the juz)
+and then by when (a week to a year, only the days that suit the stretch,
+each with the pace it asks for: "a surah every 4 days"). The dashboard row
+shows the goal, its day and the count ("At-Takathur by Sat 21 Nov: 1 of 3
+surahs"), a note under the rows says what is left and whether the learner is
+on pace, and the Done for today and sleep screens carry it too. The stamp
+that reaches the goal says so on the celebration screen (and how many days
+early), and the next tap opens Next goal to choose another. It is the state
+file's `hifz_target=start,end,surah,ayah,surah,ayah` line (the days, and the
+first ayah of its first and last parts), or `hifz_target=off`.
+
+Settings & goals → Reviews checked by says who checks the day's reviews: the
+learner alone (the words hidden, an ayah shown at each tap, then "how did it
+go?", the cursor waiting on the middle answer), or a listener (a parent or
+teacher: Start next review opens the full text, and the slips tapped grade
+the review).
+
+The first time Memorize is opened it starts the Setup guide, a question a
+screen: what to memorize, what is known already, a deadline (each with the
+pace it needs), the review each day, the practice days, who checks the
+reviews; it ends on the first lesson. The guide stays on the dashboard
+(Setup guide) to go through again, and Back steps back.
+
+To set up by hand in Settings & goals, choose What to memorize, optionally set Finish by, choose the
+Daily review amount, Practice days per week and who checks the reviews, then
+add anything Already memorized (what is memorized already stays ticked). Settings save immediately. Tap the left/right half of a setting
+to step backward/forward; with buttons, use Up/Down to select and Prev/Next
+to change. The selected setting has an explanation below the rows. The
+weekly target counts practice days in the last seven days, not fixed weekdays.
+
+The unit of review is a part: a whole surah when it is three pages long
+or less (every surah of Juz Amma and Juz Tabarak), else one page of it,
+as the long surahs are learned page by page (Al-Baqarah is its 48 pages,
+cut by the pack's own pages). The review a day is counted in pages.
+
+Each day's work follows the madrasa's three parts: the new lesson from
+class (sabaq: Choose / change lesson sets the surah and ayat), the recent parts
+(sabqi) and the older ones on a rotation (manzil), as many as the day's
+review holds, most overdue first. Reviews are spaced on a ladder of 1, 2,
+4, 7, 14, 30 and 60 days: a clean recitation moves a part up, a slip or two
+keeps it where it is, needing help sends it back down.
+
+Settings & goals → Already memorized enters what a learner knows from before:
+the set's surahs to tick for Juz Amma or Juz 29-30, the 30 juz for a
+whole-Quran set. They join the rotation as memorized, on the shortest
+rung (a week at least) whose interval holds them at the day's review, and
+their first reviews are spread over it, so a learner who knows ten juz is
+not handed ten juz on the first day. Memorized parts outside the set are
+reviewed all the same.
+
+- Practice runs on the page itself. Recite from memory hides the surah's
+  words (a line where each was, the ayah rings left as anchors, the rest
+  of the page faint); each tap shows the next ayah to check against and
+  the page follows the surah. Recite with hints leaves each ayah's first
+  word as a prompt; Read it shows the part with everything else faint.
+  The band at the top ends it, then the learner says how it went.
+- Review with a listener is for a parent or teacher: the full text, and a tap on
+  each word that slips boxes it. Done → stamp it memorized (or not yet).
+  Only a stamp makes a surah memorized; the learner's own "I know it" makes
+  it ready to be heard. Caught words are kept per surah as words to watch:
+  thinly boxed on the page wherever they show in practice and at the next
+  listening. With more than two slips, "Not yet" is the answer offered first.
+- I prayed with it today keeps a surah fresh without moving it up.
+- The mountain shows the set as stones climbed in learning order, each in
+  the gray its freshness has: black just reviewed, then dark gray, then an
+  outline as it fades. A set of more than 64 parts (the whole Quran) is
+  drawn as its juz, each filling as its pages are memorized; a tap on one
+  lists its pages. Chosen as the sleep screen (Settings & goals, or Clock &
+  sleep) it shows the lesson, completed and remaining reviews, the next review's
+  surah/ayat/page, the near goal (else the whole set's deadline and required
+  weekly pace), a labeled
+  progress map, the week (days with work
+  against a target of days a week, so a missed day does not break
+  anything) and the next reward.
+- Settings & goals → Name & rewards sets the learner's name and the rewards
+  with the on-screen keyboard; a reward's row moves the count it is earned
+  at (below 1 takes it off). They are the state file's
+  `hifz_reward=5,Bike ride with Baba` and `hifz_name=Yusuf` lines.
+
+`cargo run -p quran-sim --example hifz_preview` renders the sleep screen
+for the X4, the Mini and the Glo HD; `--demo-screens` includes the
+Memorize screens.
 
 ## Simulator
 

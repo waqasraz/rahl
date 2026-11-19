@@ -97,6 +97,10 @@ struct Cli {
     /// Simulate the Kobo Mini panel (600×800) with its layout preset.
     #[arg(long)]
     kobo: bool,
+    /// Simulate the Kobo Glo HD panel (1072×1448, 300 ppi) with its layout
+    /// preset: a Kobo with a front light (brightness only).
+    #[arg(long)]
+    glohd: bool,
     /// X4: start in the sideways view, the device turned `left` or `right`
     /// (also a setting in the reader's Settings).
     #[arg(long)]
@@ -366,7 +370,14 @@ impl Sim {
         }
     }
 
+    /// Apply an event as a device would (keypad taps on Go to page, word
+    /// taps while listening); true when the screen must be drawn again.
     fn handle(&mut self, ev: Event) -> bool {
+        // The page's fonts, for a listening session's word taps: events may
+        // come before any render.
+        if self.app.wants_words() {
+            self.ensure_fonts();
+        }
         let (before, third) = (self.app.page(), self.app.state.settings.third);
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         // Keypad taps on the go-to-page screen become digit events.
@@ -380,6 +391,11 @@ impl Sim {
             .ok()
             .filter(|l| l.len > 0)
             .and_then(|l| PageData::parse(&self.pages_bin[l.offset as usize..(l.offset + l.len) as usize]).ok());
+        // A listening session marks words: a tap on one becomes Word.
+        let ev = match (ev, &page) {
+            (Event::Tap { x, y }, Some(pd)) if self.app.wants_words() => self.app.word_at(pd, &self.fonts.faces(), x, y).unwrap_or(ev),
+            _ => ev,
+        };
         let action = self.app.handle_page(ev, &idx, page.as_ref());
         self.skip_missing(before, third);
         self.act(action)
@@ -464,7 +480,15 @@ fn main() -> Result<()> {
         state.page = (1..=quran_pack::PAGE_COUNT).find(|&p| idx.page_loc(p).map(|l| l.len > 0).unwrap_or(false)).context("pack has no pages")?;
         state.settings.third = 0;
     }
-    let (w, h) = if cli.kobo { (600usize, 800usize) } else { (480usize, 800usize) };
+    // The Glo HD is a Kobo: same build, same update channel.
+    cli.kobo |= cli.glohd;
+    let (w, h) = if cli.glohd {
+        (1072usize, 1448usize)
+    } else if cli.kobo {
+        (600usize, 800usize)
+    } else {
+        (480usize, 800usize)
+    };
     let wifi_path = state_path.with_file_name("wifi.txt");
     let wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
     let device = cli.update_device.clone().unwrap_or_else(|| if cli.kobo { midad_ota::DEVICE_KOBO.into() } else { midad_ota::DEVICE_X4PRO.into() });
@@ -496,8 +520,9 @@ fn main() -> Result<()> {
     sim.app.caps.clock = true;
     sim.app.battery = Some(82);
     if cli.kobo {
-        sim.app.cfg = quran_core::LayoutConfig::kobo_mini();
-        sim.app.caps.frontlight = false;
+        sim.app.cfg = if cli.glohd { quran_core::LayoutConfig::kobo_glohd() } else { quran_core::LayoutConfig::kobo_mini() };
+        sim.app.caps.frontlight = cli.glohd;
+        sim.app.caps.warmth = false;
         sim.app.caps.reflow = false;
         sim.app.caps.sideways = false;
     }
@@ -543,14 +568,44 @@ fn main() -> Result<()> {
             ("goal", Screen::Goal { cursor: 7 }),
             ("progress_view", Screen::ProgressView { celebrate: false }),
             ("gray_test", Screen::GrayTest),
+            ("hifz", Screen::Hifz { cursor: 0 }),
+            ("hifz_map", Screen::HifzMap),
+            ("hifz_surahs", Screen::HifzSurahs { cursor: 0, juz: 0 }),
+            ("hifz_item", Screen::HifzItem { surah: 112, from: 1, cursor: 0 }),
+            ("hifz_lesson", Screen::HifzLesson { surah: 104, from: 1, to: 3, cursor: 0 }),
+            ("hifz_lesson_surah", Screen::HifzLessonPick { surah: 104, from: 1, to: 3, field: 0, cursor: 10 }),
+            ("hifz_lesson_ayah", Screen::HifzLessonPick { surah: 2, from: 1, to: 3, field: 1, cursor: 100 }),
+            ("hifz_goal", Screen::HifzGoal { cursor: 0 }),
+            ("hifz_known", Screen::HifzKnown { cursor: 0, picked: (1 << 29) | (1 << 28), setup: false }),
+            ("hifz_celebrate", Screen::HifzCelebrate { surah: 105, from: 1, day_done: false }),
+            ("hifz_done", Screen::HifzDone),
+            ("hifz_rewards", Screen::HifzRewards { cursor: 0 }),
+            ("hifz_setup_set", Screen::HifzSetup { step: 0, cursor: 0 }),
+            ("hifz_setup_finish", Screen::HifzSetup { step: 2, cursor: 2 }),
+            ("hifz_setup_done", Screen::HifzSetup { step: 6, cursor: 0 }),
+            ("hifz_target", Screen::HifzTarget { step: 0, cursor: 2, pick: 0 }),
+            ("hifz_target_when", Screen::HifzTarget { step: 1, cursor: 1, pick: 2 }),
         ];
         sim.app.now = Some(now_unix());
+        let catalog = quran_core::hifz::Catalog::from_pack(&PackIndex::parse(&sim.idx_bytes)?);
+        sim.app.state.hifz = demo_hifz(&catalog, sim.app.today().unwrap_or(20_400));
         for (name, screen) in screens {
             sim.app.screen = screen;
             let (lum, ms) = sim.render()?;
             save_png(&dir.join(format!("{name}.png")), sim.canvas.width, sim.canvas.height, lum)?;
             eprintln!("{name}: {ms:.2} ms");
         }
+        // The page with the header's bar on the daily goal, three pages in.
+        let today = sim.app.today();
+        sim.app.state.settings.header_progress = quran_core::app::HeaderProgress::Goal;
+        sim.app.state.progress.goal = 5;
+        sim.app.state.progress.start_khatam(page, today);
+        for p in page..page + 3 {
+            sim.app.state.progress.read(p, today);
+        }
+        sim.app.screen = Screen::Reading;
+        let (lum, _) = sim.render()?;
+        save_png(&dir.join("reading_goal.png"), sim.canvas.width, sim.canvas.height, lum)?;
         return Ok(());
     }
 
@@ -854,4 +909,35 @@ fn main() -> Result<()> {
     }
     sim.save_state();
     Ok(())
+}
+
+/// A learner part way up Juz Amma, for the demo screens: An-Nas to Al-Fil
+/// memorized at different freshness, Al-Humazah ready to be heard, a lesson
+/// in Al-Asr, a goal and two rewards.
+pub fn demo_hifz(cat: &quran_core::hifz::Catalog, today: i32) -> quran_core::hifz::Hifz {
+    use quran_core::hifz::{Grade, Hifz, Reward, WordRef};
+    let mut h = Hifz { goal: Some((today - 40, today + 140)), name: "Yusuf".into(), ..Hifz::default() };
+    let part = |s: u8| *cat.containing(s, 1).expect("surah in the catalog");
+    // (surah, rung, days since the last review)
+    for (s, level, ago) in [(114, 5, 3), (113, 5, 20), (112, 5, 40), (111, 4, 9), (110, 4, 2), (109, 3, 7), (108, 3, 1), (107, 2, 5), (106, 1, 1), (105, 0, 0)] {
+        let p = part(s);
+        h.listened(&p, &[], true, Some(today - ago - 1));
+        let weak = if s == 107 { vec![WordRef { ayah: 3, word: 2 }, WordRef { ayah: 6, word: 1 }] } else { Vec::new() };
+        h.listened(&p, &weak, false, None);
+        for _ in 1..level {
+            h.review(p.key(), Grade::Good, Some(today - ago));
+        }
+    }
+    h.mark_ready(&part(104), Some(today - 1));
+    h.set_lesson(cat, 103, 1, 2, Some(today - 2));
+    h.lesson_learned(cat, Some(today - 2));
+    h.set_lesson(cat, 103, 3, 3, Some(today));
+    h.days = vec![today - 6, today - 5, today - 3, today - 1, today];
+    h.rewards.push(Reward { at: 12, text: "Bike ride with Baba".into() });
+    h.rewards.push(Reward { at: 20, text: "Trip to the lake".into() });
+    // A near goal set five days ago: the next three surahs in two weeks.
+    if let Some(s) = h.stretches(cat).get(2) {
+        h.set_target(s, today - 5, 14);
+    }
+    h
 }

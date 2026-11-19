@@ -57,7 +57,7 @@ use quran_core::{Canvas, GlyphCache, LayoutConfig, TapGate};
 use quran_pack::{PackIndex, PageData, PAGE_COUNT};
 
 use fb::Framebuffer;
-use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_POWER};
+use input::{Device, Gesture, RawEvent, Touch, TouchMap, KEY_COVER, KEY_POWER};
 use sys::{Config, Log, StatusFifo};
 use watchdog::Phase;
 
@@ -76,6 +76,8 @@ const DEFAULT_BASE: &str = "/mnt/onboard/.adds/midad";
 const DEFAULT_WATCHDOG_S: u32 = 20;
 /// Heartbeat for the launcher (tmpfs): see `watchdog`.
 const HEARTBEAT: &str = "/tmp/midad.alive";
+/// The USB product id of this model (set once the model is known).
+static USB_PRODUCT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 const UPDATE_TARBALL: &str = net::UPDATE_TARBALL;
 
 struct DiskLoader {
@@ -125,8 +127,11 @@ struct SleepCards {
 }
 
 impl SleepCards {
-    fn open(pack_dir: &Path, base: &Path, log: &Log) -> Option<(Self, Vec<(u16, String)>)> {
-        let path = pack_dir.join("hadith.bin");
+    /// Cards built for this panel first (`hadith_1072x1448.bin` on a Glo
+    /// HD), then the generic `hadith.bin` (600×800), whose size must match.
+    fn open(pack_dir: &Path, base: &Path, width: usize, height: usize, log: &Log) -> Option<(Self, Vec<(u16, String)>)> {
+        let sized = pack_dir.join(format!("hadith_{width}x{height}.bin"));
+        let path = if sized.exists() { sized } else { pack_dir.join("hadith.bin") };
         let mut f = match File::open(&path) {
             Ok(f) => f,
             Err(e) => {
@@ -163,9 +168,17 @@ impl SleepCards {
                 return None;
             }
         };
+        if cards.width() as usize != width || cards.height() as usize != height {
+            log.line(&format!(
+                "sleep cards are {}x{}, this panel is {width}x{height}: build them with quran-build hadith --width {width} --height {height}",
+                cards.width(),
+                cards.height()
+            ));
+            return None;
+        }
         let fonts: Vec<(u16, String)> = cards.fonts().map(|f| (f.id, f.path)).collect();
         let count = cards.count();
-        log.line(&format!("sleep cards: {count} ({} B index, fonts {:?})", n, fonts.iter().map(|f| f.1.as_str()).collect::<Vec<_>>()));
+        log.line(&format!("sleep cards: {count} from {} ({} B index, fonts {:?})", path.display(), n, fonts.iter().map(|f| f.1.as_str()).collect::<Vec<_>>()));
         Some((SleepCards { path, prefix, count, seq_path: base.join("sleep.seq") }, fonts))
     }
 
@@ -222,6 +235,12 @@ struct Reader {
     /// slice), and the fonts it has tried for it.
     fonts_for: Option<u16>,
     fonts_tried: Vec<u16>,
+    /// The front light level last set (the kernel keeps none to read
+    /// back); `None` before the first.
+    light: Option<u8>,
+    /// A front light write that failed: the level and when, so it is tried
+    /// again, but not on every call.
+    light_failed: Option<(u8, Instant)>,
 }
 
 /// Page `p`'s record, `None` when the pack lacks it.
@@ -296,6 +315,7 @@ impl Reader {
         tmp.screen = Screen::Reading;
         let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
         let before = tmp.page();
+        tmp.assume_read();
         // With a line magnified, the next or previous line.
         tmp.handle_page(ev, &idx, page_data(&idx, &self.pages_bin, before).as_ref());
         tmp.state.page = self.landed(before, tmp.page());
@@ -497,6 +517,7 @@ impl Reader {
         canvas.clear();
         let faces = fonts.faces();
         card.draw(&faces, canvas, cache);
+        app.draw_sleep_battery(canvas, &card);
         Ok(finish(canvas, curve, app.state.settings.ink, false, 0))
     }
 
@@ -537,8 +558,57 @@ impl Reader {
         if (1..=PAGE_COUNT as i32).contains(&p) { p as u16 } else { before }
     }
 
+    /// A tap on a word while a listening session wants words becomes
+    /// [`Event::Word`]; any other event is returned as it is.
+    fn word_event(&mut self, ev: Event) -> Event {
+        let Event::Tap { x, y } = ev else { return ev };
+        if !self.app.wants_words() {
+            return ev;
+        }
+        let p = self.app.page();
+        self.ensure_page_font(p);
+        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        let Some(pd) = page_data(&idx, &self.pages_bin, p) else { return ev };
+        self.app.word_at(&pd, &self.fonts.faces(), x, y).unwrap_or(ev)
+    }
+
+    /// Set the front light to the brightness setting when that is not what
+    /// it was last set to (or to `0` while asleep: `level`).
+    fn set_light(&mut self, level: Option<u8>, log: &Log) {
+        if !self.app.caps.frontlight {
+            return;
+        }
+        let want = level.unwrap_or(self.app.state.settings.brightness);
+        if self.light == Some(want) {
+            return;
+        }
+        // A failed write is tried again after a while (the light stays as
+        // it was meanwhile, and `light` keeps the last level that took).
+        if let Some((level, at)) = self.light_failed {
+            if level == want && at.elapsed() < Duration::from_secs(10) {
+                return;
+            }
+        }
+        match sys::set_frontlight(want) {
+            Ok(()) => {
+                self.light = Some(want);
+                self.light_failed = None;
+            }
+            Err(e) => {
+                log.line(&format!("front light {want}%: {e}"));
+                self.light_failed = Some((want, Instant::now()));
+            }
+        }
+    }
+
+    /// The front light at the brightness setting (see `set_light`).
+    fn apply_light(&mut self, log: &Log) {
+        self.set_light(None, log);
+    }
+
     /// Apply an event. Returns `Some(full_refresh)` when the screen must be redrawn.
     fn handle(&mut self, ev: Event, log: &Log) -> Option<bool> {
+        let ev = self.word_event(ev);
         let before = self.app.page();
         // Leaving a menu/list for the page always deserves a clean flash.
         let from_menu = self.app.screen != Screen::Reading;
@@ -640,6 +710,7 @@ enum Usb {
 /// or ACTION=remove (re-mount it). The identity fields mirror what the stock
 /// reader passes so the host sees the same device.
 fn usb_script(script: &str, action: &str, log: &Log) -> bool {
+    let product = USB_PRODUCT.get().copied().unwrap_or("0x4183");
     let version = {
         let _phase = watchdog::enter(Phase::Read, 0);
         fs::read_to_string("/mnt/onboard/.kobo/version").unwrap_or_default()
@@ -651,7 +722,7 @@ fn usb_script(script: &str, action: &str, log: &Log) -> bool {
     let status = Command::new("/bin/sh")
         .arg(script)
         .env("ACTION", action)
-        .env("PRODUCT_ID", "0x4183")
+        .env("PRODUCT_ID", product)
         .env("VERSION", fw)
         .env("SN", sn)
         .status();
@@ -733,8 +804,9 @@ const POLL_BAD: i16 = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Wake {
     None,
-    /// Power-switch press, `after_ms` into the wait.
-    Switch { after_ms: u32 },
+    /// Power-switch press or the sleep cover opened (`cover`), `after_ms`
+    /// into the wait.
+    Switch { after_ms: u32, cover: bool },
     /// A line from udev (USB plug/unplug) is waiting in `status_lines`.
     Status,
     /// External power appeared or went away.
@@ -792,8 +864,9 @@ fn wait_wake(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines: &
                     }
                     // Presses only: the release of the slide that put the
                     // device to sleep can arrive late and must not abort it.
-                    if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
-                        return Wake::Switch { after_ms: started.elapsed().as_millis() as u32 };
+                    if raw.iter().any(input::wakes) {
+                        let cover = raw.iter().any(input::cover_opened);
+                        return Wake::Switch { after_ms: started.elapsed().as_millis() as u32, cover };
                     }
                 }
             }
@@ -832,8 +905,8 @@ fn wake_pending(keys: &mut [Device], fifo: &mut Option<StatusFifo>, status_lines
             if fds[i].revents & libc::POLLIN != 0 {
                 raw.clear();
                 k.read_events(&mut raw);
-                if raw.iter().any(|e| e.kind == 1 && e.code == KEY_POWER && e.value != 0) {
-                    return Wake::Switch { after_ms: 0 };
+                if raw.iter().any(input::wakes) {
+                    return Wake::Switch { after_ms: 0, cover: raw.iter().any(input::cover_opened) };
                 }
             }
         }
@@ -1043,6 +1116,9 @@ fn upkeep(reader: &mut Reader, online: &mut Online, log: &Log, cancel: &mut dyn 
 /// ignored) and retries every 30 s until the power switch is used. With
 /// the clock showing, an RTC alarm wakes the device each minute to move
 /// it on (or the doze does, when suspend or the alarm fails).
+///
+/// The front light (Glo HD) is off while asleep: the kernel would leave it
+/// on through suspend, and does not bring it back after.
 #[allow(clippy::too_many_arguments)]
 fn sleep_cycle(
     reader: &mut Reader,
@@ -1057,7 +1133,29 @@ fn sleep_cycle(
     why: &str,
     online: &mut Online,
 ) {
+    reader.set_light(Some(0), log);
+    sleep_cycle_lit(reader, fb, keys, touch, fifo, status_lines, cards, log, waveform, why, online);
+    reader.apply_light(log);
+}
+
+/// [`sleep_cycle`] with the light as it is.
+#[allow(clippy::too_many_arguments)]
+fn sleep_cycle_lit(
+    reader: &mut Reader,
+    fb: &mut Framebuffer,
+    keys: &mut [Device],
+    touch: &mut Option<Touch>,
+    fifo: &mut Option<StatusFifo>,
+    status_lines: &mut Vec<String>,
+    cards: Option<&SleepCards>,
+    log: &Log,
+    waveform: u32,
+    why: &str,
+    online: &mut Online,
+) {
     log.line(&format!("{why}: sleeping"));
+    // For the sleep screen, which shows it.
+    reader.app.battery = sys::battery_percent();
     let asleep_at = Instant::now();
     let battery_before = if log.dev() { sys::battery_percent() } else { None };
     log.dev_line(|| sys::vitals("sleep"));
@@ -1109,8 +1207,9 @@ fn sleep_cycle(
             if woke == Wake::None {
                 let w = wake_pending(keys, fifo, status_lines, powered_before);
                 // A press in the first two seconds is the slide that asked
-                // for sleep (its events can trail), as in the main loop.
-                if !(matches!(w, Wake::Switch { .. }) && asleep_at.elapsed() < Duration::from_secs(2)) {
+                // for sleep (its events can trail), as in the main loop;
+                // the cover opening is the user's at any time.
+                if !(matches!(w, Wake::Switch { cover: false, .. }) && asleep_at.elapsed() < Duration::from_secs(2)) {
                     woke = w;
                 }
             }
@@ -1177,8 +1276,16 @@ fn sleep_cycle(
         }
         sys::suspend_prepare(log);
         // The stock software waits 2 s here; less and the kernel's own
-        // wind-down (touch, USB) is still running when "mem" arrives.
-        let reason = wait_wake(keys, fifo, status_lines, powered_before, 2500, None);
+        // wind-down (touch, USB) is still running when "mem" arrives. The
+        // Glo HD also needs its e-ink power to settle after the last update
+        // (the sleep screen just drawn, the clock's minute): suspending
+        // before that is refused with EPERM, every time.
+        let settle = fb.until_settled();
+        if chatty && settle > Duration::from_millis(2500) {
+            log.line(&format!("waiting {:.1} s for the panel's power to settle", settle.as_secs_f64()));
+        }
+        let wait_ms = settle.as_millis().clamp(2500, 30_000) as i32; // suspend_settle_ms is capped at 30 s
+        let reason = wait_wake(keys, fifo, status_lines, powered_before, wait_ms, None);
         if reason != Wake::None {
             log.line(&format!("{reason:?} while preparing to sleep: staying awake"));
             sys::suspend_finish();
@@ -1254,10 +1361,12 @@ fn sleep_cycle(
                 // in the wait is the user's, however short the sleep was;
                 // treating it as noise made the switch look dead. A cable
                 // or a power change is always real. After the clock's alarm
-                // a press at once is that queued one, not the user's.
+                // a press at once is that queued one, not the user's. The
+                // cover opening is never synthetic, whenever it comes.
                 let genuine = match reason {
                     Wake::None => false,
-                    Wake::Switch { after_ms } => after_ms > 400 || (!alarm && slept_ms >= 5000),
+                    Wake::Switch { cover: true, .. } => true,
+                    Wake::Switch { after_ms, .. } => after_ms > 400 || (!alarm && slept_ms >= 5000),
                     Wake::Status | Wake::Power => true,
                 };
                 if genuine {
@@ -1625,6 +1734,10 @@ fn start_watchdog(cfg: &Config, log: &Log) {
     });
 }
 
+/// The kiosk reader: `--base DIR`, `probe` (panel and touch diagnostics),
+/// `message LINE...` (a launcher's note on the panel). Otherwise it opens
+/// the panel, touch and keys, the pack and the state, and runs the event
+/// loop: page turns and menus, sleep and the daily upkeep, USB.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut base = PathBuf::from(DEFAULT_BASE);
@@ -1723,7 +1836,7 @@ fn main() {
         Err(e) => fail(&mut fb, &log, &format!("BAD PACK: {e:?}"), 3),
     };
     let cards = if cfg.get("sleep_card", "1") == "1" {
-        SleepCards::open(&pack_dir, &base, &log).map(|(c, fonts)| {
+        SleepCards::open(&pack_dir, &base, w, h, &log).map(|(c, fonts)| {
             paths.extend(fonts);
             c
         })
@@ -1741,13 +1854,21 @@ fn main() {
             app = App::new(state.clone());
         }
     }
-    let mut layout = LayoutConfig::kobo_mini();
+    let model = sys::Model::detect(w, h);
+    log.line(&format!("model {model:?}"));
+    let _ = USB_PRODUCT.set(model.usb_product());
+    if let Some(f) = fb.as_mut() {
+        f.power_settle = Duration::from_millis(cfg.get_u32("suspend_settle_ms", model.suspend_settle_ms()).min(30_000) as u64);
+    }
+    // The layout made for the panel: the Glo HD's (the Mini's scaled to its
+    // 1072 px) on any panel that wide, else the Mini's.
+    let mut layout = if model == sys::Model::GloHd || w.min(h) >= 1000 { LayoutConfig::kobo_glohd() } else { LayoutConfig::kobo_mini() };
     layout.width = w as u32;
     layout.height = h as u32;
     app.cfg = layout;
-    // The Mini has no front light; Mode B is not rendered by this build. It
-    // has Wi-Fi and an RTC, so the clock and updates are on offer.
-    app.caps = Caps { frontlight: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false, gray_test: false };
+    // A front light (brightness only) on the Glo HD; Mode B is not rendered
+    // by this build. Both have Wi-Fi and an RTC: the clock and updates.
+    app.caps = Caps { frontlight: model.frontlight(), warmth: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false, gray_test: false };
     app.firmware = (midad_ota::VERSION, midad_ota::BUILD);
     let wifi_path = base.join("wifi.txt");
     app.wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();
@@ -1770,7 +1891,8 @@ fn main() {
         pages_bin,
         fonts: FontStore::new(4),
         loader: DiskLoader { dir: pack_dir, paths },
-        cache: GlyphCache::new(cfg.get_u32("cache_kib", 16384) as usize * 1024),
+        // Glyph bitmaps on the Glo HD are about 3.2 times the Mini's.
+        cache: GlyphCache::new(cfg.get_u32("cache_kib", if w.min(h) >= 1000 { 32768 } else { 16384 }) as usize * 1024),
         app,
         state_path,
         wifi_path,
@@ -1784,7 +1906,10 @@ fn main() {
         spare: None,
         fonts_for: None,
         fonts_tried: Vec::new(),
+        light: None,
+        light_failed: None,
     };
+    reader.apply_light(&log);
     let waveform = waveform_from(&cfg.get("waveform", "gc16"));
     let usb_script_path = cfg.get("usb_script", "/usr/local/Kobo/udev/usb");
     let idle_sleep = Duration::from_secs(cfg.get_u32("idle_sleep_min", 10) as u64 * 60);
@@ -2037,6 +2162,13 @@ fn main() {
                     } else {
                         power_pressed = Some(Instant::now());
                     }
+                } else if e.code == KEY_COVER {
+                    // The sleep cover: closed sleeps, as the stock reader does.
+                    log.line(&format!("sleep cover {}", if e.value != 0 { "closed" } else { "opened" }));
+                    if e.value != 0 && last_wake.elapsed() >= Duration::from_millis(1500) {
+                        sleep_now = true;
+                        last_power = Instant::now();
+                    }
                 } else {
                     log.line(&format!("key code={} value={}", e.code, e.value));
                 }
@@ -2137,6 +2269,7 @@ fn main() {
                 redraw = Some(redraw.unwrap_or(false) | full);
             }
         }
+        reader.apply_light(&log);
         if log.dev() {
             log.set_tz(reader.app.tz());  // a zone picked on the clock screen
         }
@@ -2226,6 +2359,8 @@ mod tests {
             spare: None,
             fonts_for: None,
             fonts_tried: Vec::new(),
+            light: None,
+            light_failed: None,
         })
     }
 
@@ -2270,7 +2405,9 @@ mod tests {
                     assert!(Rc::ptr_eq(&r.frame().unwrap(), &first), "the page is kept");
                 }
             }
-            assert!(slices >= 2, "{slices} slices");
+            // Fonts load a slice each the first time; later the frames
+            // alone can fit one slice on a fast machine.
+            assert!(slices >= if look == 0 { 2 } else { 1 }, "{slices} slices, look {look}");
             assert!(r.fonts.contains(1) && r.fonts.contains(2) && r.fonts.contains(3));
             assert_eq!(r.frames.len(), 3);
             for ev in [Event::Next, Event::Prev] {
