@@ -23,7 +23,7 @@
 #include "panel.h"
 
 #ifndef RAHL_UPDATE_SERVER
-#define RAHL_UPDATE_SERVER "https://midad-ota-production.up.railway.app"
+#define RAHL_UPDATE_SERVER "https://rahl-ota-production.up.railway.app"
 #endif
 
 namespace net {
