@@ -3,6 +3,10 @@
 Offline Quran reader firmware (Rust app, C drivers) whose only job is correct,
 crisp, fast rendering of the Madinah Mushaf. See `REQUIREMENTS.md`.
 
+**Install it yourself:** download a build from the
+[Releases page](https://github.com/waqasraz/rahl/releases) and follow
+[docs/flashing.md](docs/flashing.md) (Xteink X4 Pro / Classic, Kobo Mini / Glo HD).
+
 ## Layout
 
 ```
@@ -17,6 +21,7 @@ crates/rahl-net     HTTPS (pure-Rust TLS), SNTP and the update server's API for 
 firmware/            PlatformIO project: FreeInk SDK (submodule) + C++ glue around quran-x4
 server/              the update server (Rust, on Railway); see server/README.md
 .github/workflows    CI: tests and builds on every pull request; on main, signs and publishes the builds
+                     to the update server and makes a GitHub release (tools/release_notes.sh)
 deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
 deploy/x4            flash.py (backup / install / restore over USB), make_sd.py (card layout)
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
@@ -25,6 +30,7 @@ docs/pack-format.md  pack format reference
 docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
 docs/kobo.md         building, installing and restoring the Kobo kiosk
 docs/x4.md           building, installing (without bricking) and restoring on the Xteink X4 family
+docs/flashing.md     installing a release by cable, for people who do not build the firmware
 docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
 docs/ota.md          Wi-Fi, the clock and over-the-air updates: releases, keys, server, devices
 ```
