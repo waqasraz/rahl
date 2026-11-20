@@ -3,7 +3,7 @@ name = "rahl-ota-server"
 version = "0.1.0"
 edition = "2021"
 description = "Firmware-update (OTA) server for Raḥl devices: signed manifests and release files"
-license = "UNLICENSED"
+license = "MIT OR Apache-2.0"
 publish = false
 
 # Not part of the repository's root workspace: the server builds and deploys on

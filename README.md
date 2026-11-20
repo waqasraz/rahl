@@ -344,3 +344,18 @@ Fonts are KFGQPC property for personal, non-commercial use and are never
 modified (the V4 fonts' notice: not for sale, charitable use only, no
 printing or publishing without the Complex's permission). Personal use
 only; not for redistribution.
+
+## License
+
+Raḥl's code is licensed under either of [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option. You may use, change and sell
+it, including on devices you sell. It is provided as is, without warranty of
+any kind.
+
+The Quran fonts and data in the pack are not ours and keep their own terms.
+The KFGQPC fonts in particular are for personal, non-commercial use. See
+[THIRD_PARTY.md](THIRD_PARTY.md) before shipping them on a device you sell.
+
+Unless you say otherwise, any contribution you submit for inclusion is
+licensed as above, without additional terms.
+

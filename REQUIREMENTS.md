@@ -196,5 +196,6 @@ quran-reader/
 - Fonts: KFGQPC (King Fahd Glorious Quran Printing Complex) — personal, non-commercial use;
   do not modify font files.
 - Data: quran.com API v4 / Tarteel QUL; Tanzil for cross-verification only.
-- Drivers: keep CrossPoint's licence and attribution in `components/x4_hal/`.
-- Personal use only; not for redistribution.
+- Drivers: keep the FreeInk SDK's licence and attribution (`firmware/freeink-sdk`).
+- Raḥl's own code: MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). Fonts and data
+  keep their own terms; see `THIRD_PARTY.md`.
