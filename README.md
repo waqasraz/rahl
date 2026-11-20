@@ -347,15 +347,19 @@ only; not for redistribution.
 
 ## License
 
-Raḥl's code is licensed under either of [MIT](LICENSE-MIT) or
-[Apache-2.0](LICENSE-APACHE), at your option. You may use, change and sell
-it, including on devices you sell. It is provided as is, without warranty of
-any kind.
+Raḥl is free for non-commercial use under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md). You may install it on
+your own devices, share it, study it, change it, and use it at home, in a
+school, a masjid or a charity.
 
-The Quran fonts and data in the pack are not ours and keep their own terms.
-The KFGQPC fonts in particular are for personal, non-commercial use. See
-[THIRD_PARTY.md](THIRD_PARTY.md) before shipping them on a device you sell.
+**You may not sell it or use it commercially.** That includes selling
+devices with Raḥl installed, charging for installing it, and bundling it
+with a product. For commercial use, ask the copyright holder for a separate
+licence.
 
-Unless you say otherwise, any contribution you submit for inclusion is
-licensed as above, without additional terms.
+It is provided as is, without warranty of any kind; see the licence's
+"No Liability" section.
+
+The Quran fonts and data in the pack are not ours and keep their own terms;
+see [THIRD_PARTY.md](THIRD_PARTY.md).
 

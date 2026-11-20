@@ -1,10 +1,9 @@
 # Third-party code and content
 
-Raḥl's own code is licensed under MIT OR Apache-2.0 (see `LICENSE-MIT`,
-`LICENSE-APACHE`). That licence covers what this repository's authors
-wrote. It does **not** cover the third-party parts below, which keep their
-own terms. Anyone redistributing Raḥl, and especially anyone selling devices
-with it installed, has to follow those terms too.
+Raḥl's own code is licensed under the PolyForm Noncommercial License 1.0.0
+(`LICENSE.md`): free for non-commercial use, no selling. That licence covers
+what this repository's authors wrote. The third-party parts below keep their
+own terms, which anyone redistributing Raḥl has to follow too.
 
 ## Content in the Quran pack (not covered by Raḥl's licence)
 
@@ -19,9 +18,8 @@ material Raḥl does not own:
 | Amiri typeface (hadith cards) | Khaled Hosny, amirifont.org | SIL Open Font License 1.1 (shipped next to the cards) |
 | Surah header frame and ayah ring (`crates/quran-build/assets/ornaments.ttf`) | Traced from quran-ios images | Apache-2.0 (see `crates/quran-build/assets/NOTICE`) |
 
-If you sell devices with Raḥl, the firmware is yours to ship under MIT or
-Apache-2.0. Clear the fonts and data with their owners, or have buyers build
-or download the pack themselves for personal use.
+Raḥl's own licence already rules out commercial use, so the fonts' terms
+and Raḥl's agree.
 
 ## Code
 
