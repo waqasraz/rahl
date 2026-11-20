@@ -13,8 +13,8 @@ Some cables only charge; those won't work.
 
 | Your device | Download |
 |---|---|
-| Xteink X4 Pro (touch screen and front light) | `rahl-x4pro-<version>.bin`, `rahl-pack-x4-<version>.zip`, `flash.py` |
-| Xteink X4 Classic (buttons only) | `rahl-x4c-<version>.bin`, `rahl-pack-x4-<version>.zip`, `flash.py` |
+| Xteink X4 Pro (touch screen and front light) | `rahl-x4pro-<version>.bin`, `rahl-pack-x4-<version>.zip`, `flash.py` (and `make_sd.py` for card updates) |
+| Xteink X4 Classic (buttons only) | `rahl-x4c-<version>.bin`, `rahl-pack-x4-<version>.zip`, `flash.py` (and `make_sd.py` for card updates) |
 | Kobo Mini on firmware 3.19.5761 | `rahl-kobo-mini-3.19.5761-KoboRoot.tgz`, `rahl-pack-kobo-<version>.zip` |
 | Kobo Glo HD on firmware 4.38.23852 | `rahl-kobo-glohd-4.38.23852-KoboRoot.tgz`, `rahl-pack-kobo-<version>.zip` |
 | Any Kobo that already runs Raḥl | `rahl-kobo-update-KoboRoot.tgz` |
@@ -22,7 +22,7 @@ Some cables only charge; those won't work.
 Unzip the pack. It holds a single folder, `quran`, which is what goes on
 the device.
 
-To check a download, run `shasum -a 256 -c SHA256SUMS --ignore-missing` on
+To check a download, also download `SHA256SUMS` and run `shasum -a 256 -c SHA256SUMS --ignore-missing` on
 macOS or `sha256sum -c SHA256SUMS --ignore-missing` on Linux, in the folder
 where you saved the files.
 

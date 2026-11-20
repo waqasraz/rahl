@@ -164,7 +164,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: out/zips
-          key: quran-pack-${{ hashFiles('crates/quran-build/**', 'crates/quran-pack/**', 'Cargo.lock') }}-v1
+          key: quran-pack-${{ hashFiles('crates/quran-build/**', 'crates/quran-pack/**', 'crates/quran-core/**', 'Cargo.lock') }}-v1
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
         if: steps.built.outputs.cache-hit != 'true'
         with:
@@ -287,11 +287,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=v$RAHL_VERSION
-          # A re-run of the same commit finds its release already there.
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "$tag already released"
-            exit 0
+          # A re-run of the same commit finds its release already there. gh
+          # makes a draft, uploads, then publishes: a draft left by a run cut
+          # short is deleted and made again.
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [ "$draft" = false ]; then
+              echo "$tag already released"
+              exit 0
+            fi
+            gh release delete "$tag" --yes --cleanup-tag
           fi
+          # Latest only when no newer build was released first (merges can
+          # finish out of order).
+          newest=$(gh release view --json tagName --jq .tagName 2>/dev/null | sed -n 's/^v0\.2\.\([0-9][0-9]*\)$/\1/p')
+          latest=true
+          if [ -n "$newest" ] && [ "$newest" -gt "$RAHL_BUILD" ]; then latest=false; fi
           tools/release_notes.sh > notes.md
           gh release create "$tag" dist/* --target "$GITHUB_SHA" \
-            --title "Raḥl $RAHL_VERSION" --notes-file notes.md --latest
+            --title "Raḥl $RAHL_VERSION" --notes-file notes.md --latest="$latest"

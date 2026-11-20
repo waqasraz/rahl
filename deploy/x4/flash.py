@@ -331,8 +331,17 @@ def firmware_model(path):
     return found[0] if len(found) == 1 else None
 
 
-def do_install(dev, baud, env, backup, firmware=None):
+def installed_model(data):
+    """The env of a Raḥl build already in a flash dump (its USB product
+    name), or None: the stock S3 image serves both models, so a unit that
+    never ran Raḥl cannot be told apart."""
+    found = [env for tag, env in FW_MODEL.items() if tag in data]
+    return found[0] if len(found) == 1 else None
+
+
+def do_install(dev, baud, env, backup, firmware=None, force=False):
     port, chip = dev.port, dev.chip
+    os.makedirs(BACKUP_DIR, exist_ok=True)
     if firmware:
         if not os.path.exists(firmware):
             sys.exit("%s does not exist" % firmware)
@@ -348,10 +357,19 @@ def do_install(dev, baud, env, backup, firmware=None):
             sys.exit("the backup of this unit is damaged (%s); move it away or name a good one with --backup before installing"
                      % ", ".join(bad))
         backup, detected = do_backup(dev, baud)
+        with open(backup, "rb") as f:
+            installed = installed_model(f.read())
     else:
         with open(backup, "rb") as f:
-            detected, _ = model_from_image(f.read())
-    env = env or detected
+            data = f.read()
+        detected, _ = model_from_image(data)
+        installed = installed_model(data)
+    env = env or detected or installed
+    if env and installed and env != installed:
+        msg = "this unit runs the %s build of Raḥl, but %s was asked for" % (installed, env)
+        if not force:
+            sys.exit("REFUSING: " + msg + " (--force if the earlier install was the wrong one)")
+        print("WARNING:", msg)
     if not env:
         sys.exit("the model cannot be told from the flash: pass --env x4pro (touch + light) or --env x4c (buttons only)")
     if (env in ("x4pro", "x4c")) != (chip == "esp32s3"):
@@ -402,6 +420,7 @@ def do_restore(dev, baud, backup, full):
     if "rahl" in kinds:
         sys.exit("REFUSING: this backup already holds Rahl (app0: %s, app1: %s); restoring it would not bring stock "
                  "back. Name a pre-install dump with --backup." % (kinds[0], kinds[1]))
+    os.makedirs(BACKUP_DIR, exist_ok=True)
     print("restoring from", backup)
     # `keep` so esptool writes the dump byte for byte: with explicit
     # flash-mode/size options it would rewrite the bootloader header at 0x0.
@@ -469,7 +488,7 @@ def main():
     if a.cmd == "backup":
         do_backup(dev, a.baud, a.backup)
     elif a.cmd == "install":
-        do_install(dev, a.baud, a.env, backup, a.firmware)
+        do_install(dev, a.baud, a.env, backup, a.firmware, a.force)
     elif a.cmd == "restore":
         do_restore(dev, a.baud, backup, a.full)
 
