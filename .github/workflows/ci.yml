@@ -2,6 +2,10 @@
 # the same, and when every job has passed, the builds are signed and
 # published to the update server, where the readers find them.
 #
+# Then a GitHub release v0.2.<build> is made from the same builds, for
+# people who install by cable (docs/flashing.md); its notes list the pull
+# requests and commits since the previous release (tools/release_notes.sh).
+#
 # Release identity: build = the commit count of main (every merge is
 # newer than the last), version = 0.2.<build>. The X4 firmware and the Kobo
 # binary are compiled with it (RAHL_BUILD etc., read by crates/rahl-ota).
@@ -75,10 +79,17 @@ jobs:
         run: |
           cargo build --profile kiosk --target armv7-unknown-linux-musleabihf -p quran-kobo
           python3 deploy/kobo/build_koboroot.py --out out/kobo
+          # First-install packages carry the firmware's own rcS: one per model.
+          python3 deploy/kobo/build_koboroot.py --rcs deploy/kobo/rcS.4.38.23852 --out out/kobo/glohd
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kobo
-          path: out/kobo/update-KoboRoot.tgz
+          path: |
+            out/kobo/update-KoboRoot.tgz
+            out/kobo/KoboRoot.tgz
+            out/kobo/restore-KoboRoot.tgz
+            out/kobo/glohd/KoboRoot.tgz
+            out/kobo/glohd/restore-KoboRoot.tgz
           if-no-files-found: error
 
   firmware:
@@ -177,3 +188,54 @@ jobs:
           OTA_RELEASE_TOKEN: ${{ secrets.OTA_RELEASE_TOKEN }}
           OTA_SERVER: ${{ vars.OTA_SERVER }}
         run: tools/publish_release.sh release
+
+  release:
+    name: GitHub release
+    needs: [test, firmware]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The only job that writes: it creates the tag and the release.
+    permissions:
+      contents: write
+    concurrency:
+      group: github-release
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build identity
+        run: tools/ci_identity.sh >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+      - name: Assemble the files
+        run: |
+          v=$RAHL_VERSION
+          mkdir dist
+          cp artifacts/firmware/x4pro/firmware.bin "dist/rahl-x4pro-$v.bin"
+          cp artifacts/firmware/x4c/firmware.bin "dist/rahl-x4c-$v.bin"
+          cp deploy/x4/flash.py deploy/x4/make_sd.py deploy/kobo/rahl.cfg dist/
+          # upload-artifact keeps the paths below the common root (out/kobo).
+          cp artifacts/kobo/update-KoboRoot.tgz dist/rahl-kobo-update-KoboRoot.tgz
+          cp artifacts/kobo/KoboRoot.tgz dist/rahl-kobo-mini-3.19.5761-KoboRoot.tgz
+          cp artifacts/kobo/restore-KoboRoot.tgz dist/rahl-kobo-mini-restore-KoboRoot.tgz
+          cp artifacts/kobo/glohd/KoboRoot.tgz dist/rahl-kobo-glohd-4.38.23852-KoboRoot.tgz
+          cp artifacts/kobo/glohd/restore-KoboRoot.tgz dist/rahl-kobo-glohd-restore-KoboRoot.tgz
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          ls -l dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=v$RAHL_VERSION
+          # A re-run of the same commit finds its release already there.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "$tag already released"
+            exit 0
+          fi
+          tools/release_notes.sh > notes.md
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" \
+            --title "Raḥl $RAHL_VERSION" --notes-file notes.md --latest

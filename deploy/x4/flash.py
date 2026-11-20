@@ -10,19 +10,25 @@ writing the backed-up otadata and app slots back.
     python deploy/x4/flash.py info                   chip, security, model
     python deploy/x4/flash.py backup                 full 16 MB dump, read twice and compared
     python deploy/x4/flash.py install [--env x4pro]  backup (if none) + write the free slot + otadata
+    python flash.py install --firmware rahl-x4pro-0.2.N.bin
+                                                     the same with a firmware file from a GitHub release
     python deploy/x4/flash.py restore                otadata + app slots from the backup (stock boots again)
     python deploy/x4/flash.py restore --full         the whole backup
     python deploy/x4/flash.py monitor                serial console
 
-Options: --port COMn (auto by default), --backup FILE, --baud N.
+Options: --port COMn (auto by default), --backup FILE, --baud N,
+--firmware FILE (install that image instead of PlatformIO's build).
+
+Backups go to out/x4/ inside the repository, or to rahl-backups/ next to
+this script when it was downloaded on its own (from a release).
 
 Each backup is tied to the unit it came from: `flash-*.json` next to it
 records the chip and MAC, and `install`/`restore` only pick up a backup
 whose MAC matches the connected device (an explicit --backup from another
 unit needs --force).
 
-Needs esptool 5 on PATH (`uv tool install esptool`), and PlatformIO for
-`install` (`pio run -e <env>` must have produced firmware.bin).
+Needs esptool 5 on PATH (`uv tool install esptool` or `pip install esptool`),
+and for `install` without --firmware PlatformIO's build (`pio run -e <env>`).
 """
 import argparse
 import glob
@@ -36,7 +42,14 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
-BACKUP_DIR = os.path.join(REPO, "out", "x4")
+# In a checkout, next to the other build outputs; a flash.py downloaded on
+# its own keeps its backups beside itself.
+if os.path.exists(os.path.join(REPO, "Cargo.toml")) and os.path.isdir(os.path.join(REPO, "firmware")):
+    BACKUP_DIR = os.path.join(REPO, "out", "x4")
+else:
+    BACKUP_DIR = os.path.join(HERE, "rahl-backups")
+# The USB product name each S3 build carries (firmware/platformio.ini).
+FW_MODEL = {b"Rahl_X4_Pro": "x4pro", b"Rahl_X4_Classic": "x4c"}
 FLASH_SIZE = 16 * 1024 * 1024
 OTADATA_OFF, OTADATA_LEN = 0xE000, 0x2000
 # App slots per chip: (offset, size) of app0 and app1 (stock S3 table;
@@ -307,8 +320,26 @@ def do_backup(dev, baud, out=None):
     return out, env
 
 
-def do_install(dev, baud, env, backup):
+def firmware_model(path):
+    """The env a firmware image was built for, from its USB product name
+    (None when it carries neither, e.g. the ESP32-C3 build)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:1] != b"\xe9":
+        sys.exit("%s is not an ESP32 app image (no 0xE9 magic byte)" % path)
+    found = [env for tag, env in FW_MODEL.items() if tag in data]
+    return found[0] if len(found) == 1 else None
+
+
+def do_install(dev, baud, env, backup, firmware=None):
     port, chip = dev.port, dev.chip
+    if firmware:
+        if not os.path.exists(firmware):
+            sys.exit("%s does not exist" % firmware)
+        built_for = firmware_model(firmware)
+        if env and built_for and env != built_for:
+            sys.exit("REFUSING: %s was built for %s, not %s" % (firmware, built_for, env))
+        env = env or built_for
     if not backup:
         # A corrupt backup is not the same as none: a fresh dump taken now
         # could already hold Rahl, and the pre-install state would be gone.
@@ -325,9 +356,9 @@ def do_install(dev, baud, env, backup):
         sys.exit("the model cannot be told from the flash: pass --env x4pro (touch + light) or --env x4c (buttons only)")
     if (env in ("x4pro", "x4c")) != (chip == "esp32s3"):
         sys.exit("env %s does not match chip %s" % (env, chip))
-    fw = os.path.join(REPO, "firmware", ".pio", "build", env, "firmware.bin")
+    fw = firmware or os.path.join(REPO, "firmware", ".pio", "build", env, "firmware.bin")
     if not os.path.exists(fw):
-        sys.exit("%s missing: run `pio run -e %s` in firmware/ first" % (fw, env))
+        sys.exit("%s missing: run `pio run -e %s` in firmware/ first, or pass --firmware FILE" % (fw, env))
     with open(backup, "rb") as f:
         data = f.read()
     # Keep the stock firmware where it is: install into the other slot and
@@ -348,7 +379,7 @@ def do_install(dev, baud, env, backup):
     off, length = SLOTS[chip][slot]
     size = os.path.getsize(fw)
     if size > length:
-        sys.exit("firmware.bin is %d bytes, larger than app%d (%d)" % (size, slot, length))
+        sys.exit("%s is %d bytes, larger than app%d (%d)" % (os.path.basename(fw), size, slot, length))
     otadata = os.path.join(BACKUP_DIR, "otadata-app%d.bin" % slot)
     with open(otadata, "wb") as f:
         f.write(otadata_image(slot))
@@ -397,7 +428,8 @@ def main():
     ap.add_argument("cmd", choices=["info", "backup", "install", "restore", "monitor"])
     ap.add_argument("--port")
     ap.add_argument("--env", choices=["x4pro", "x4c", "x4"])
-    ap.add_argument("--backup", help="backup file to use (default: newest in out/x4)")
+    ap.add_argument("--backup", help="backup file to use (default: the newest of this unit in %s)" % BACKUP_DIR)
+    ap.add_argument("--firmware", help="install: this firmware image (e.g. from a GitHub release) instead of the PlatformIO build")
     ap.add_argument("--baud", type=int, default=921600)
     ap.add_argument("--full", action="store_true", help="restore: write the entire backup")
     ap.add_argument("--force", action="store_true",
@@ -437,7 +469,7 @@ def main():
     if a.cmd == "backup":
         do_backup(dev, a.baud, a.backup)
     elif a.cmd == "install":
-        do_install(dev, a.baud, a.env, backup)
+        do_install(dev, a.baud, a.env, backup, a.firmware)
     elif a.cmd == "restore":
         do_restore(dev, a.baud, backup, a.full)
 
