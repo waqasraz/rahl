@@ -148,6 +148,60 @@ jobs:
           path: out/fw
           if-no-files-found: error
 
+  # The whole Quran pack (all 604 pages, fonts, sleep cards) for the release,
+  # zipped per device so a card needs no build. The page data and fonts
+  # (~500 MB from quran.com, QUL, the hadith mirror) are cached; the pack
+  # itself is cached by the sources that make it.
+  pack:
+    name: Quran pack
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: built
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: out/zips
+          key: quran-pack-${{ hashFiles('crates/quran-build/**', 'crates/quran-pack/**', 'Cargo.lock') }}-v1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.built.outputs.cache-hit != 'true'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          path: data
+          key: quran-data-all-v1
+      - name: Build the pack
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          # fetch is idempotent: a second pass picks up what a flaky download missed.
+          cargo run --release -p quran-build -- fetch --pages all || cargo run --release -p quran-build -- fetch --pages all
+          cargo run --release -p quran-build -- build --pages all --out out/pack_all
+          cargo run --release -p quran-build -- hadith --out out/pack_all
+          cargo run --release -p quran-build -- hadith --out out/pack_all --width 480 --height 800
+          cargo run --release -p quran-build -- hadith --out out/pack_all --width 1072 --height 1448
+      - name: Zip per device
+        if: steps.built.outputs.cache-hit != 'true'
+        run: |
+          # Each zip holds a quran/ folder: the card root on the X4,
+          # .adds/rahl/ on a Kobo. Each device gets only its sleep cards.
+          mkdir -p out/zips stage
+          cp -r out/pack_all stage/quran
+          (cd stage && zip -qrX ../out/zips/rahl-pack-x4.zip quran -x quran/hadith.bin quran/hadith_1072x1448.bin)
+          (cd stage && zip -qrX ../out/zips/rahl-pack-kobo.zip quran -x quran/hadith_480x800.bin)
+          ls -l out/zips
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pack
+          path: out/zips
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
     name: Publish to the update server
     needs: [test, firmware]
@@ -191,7 +245,7 @@ jobs:
 
   release:
     name: GitHub release
-    needs: [test, firmware]
+    needs: [test, firmware, pack]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -218,6 +272,8 @@ jobs:
           cp artifacts/firmware/x4pro/firmware.bin "dist/rahl-x4pro-$v.bin"
           cp artifacts/firmware/x4c/firmware.bin "dist/rahl-x4c-$v.bin"
           cp deploy/x4/flash.py deploy/x4/make_sd.py deploy/kobo/rahl.cfg dist/
+          cp artifacts/pack/rahl-pack-x4.zip "dist/rahl-pack-x4-$v.zip"
+          cp artifacts/pack/rahl-pack-kobo.zip "dist/rahl-pack-kobo-$v.zip"
           # upload-artifact keeps the paths below the common root (out/kobo).
           cp artifacts/kobo/update-KoboRoot.tgz dist/rahl-kobo-update-KoboRoot.tgz
           cp artifacts/kobo/KoboRoot.tgz dist/rahl-kobo-mini-3.19.5761-KoboRoot.tgz

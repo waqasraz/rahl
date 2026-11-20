@@ -7,51 +7,42 @@ installs a release by cable. A device that already runs Raḥl doesn't need
 it: Menu → Wi-Fi & updates → Check for updates installs new builds over the
 air (see [ota.md](ota.md)).
 
-You need three things:
-
-1. **The device firmware.** Download it from the release (table below).
-2. **The Quran pack.** These are the page fonts and data, about 145 MB. You
-   build it once on your computer (see [The Quran pack](#the-quran-pack)).
-   Releases don't include it because the KFGQPC fonts are licensed for
-   personal use only and can't be redistributed.
-3. **A USB data cable.** Some cables only charge; those won't work.
+You need two downloads from the same release, the **firmware** and the
+**Quran pack** (the pages, fonts and sleep cards), and a USB data cable.
+Some cables only charge; those won't work.
 
 | Your device | Download |
 |---|---|
-| Xteink X4 Pro (touch screen and front light) | `rahl-x4pro-<version>.bin`, `flash.py`, `make_sd.py` |
-| Xteink X4 Classic (buttons only) | `rahl-x4c-<version>.bin`, `flash.py`, `make_sd.py` |
-| Kobo Mini on firmware 3.19.5761 | `rahl-kobo-mini-3.19.5761-KoboRoot.tgz`, `rahl.cfg` |
-| Kobo Glo HD on firmware 4.38.23852 | `rahl-kobo-glohd-4.38.23852-KoboRoot.tgz`, `rahl.cfg` |
+| Xteink X4 Pro (touch screen and front light) | `rahl-x4pro-<version>.bin`, `rahl-pack-x4-<version>.zip`, `flash.py` |
+| Xteink X4 Classic (buttons only) | `rahl-x4c-<version>.bin`, `rahl-pack-x4-<version>.zip`, `flash.py` |
+| Kobo Mini on firmware 3.19.5761 | `rahl-kobo-mini-3.19.5761-KoboRoot.tgz`, `rahl-pack-kobo-<version>.zip` |
+| Kobo Glo HD on firmware 4.38.23852 | `rahl-kobo-glohd-4.38.23852-KoboRoot.tgz`, `rahl-pack-kobo-<version>.zip` |
 | Any Kobo that already runs Raḥl | `rahl-kobo-update-KoboRoot.tgz` |
+
+Unzip the pack. It holds a single folder, `quran`, which is what goes on
+the device.
 
 To check a download, run `shasum -a 256 -c SHA256SUMS --ignore-missing` on
 macOS or `sha256sum -c SHA256SUMS --ignore-missing` on Linux, in the folder
 where you saved the files.
 
-## The Quran pack
+## Building the Quran pack yourself (optional)
 
-This needs [Rust](https://rustup.rs) and an internet connection. It
-downloads about 400 MB of page data and fonts from quran.com and QUL, and
-caches them under `data/`.
+The release zips are built by CI from the sources below. You only need to
+build the pack yourself if you change how it's built. This takes
+[Rust](https://rustup.rs) and about 500 MB of downloads from quran.com,
+QUL and the hadith mirror, which get cached under `data/`:
 
 ```sh
-git clone https://github.com/waqasraz/rahl && cd rahl
+git clone https://github.com/waqasraz/rahl && cd rahl && git checkout v<version>
 cargo run --release -p quran-build -- fetch --pages all
 cargo run --release -p quran-build -- build --pages all --out out/pack_all
-cargo run --release -p quran-build -- verify --pack out/pack_all   # optional: renders previews, fails on missing glyphs
-```
-
-Then add the hadith cards shown on the sleep screen. These are optional, and
-each device uses a different size:
-
-```sh
-cargo run --release -p quran-build -- hadith --out out/pack_all --width 480 --height 800     # Xteink X4
+cargo run --release -p quran-build -- hadith --out out/pack_all --width 480 --height 800     # X4 sleep cards
 cargo run --release -p quran-build -- hadith --out out/pack_all                              # Kobo Mini (600x800)
 cargo run --release -p quran-build -- hadith --out out/pack_all --width 1072 --height 1448   # Kobo Glo HD
 ```
 
-You end up with the pack in `out/pack_all/`. Build it from the same release
-tag as your firmware (`git checkout v<version>`), so the pack format matches.
+`out/pack_all/` then takes the place of the `quran` folder below.
 
 ## Xteink X4 Pro / X4 Classic
 
@@ -76,7 +67,7 @@ write to a locked unit. Units bought from xteink.com are unlocked.
 - On Windows, the USB serial driver installs itself. Use `py` instead of
   `python` and pass `--port COM3` (the number is shown in Device Manager).
 
-Put `flash.py` and the firmware `.bin` in one folder. The backup will be
+Put `flash.py` and the firmware `.bin` in one folder (Downloads is fine). The backup will be
 saved next to them, in `rahl-backups/`. **Keep that folder.** It's the
 only way back to the stock firmware.
 
@@ -84,16 +75,16 @@ only way back to the stock firmware.
 
 The card mounts through the device itself, so you don't need a card
 reader. With the stock firmware, turn on its USB drive mode and plug the
-device in. The card shows up as a drive (on a Mac, often `/Volumes/NO
-NAME`).
+device in. The card shows up as a drive (on a Mac, often "NO NAME").
 
-```sh
-python make_sd.py "/Volumes/NO NAME" --pack path/to/rahl/out/pack_all     # macOS
-python make_sd.py E: --pack path\to\rahl\out\pack_all                       # Windows
-```
+Copy the unzipped `quran` folder to the top level of the card, so the
+card has `quran/pack.idx`. Then eject the drive properly before you
+unplug the device. The reader creates its own `rahl/` folder (settings,
+bookmarks, log) on first boot.
 
-This copies the pack to `quran/` and writes a default `rahl/rahl.cfg`.
-Eject the drive properly before you unplug the device.
+To update an existing card, `make_sd.py` copies only the files that
+changed and removes ones the new pack no longer has:
+`python make_sd.py "/Volumes/NO NAME" --pack path/to/quran`.
 
 ### 2. Flash
 
@@ -156,10 +147,11 @@ Look up your firmware version first: Settings → Device information.
 
 With the Kobo plugged in and mounted as a drive (`KOBOeReader`):
 
-1. Copy everything in `out/pack_all/` to `.adds/rahl/quran/`. On a Mac,
-   `.adds` is hidden in Finder: press Cmd+Shift+. to show it, or use
-   `cp -R`.
-2. Copy `rahl.cfg` to `.adds/rahl/rahl.cfg`.
+1. Copy the unzipped `quran` folder into `.adds/rahl/`, so the device has
+   `.adds/rahl/quran/pack.idx`. Create `.adds/rahl/` if it doesn't exist.
+   On a Mac, `.adds` is hidden in Finder: press Cmd+Shift+. to show it.
+2. Optional: copy `rahl.cfg` (from the release) to `.adds/rahl/rahl.cfg`.
+   Every setting in it is commented out, which means the defaults apply.
 3. Copy the package to `.kobo/` and rename it to exactly `KoboRoot.tgz`.
 4. Eject and unplug. The Kobo installs the package, reboots, and comes up
    in Raḥl. The first screen can take a moment while fonts load.

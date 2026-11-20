@@ -24,6 +24,8 @@ Raḥl $RAHL_VERSION (build $RAHL_BUILD, commit \`$RAHL_COMMIT\`). Devices that 
 
 | File | For |
 |---|---|
+| \`rahl-pack-x4-$RAHL_VERSION.zip\` | the Quran (pages, fonts, sleep cards) for the X4's card |
+| \`rahl-pack-kobo-$RAHL_VERSION.zip\` | the Quran for a Kobo |
 | \`rahl-x4pro-$RAHL_VERSION.bin\` | Xteink X4 Pro (touch + front light) |
 | \`rahl-x4c-$RAHL_VERSION.bin\` | Xteink X4 Classic (buttons only) |
 | \`flash.py\`, \`make_sd.py\` | X4 installer (backs up the whole flash first, keeps the stock firmware) and card setup |
@@ -33,8 +35,6 @@ Raḥl $RAHL_VERSION (build $RAHL_BUILD, commit \`$RAHL_COMMIT\`). Devices that 
 | \`rahl-kobo-*-restore-KoboRoot.tgz\` | Kobo: back to the stock reader |
 | \`rahl.cfg\` | settings file (every key commented) |
 | \`SHA256SUMS\` | checksums of the files above |
-
-The Quran pack (fonts and page data) is not attached: the KFGQPC fonts are for personal use and may not be redistributed. The guide shows how to build it.
 
 EOF
 
