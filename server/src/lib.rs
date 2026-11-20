@@ -8,6 +8,7 @@
 pub mod checkins;
 pub mod clock;
 pub mod config;
+mod flash;
 pub mod geo;
 pub mod manifest;
 mod page;

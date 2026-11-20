@@ -43,7 +43,7 @@ pub fn render(releases: &[Manifest], checkins: &[Checkin], generated: &str) -> S
     html.push_str(HEAD);
     let _ = writeln!(
         html,
-        "<h1>Raḥl OTA</h1>\n<p class=\"meta\">Updated {} UTC · <a href=\"/v1/releases\">releases as JSON</a></p>",
+        "<h1>Raḥl OTA</h1>\n<p class=\"meta\">Updated {} UTC · <a href=\"/v1/releases\">releases as JSON</a> · <a href=\"/flash\">install on an X4</a></p>",
         escape(&readable(generated))
     );
 

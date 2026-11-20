@@ -5,7 +5,9 @@
 #   tools/publish_release.sh DIR
 #
 # DIR holds the build outputs: x4pro/firmware.bin, x4c/firmware.bin,
-# kobo/KoboRoot.tgz. Environment:
+# kobo/KoboRoot.tgz, and optionally pack/rahl-pack-x4.zip (the Quran pack the
+# web installer at /flash copies to the card; published as device pack-x4
+# only when it differs from the one already there). Environment:
 #   RAHL_BUILD, RAHL_VERSION, RAHL_COMMIT   the build identity the binaries were compiled with
 #   OTA_SIGNING_KEY    Ed25519 seed (64 hex digits) the devices' release key comes from
 #   OTA_RELEASE_TOKEN  the server's RELEASE_TOKEN
@@ -69,4 +71,14 @@ echo "publishing build $RAHL_BUILD ($RAHL_VERSION, $RAHL_COMMIT) to $server ($ch
 publish x4pro "$dir/x4pro/firmware.bin" firmware.bin
 publish x4c "$dir/x4c/firmware.bin" firmware.bin
 publish kobo "$dir/kobo/KoboRoot.tgz" KoboRoot.tgz
+pack="$dir/pack/rahl-pack-x4.zip"
+if [ -f "$pack" ]; then
+	current=$(curl -sS --retry 3 "$server/v1/manifest/pack-x4/$channel" | sed -n 's/^sha256=//p')
+	new=$(sha256sum "$pack" 2>/dev/null || shasum -a 256 "$pack")
+	if [ "${new%% *}" = "$current" ]; then
+		echo "pack-x4 unchanged; not republished"
+	else
+		publish pack-x4 "$pack" rahl-pack-x4.zip
+	fi
+fi
 echo "done: $(curl -sS "$server/v1/releases")"

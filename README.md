@@ -3,9 +3,10 @@
 Offline Quran reader firmware (Rust app, C drivers) whose only job is correct,
 crisp, fast rendering of the Madinah Mushaf. See `REQUIREMENTS.md`.
 
-**Install it yourself:** download a build from the
-[Releases page](https://github.com/waqasraz/rahl/releases) and follow
-[docs/flashing.md](docs/flashing.md) (Xteink X4 Pro / Classic, Kobo Mini / Glo HD).
+**Install it yourself:** on an Xteink X4 Pro / Classic, open the
+[web installer](https://rahl-ota-production.up.railway.app/flash) in Chrome or Edge.
+Or download a build from the [Releases page](https://github.com/waqasraz/rahl/releases)
+and follow [docs/flashing.md](docs/flashing.md) (X4, Kobo Mini / Glo HD).
 
 ## Layout
 

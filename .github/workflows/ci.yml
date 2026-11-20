@@ -74,7 +74,10 @@ jobs:
         run: cargo check -p quran-core --no-default-features --target thumbv7em-none-eabi
       - name: Update server tests
         working-directory: server
-        run: cargo test --locked
+        run: |
+          cargo test --locked
+          # The web installer's slot and selector logic (src/flash/core.js).
+          node --test tests/flash_core.mjs
       - name: Kobo build
         run: |
           cargo build --profile kiosk --target armv7-unknown-linux-musleabihf -p quran-kobo
@@ -204,7 +207,7 @@ jobs:
 
   publish:
     name: Publish to the update server
-    needs: [test, firmware]
+    needs: [test, firmware, pack]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -235,6 +238,9 @@ jobs:
           cp -r artifacts/firmware/x4pro artifacts/firmware/x4c release/
           # The update carries no rcS, so the Mini and the Glo HD share it.
           cp artifacts/kobo/update-KoboRoot.tgz release/kobo/KoboRoot.tgz
+          # The X4 pack, for the web installer (/flash) on the server.
+          mkdir -p release/pack
+          cp artifacts/pack/rahl-pack-x4.zip release/pack/
           ls -lR release
       - name: Sign and publish
         env:

@@ -7,6 +7,14 @@ installs a release by cable. A device that already runs Raḥl doesn't need
 it: Menu → Wi-Fi & updates → Check for updates installs new builds over the
 air (see [ota.md](ota.md)).
 
+**The easiest way (X4 Pro / X4 Classic):** open
+[the web installer](https://rahl-ota-production.up.railway.app/flash) in
+Chrome or Edge on a computer, plug the X4 in, and follow its four steps:
+connect, back up, install, copy the Quran to the card. It downloads
+everything itself and keeps the same safety rules as `flash.py` below
+(full backup first, stock firmware kept, restore button). The rest of this
+guide is the manual way, and the only way for a Kobo.
+
 You need two downloads from the same release, the **firmware** and the
 **Quran pack** (the pages, fonts and sleep cards), and a USB data cable.
 Some cables only charge; those won't work.

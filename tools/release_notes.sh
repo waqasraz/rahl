@@ -20,7 +20,7 @@ guide="https://github.com/$repo/blob/v$RAHL_VERSION/docs/flashing.md"
 cat <<EOF
 Raḥl $RAHL_VERSION (build $RAHL_BUILD, commit \`$RAHL_COMMIT\`). Devices that already run Raḥl get this build over Wi-Fi (Menu → Wi-Fi & updates → Check for updates); the files below are for installing by cable.
 
-**How to install: [docs/flashing.md]($guide)**
+**Xteink X4: install from the browser with the [web installer](https://rahl-ota-production.up.railway.app/flash)** (Chrome or Edge). Everything else: [docs/flashing.md]($guide)
 
 | File | For |
 |---|---|

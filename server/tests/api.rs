@@ -1043,3 +1043,29 @@ async fn the_status_page_escapes_everything() {
     assert!(html.contains("198.51.100.x") && !html.contains("198.51.100.23"));
     assert!(html.contains("0.2.9"));
 }
+
+#[tokio::test]
+async fn the_web_installer_is_served() {
+    let s = Server::new();
+    let page = s.get("/flash").await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert_eq!(page.header("content-type"), "text/html; charset=utf-8");
+    let csp = page.header("content-security-policy");
+    assert!(csp.starts_with("default-src 'none'"));
+    assert!(csp.contains("script-src 'self'") && csp.contains("connect-src 'self'"));
+    // Every script and stylesheet the page names is served from /flash/.
+    let html = page.text().to_string();
+    for name in ["app.js", "core.js", "style.css", "esptool.js", "spark-md5.js", "fflate.js", "NOTICE"] {
+        let reply = s.get(&format!("/flash/{name}")).await;
+        assert_eq!(reply.status, StatusCode::OK, "{name}");
+        assert_eq!(reply.header("x-content-type-options"), "nosniff");
+        assert!(!reply.body.is_empty(), "{name}");
+    }
+    for src in html.split("src=\"").skip(1).chain(html.split("href=\"/flash/").skip(1)) {
+        let path = src.split('"').next().unwrap();
+        let path = if path.starts_with('/') { path.to_string() } else { format!("/flash/{path}") };
+        assert_eq!(s.get(&path).await.status, StatusCode::OK, "{path}");
+    }
+    assert_eq!(s.get("/flash/nope.js").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(s.get("/flash/..%2Fmain.rs").await.status, StatusCode::NOT_FOUND);
+}
