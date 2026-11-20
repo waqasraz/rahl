@@ -91,7 +91,8 @@ function refresh() {
   const connected = !!S.loader;
   const ok = connected && S.locked.length === 0;
   const free = !S.busy;
-  $("connect").disabled = !free || connected || !navigator.serial;
+  const agreed = $("agree").checked;
+  $("connect").disabled = !free || connected || !navigator.serial || !agreed;
   $("connect").hidden = connected;
   $("disconnect").hidden = !connected;
   $("disconnect").disabled = !free;
@@ -106,7 +107,7 @@ function refresh() {
   const m = model && S.manifests[model.value];
   $("install").textContent = m ? `Install Raḥl ${m.version}` : "Install";
   $("restore").disabled = !(free && ok);
-  $("card").disabled = !free || !window.showDirectoryPicker;
+  $("card").disabled = !free || !window.showDirectoryPicker || !agreed;
 }
 
 // ---- backups kept in this browser (IndexedDB), as flash.py keeps out/x4/ ----
@@ -511,6 +512,7 @@ async function card() {
 
 function init() {
   if (!navigator.serial || !window.showDirectoryPicker) $("unsupported").hidden = false;
+  $("agree").onchange = refresh;
   $("connect").onclick = () => run("connect-status", connect);
   $("disconnect").onclick = () => run("connect-status", async () => { await disconnect(); status("connect-status", "Disconnected."); });
   $("backup").onclick = () => run("backup-status", backup);

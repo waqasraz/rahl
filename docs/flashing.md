@@ -7,6 +7,16 @@ installs a release by cable. A device that already runs Raḥl doesn't need
 it: Menu → Wi-Fi & updates → Check for updates installs new builds over the
 air (see [ota.md](ota.md)).
 
+> **Install at your own risk.** Raḥl is an independent, unofficial project.
+> It isn't made, endorsed or supported by Xteink or Kobo, and installing it
+> may affect your warranty. The tools are careful: they back up the whole
+> device first, never erase it, keep the stock firmware, and don't touch the
+> bootloader. Things can still go wrong, though: a cable that drops out, the
+> battery dying mid-write, or a unit unlike the ones they were tested on.
+> Keep the battery charged and keep your backup. The software is provided as
+> is, without warranty of any kind, and you're responsible for what you
+> install on your device.
+
 **The easiest way (X4 Pro / X4 Classic):** open
 [the web installer](https://rahl-ota-production.up.railway.app/flash) in
 Chrome or Edge on a computer, plug the X4 in, and follow its four steps:

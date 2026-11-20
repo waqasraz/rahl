@@ -24,6 +24,11 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 .meta, .small { color: var(--muted); font-size: .9rem; }
 .notice { padding: .8rem 1rem; border-radius: 10px; margin: 1rem 0; }
 .warn { background: var(--warn-bg); color: var(--warn-fg); }
+.risk { border: 1px solid var(--warn-fg); background: var(--warn-bg); color: var(--fg); }
+.risk h2 { color: var(--warn-fg); margin-bottom: .3rem; }
+.risk p { font-size: .95rem; }
+.agree { display: flex; gap: .5rem; align-items: center; font-weight: 600; margin-top: .7rem; cursor: pointer; }
+.agree input { width: 1.1rem; height: 1.1rem; }
 
 .steps { list-style: none; padding: 0; margin: 1.5rem 0; display: grid; gap: 1rem; }
 .step { border: 1px solid var(--line); border-radius: 14px; padding: 1.1rem 1.2rem; background: var(--bg); }
