@@ -1,4 +1,4 @@
-Required Notice: Copyright (c) 2026 Waqas Razzaq (https://github.com/waqasraz/rahl)
+Required Notice: Copyright (c) 2026 The Raḥl authors (https://github.com/waqasraz/rahl)
 
 # PolyForm Noncommercial License 1.0.0
 
