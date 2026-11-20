@@ -40,6 +40,7 @@ function status(id, text, kind = "") {
 /** A status line that changes often (progress): shown, not logged. */
 function note(id, text, kind = "") {
   const el = $(id);
+  el.setAttribute("role", kind === "err" ? "alert" : "status");
   el.textContent = text;
   el.className = "status" + (kind ? " " + kind : "");
 }
@@ -231,29 +232,47 @@ async function loadManifests() {
 // ---- 1. connect ----
 
 async function connect() {
+  // Nothing from an earlier device may survive into this one.
+  S.mac = null;
+  S.backup = null;
+  S.locked = [];
+  showBackup();
   status("connect-status", "Choose the X4 in the list (it may be called “USB JTAG/serial debug unit”)…");
   const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: ESPRESSIF_VID }] });
   status("connect-status", "Connecting…");
   const transport = new Transport(port, false);
   const loader = new ESPLoader({ transport, baudrate: BAUD, romBaudrate: 115200, terminal, debugLogging: false });
+  // The loader is published in S only once every check below has run, so a
+  // failure halfway leaves no device that flash actions could write to.
+  let checked;
   try {
-    await loader.main("default_reset");
+    checked = await inspect(loader);
   } catch (e) {
     await transport.disconnect().catch(() => {});
     throw e;
   }
-  S.port = port;
-  S.transport = transport;
-  S.loader = loader;
+  Object.assign(S, { port, transport, loader, ...checked });
+  showDevice();
+  if (S.locked.length) {
+    status("connect-status", "Nothing will be written: " + S.locked.join("; ") + ". See “If something goes wrong”.", "err");
+  } else {
+    status("connect-status", "Connected.", "ok");
+    done("step-connect");
+  }
+  showBackup();
+}
 
+/** Chip, MAC, lock state and stored backup of a freshly connected device. */
+async function inspect(loader) {
+  await loader.main("default_reset");
   const chip = loader.chip.CHIP_NAME;
   if (chip !== "ESP32-S3") {
-    await disconnect();
     throw new Error(chip === "ESP32-C3"
       ? "This is an X4 or X3 (ESP32-C3). This page installs on the X4 Pro and X4 Classic only."
       : `Unexpected chip ${chip}. This page installs on the Xteink X4 Pro and X4 Classic only.`);
   }
-  S.mac = await loader.chip.readMac(loader);
+  const mac = await loader.chip.readMac(loader);
+  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac)) throw new Error(`Could not read the X4's MAC address (${mac}).`);
 
   // Same refusals as flash.py's security_ok, and it fails closed.
   const locked = [];
@@ -270,23 +289,14 @@ async function connect() {
   }
   const size = await loader.detectFlashSize().catch(() => undefined);
   if (size && size !== "16MB") locked.push(`its flash is ${size}, not the X4's 16 MB`);
-  S.locked = locked;
-
-  const stored = await storedBackups(S.mac);
-  S.backup = stored.length ? { ...stored[0], source: "Backup in this browser" } : null;
-  showDevice();
-  if (locked.length) {
-    status("connect-status", "Nothing will be written: " + locked.join("; ") + ". See “If something goes wrong”.", "err");
-  } else {
-    status("connect-status", "Connected.", "ok");
-    done("step-connect");
-  }
-  showBackup();
+  const stored = await storedBackups(mac);
+  const backup = stored.length ? { ...stored[0], source: "Backup in this browser" } : null;
+  return { mac, locked, backup };
 }
 
 async function disconnect() {
   const t = S.transport;
-  S.transport = S.loader = S.port = null;
+  S.transport = S.loader = S.port = S.mac = S.backup = null;
   S.locked = [];
   if (t) await t.disconnect().catch(() => {});
   done("step-connect", false);
@@ -387,6 +397,7 @@ async function useBackupFile(file) {
 async function install() {
   const model = document.querySelector('input[name="model"]:checked').value;
   const b = S.backup;
+  if (b.mac !== S.mac) throw new Error(`The backup is from another X4 (${b.mac}); back this one up first. Nothing was written.`);
   const installed = modelOf(b.data);
   if (installed && installed !== model &&
       !confirm(`The backup shows this X4 running the ${MODEL_NAMES[installed]} build of Raḥl, but you picked ${MODEL_NAMES[model]}. Install the ${MODEL_NAMES[model]} build anyway?`)) {
@@ -397,7 +408,11 @@ async function install() {
   const fw = await download(model, m, "install-progress", "install-status", `Raḥl ${m.version}`);
   if (fw[0] !== 0xe9) throw new Error("The download is not an ESP32 app image.");
   const builtFor = modelOf(fw);
-  if (builtFor && builtFor !== model) throw new Error(`The download is the ${MODEL_NAMES[builtFor]} build, not ${MODEL_NAMES[model]}.`);
+  if (builtFor !== model) {
+    throw new Error(builtFor
+      ? `The download is the ${MODEL_NAMES[builtFor]} build, not ${MODEL_NAMES[model]}. Nothing was written.`
+      : `The download doesn't say which model it's for. Nothing was written.`);
+  }
   const plan = installPlan(b.data, fw.length);
   const [off] = SLOTS[plan.slot];
   const files = [
@@ -448,6 +463,7 @@ async function restore() {
   if (!b) {
     throw new Error("There's no backup of this X4 from before Raḥl was installed. Choose that file in step 2 (Use a backup file).");
   }
+  if (b.mac !== S.mac) throw new Error(`That backup is from another X4 (${b.mac}); this one is ${S.mac}. Nothing was written.`);
   if (slotKinds(b.data).includes("rahl")) throw new Error("That backup already holds Raḥl; restoring it would not bring stock back.");
   if (!confirm(`Restore the stock firmware from the ${describeBackup(b)}?`)) return;
   const files = [{ data: b.data.slice(OTADATA_OFF, OTADATA_OFF + OTADATA_LEN), address: OTADATA_OFF }];

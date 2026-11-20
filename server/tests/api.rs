@@ -1055,7 +1055,10 @@ async fn the_web_installer_is_served() {
     assert!(csp.contains("script-src 'self'") && csp.contains("connect-src 'self'"));
     // Every script and stylesheet the page names is served from /flash/.
     let html = page.text().to_string();
-    for name in ["app.js", "core.js", "style.css", "esptool.js", "spark-md5.js", "fflate.js", "NOTICE"] {
+    for name in [
+        "app.js", "core.js", "style.css", "esptool.js", "spark-md5.js", "fflate.js", "NOTICE",
+        "LICENSE.esptool-js", "LICENSE.fflate", "LICENSE.spark-md5",
+    ] {
         let reply = s.get(&format!("/flash/{name}")).await;
         assert_eq!(reply.status, StatusCode::OK, "{name}");
         assert_eq!(reply.header("x-content-type-options"), "nosniff");

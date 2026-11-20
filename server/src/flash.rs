@@ -23,6 +23,9 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("spark-md5.js", "text/javascript; charset=utf-8", include_bytes!("flash/spark-md5.js")),
     ("fflate.js", "text/javascript; charset=utf-8", include_bytes!("flash/fflate.js")),
     ("NOTICE", "text/plain; charset=utf-8", include_bytes!("flash/NOTICE")),
+    ("LICENSE.esptool-js", "text/plain; charset=utf-8", include_bytes!("flash/LICENSE.esptool-js")),
+    ("LICENSE.fflate", "text/plain; charset=utf-8", include_bytes!("flash/LICENSE.fflate")),
+    ("LICENSE.spark-md5", "text/plain; charset=utf-8", include_bytes!("flash/LICENSE.spark-md5")),
 ];
 
 const INDEX: &str = include_str!("flash/index.html");

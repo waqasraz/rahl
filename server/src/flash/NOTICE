@@ -1,6 +1,8 @@
 Third-party files served with the web installer (/flash), vendored from npm
 so the page never depends on a CDN. Update by replacing the file from the
-named npm package and version, and record the new SHA-256 here.
+named npm package and version, and record the new SHA-256 here. Each
+licence is served next to the files: /flash/LICENSE.esptool-js,
+/flash/LICENSE.fflate, /flash/LICENSE.spark-md5.
 
 esptool.js    esptool-js 0.7.0, bundle.js   Apache-2.0 (LICENSE.esptool-js)
               sha256 00ebe6fb0b202976d3e2a3c6b9a6bd438c26a81d2af6739c95ac276a64c1a84e
