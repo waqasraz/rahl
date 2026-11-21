@@ -29,7 +29,7 @@ use crate::config::Config;
 use crate::geo::Geo;
 use crate::manifest::Manifest;
 use crate::storage::{self, PublishError, Published, Storage, Stored};
-use crate::{clock, page};
+use crate::{clock, flash, page};
 
 /// Largest manifest accepted, in bytes.
 /// The devices refuse a manifest over 4 KiB (`rahl_ota::MAX_LEN`); so
@@ -76,6 +76,8 @@ pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/", get(status_page))
         .route("/healthz", get(healthz))
+        .route("/flash", get(flash::index))
+        .route("/flash/{name}", get(flash::file))
         .route("/v1/time", get(time))
         .route("/v1/releases", get(releases))
         .route(

@@ -20,7 +20,9 @@ guide="https://github.com/$repo/blob/v$RAHL_VERSION/docs/flashing.md"
 cat <<EOF
 Raḥl $RAHL_VERSION (build $RAHL_BUILD, commit \`$RAHL_COMMIT\`). Devices that already run Raḥl get this build over Wi-Fi (Menu → Wi-Fi & updates → Check for updates); the files below are for installing by cable.
 
-**How to install: [docs/flashing.md]($guide)**
+> **Install at your own risk.** Raḥl is an independent, unofficial project, not made or supported by Xteink or Kobo, and provided as is, without warranty of any kind. The installers back up the device first and keep the stock firmware, but a dropped cable or a flat battery mid-write can still cause trouble. Keep your backup.
+
+**Xteink X4: install from the browser with the [web installer](https://rahl-ota-production.up.railway.app/flash)** (Chrome or Edge). Everything else: [docs/flashing.md]($guide)
 
 | File | For |
 |---|---|

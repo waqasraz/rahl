@@ -8,7 +8,7 @@ use ed25519_dalek::VerifyingKey;
 pub const DEFAULT_GEOIP_URL: &str = "http://ip-api.com/json/{ip}?fields=status,timezone";
 
 /// Release files larger than this are refused with 413.
-pub const DEFAULT_MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Config {

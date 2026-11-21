@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raḥl Installer</title>
+<meta name="description" content="Install the Raḥl Quran reader on an Xteink X4 Pro or X4 Classic from the browser.">
+<link rel="stylesheet" href="/flash/style.css">
+<script src="/flash/spark-md5.js"></script>
+<script src="/flash/fflate.js"></script>
+<script type="module" src="/flash/app.js"></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Install Raḥl on an Xteink X4</h1>
+    <p class="lede">The Quran reader for the X4 Pro and X4 Classic, installed from this page over a USB cable.
+      Your stock firmware stays on the device, and a full backup is saved to your computer first.</p>
+    <p class="meta" id="latest">Checking the newest build…</p>
+  </header>
+
+  <div class="notice warn" id="unsupported" hidden>
+    This page needs <b>Chrome</b> or <b>Edge</b> on a computer (Windows, macOS, Linux or ChromeOS).
+    Other browsers can't talk to USB devices. You can also install by hand with <code>flash.py</code>:
+    see docs/flashing.md in the repository.
+  </div>
+
+  <section class="notice risk" aria-labelledby="risk-title">
+    <h2 id="risk-title">Install at your own risk</h2>
+    <p>Raḥl is an independent, unofficial project. It isn't made, endorsed or supported by Xteink,
+      and installing it may affect your warranty.</p>
+    <p>The installer is careful: it backs up the whole device first, never erases it, keeps the stock
+      firmware, and doesn't touch the bootloader. Things can still go wrong, though: a cable that
+      drops out, the battery dying mid-write, or a unit unlike the ones it was tested on. Keep the
+      battery charged and keep your backup file.</p>
+    <p>The software and this page are provided as is, without warranty of any kind. You're
+      responsible for what you install on your device.</p>
+    <label class="agree"><input type="checkbox" id="agree"> I understand and want to continue</label>
+  </section>
+
+  <ol class="steps">
+    <li class="step" id="step-connect">
+      <h2><span class="num">1</span> Connect the reader</h2>
+      <p>Turn the X4 on and plug it into this computer with a USB <em>data</em> cable.
+        If it's already running Raḥl and asks about USB, press <b>Back</b> to keep reading.
+        If it shows up as a drive, eject the drive first.</p>
+      <div class="actions">
+        <button id="connect" class="primary">Connect</button>
+        <button id="disconnect" hidden>Disconnect</button>
+      </div>
+      <dl class="facts" id="device" hidden></dl>
+      <p class="status" role="status" id="connect-status"></p>
+    </li>
+
+    <li class="step" id="step-backup">
+      <h2><span class="num">2</span> Back up the device</h2>
+      <p>Reads all 16 MB of the X4's flash (about 3 minutes), checks it against the device, and saves
+        it to your Downloads. <b>Keep that file.</b> It's how you get the stock firmware back.
+        This browser keeps a copy as well.</p>
+      <div class="actions">
+        <button id="backup" disabled>Back up</button>
+        <label class="filebtn" id="backup-file-label">
+          <input type="file" id="backup-file" accept=".bin" disabled> Use a backup file
+        </label>
+        <button id="backup-save" hidden>Save the backup again</button>
+      </div>
+      <div class="progress" id="backup-progress" hidden><div></div></div>
+      <p class="status" role="status" id="backup-status"></p>
+    </li>
+
+    <li class="step" id="step-install">
+      <h2><span class="num">3</span> Install Raḥl</h2>
+      <fieldset class="models" id="model" disabled>
+        <legend>Which X4 is it?</legend>
+        <label><input type="radio" name="model" value="x4pro"> <span><b>X4 Pro</b>: touch screen and front light</span></label>
+        <label><input type="radio" name="model" value="x4c"> <span><b>X4 Classic</b>: buttons only</span></label>
+      </fieldset>
+      <p class="small">Picking the wrong one doesn't harm anything: the screen or buttons just won't
+        respond. Install again with the other choice.</p>
+      <div class="actions">
+        <button id="install" class="primary" disabled>Install</button>
+      </div>
+      <div class="progress" id="install-progress" hidden><div></div></div>
+      <p class="status" role="status" id="install-status"></p>
+    </li>
+
+    <li class="step" id="step-card">
+      <h2><span class="num">4</span> Copy the Quran to the card</h2>
+      <p>The pages, fonts and sleep screens, about 70 MB. Put the X4 in USB drive mode so its card
+        shows up on this computer:</p>
+      <ul class="small">
+        <li><b>Raḥl:</b> plug the cable in and choose the drive at the USB prompt (Confirm, or tap the top half).
+          If no prompt comes up, hold the right side key while switching the X4 on.</li>
+        <li><b>Stock firmware:</b> use its USB drive mode.</li>
+      </ul>
+      <p>Then choose the card itself (often called “NO NAME”), not a folder on it. Only the
+        <code>quran</code> folder is changed; files that are already up to date are skipped.</p>
+      <div class="actions">
+        <button id="card" class="primary">Choose the card</button>
+      </div>
+      <div class="progress" id="card-progress" hidden><div></div></div>
+      <p class="status" role="status" id="card-status"></p>
+    </li>
+  </ol>
+
+  <details class="extra" id="restore-box">
+    <summary>Back to the stock firmware</summary>
+    <p>Writes back the boot selector and both app slots from a backup taken <em>before</em> Raḥl was
+      installed. Connect first (step 1). The backup saved in this browser is used, or choose your
+      backup file in step 2.</p>
+    <div class="actions">
+      <button id="restore" disabled>Restore stock firmware</button>
+    </div>
+    <div class="progress" id="restore-progress" hidden><div></div></div>
+    <p class="status" role="status" id="restore-status"></p>
+  </details>
+
+  <details class="extra">
+    <summary>If something goes wrong</summary>
+    <ul>
+      <li><b>No device in the list, or it disappears:</b> eject the card if it's mounted as a drive.
+        Try another cable (many only charge) or another USB port, and keep the X4 awake by pressing its power key.</li>
+      <li><b>“Failed to connect” or a timeout:</b> unplug, hold the power key, plug back in, and connect again.
+        Close other programs that might be using the port (Arduino, PlatformIO, a serial monitor).</li>
+      <li><b>The installer says the device is locked:</b> some resellers lock their units so they only
+        run signed firmware. Nothing was written. Units bought from xteink.com are unlocked.</li>
+      <li><b>Nothing on the screen after installing:</b> the card may not have the Quran yet (step 4),
+        or the wrong model was picked (install again with the other one).</li>
+      <li>Nothing here erases the device or touches its bootloader, so it can always be connected again.</li>
+    </ul>
+  </details>
+
+  <details class="extra">
+    <summary>Log</summary>
+    <pre id="log"></pre>
+  </details>
+
+  <footer class="small">
+    Firmware and pack come from this server, checked against their published SHA-256.
+    <a href="/">Update server status</a> · <a href="/flash/NOTICE">third-party notices</a>
+  </footer>
+</main>
+</body>
+</html>

@@ -28,6 +28,7 @@ device ─ GET /v1/manifest/{device}/{channel}?build=N ──▶ │            
 | PUT | `/v1/files/{device}/{build}/{name}` | token | Upload a release file |
 | GET | `/v1/releases` | — | Every current manifest, as JSON |
 | GET | `/` | — | Status page: releases and recent check-ins |
+| GET | `/flash`, `/flash/{file}` | — | The web installer for the Xteink X4 (see below) |
 
 "token" means `Authorization: Bearer <RELEASE_TOKEN>`; without it the answer
 is `401`. When the server has no `RELEASE_TOKEN` at all, uploads answer `503`.
@@ -89,7 +90,7 @@ instead.
 
 ### `PUT /v1/files/{device}/{build}/{name}`
 
-The body is the file, up to 64 MiB (`413` beyond), streamed to disk while it
+The body is the file, up to 256 MiB (`413` beyond), streamed to disk while it
 is hashed. Answers:
 
 * `201` when stored;
@@ -319,3 +320,26 @@ selects that Dockerfile and the `/healthz` health check. For the service:
 
 A service with a volume is restarted rather than overlapped on redeploy, so
 expect a few seconds of downtime per deploy; devices simply try again later.
+
+## The web installer (`/flash`)
+
+A page that installs Raḥl on an Xteink X4 Pro or X4 Classic from Chrome or
+Edge, without any tools: it talks to the X4 over Web Serial (esptool-js)
+and writes the Quran pack to its card through the File System Access API.
+It follows `deploy/x4/flash.py`: a full 16 MB backup (checked against the
+device's MD5, saved to Downloads and kept in IndexedDB) before the first
+write; Raḥl goes only into the app slot stock doesn't occupy and the boot
+selector points there; nothing is erased; the bootloader and partition
+table are never written; units with secure boot or flash encryption are
+refused; restore writes the selector and both slots back from a backup
+taken before Raḥl.
+
+The firmware and pack come from this server: the current `x4pro`, `x4c`
+and `pack-x4` manifests on `stable`, each download checked against the
+manifest's size and SHA-256. CI publishes `pack-x4` (the zip of the
+`quran/` folder) only when it changed. The page and its scripts are
+compiled into the binary (`src/flash/`; third-party files and their
+versions in `src/flash/NOTICE`) and served under a CSP that allows
+nothing but this origin. The slot and selector logic (`src/flash/core.js`)
+is tested under Node: `node --test tests/flash_core.mjs`.
+
