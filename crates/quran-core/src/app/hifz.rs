@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 use quran_pack::{PackIndex, PageData, FONT_ID_HAFS, FONT_ID_ORNAMENTS, FONT_ID_SURAH_NAMES, NO_AYAH};
 use ttf_parser::GlyphId;
 
-use super::{Action, App, Confirm, Event, Keyboard, KeyboardPurpose, MenuId, Screen, Ui, UI_ZOOM};
+use super::{Action, App, Confirm, Event, Keyboard, KeyboardPurpose, ListTap, MenuId, Screen, Ui, UI_ZOOM};
 use crate::cache::GlyphCache;
 use crate::canvas::Canvas;
 use crate::fonts::FontSource;
@@ -824,17 +824,18 @@ impl App {
                 self.screen = mk((cursor + 1) % n);
                 Picked::Moved(Action::Redraw { full: false })
             }
-            Event::Tap { y, .. } => {
-                let row = self.row_at(y);
-                if row == u16::MAX {
-                    Picked::Back
-                } else if row < n as u16 {
-                    self.screen = mk(row as u8);
-                    Picked::Row(row as u8)
-                } else {
-                    Picked::Moved(Action::None)
+            Event::Tap { x, y } => match self.list_tap(cursor as u16, n as u16, x, y) {
+                ListTap::Title => Picked::Back,
+                ListTap::Row(i) => {
+                    self.screen = mk(i as u8);
+                    Picked::Row(i as u8)
                 }
-            }
+                ListTap::Page(c) => {
+                    self.screen = mk(c as u8);
+                    Picked::Moved(Action::Redraw { full: false })
+                }
+                ListTap::Empty => Picked::Moved(Action::None),
+            },
             Event::Select => Picked::Row(cursor),
             Event::Back | Event::Menu | Event::Swipe { .. } => Picked::Back,
             _ => Picked::Moved(Action::None),
@@ -1220,20 +1221,17 @@ impl App {
                 self.screen = mk(surah, from, to, if ev == Event::Next { (cursor + 1) % N } else { (cursor + N - 1) % N });
                 Action::Redraw { full: false }
             }
-            Event::Tap { y, .. } => {
-                let row = self.row_at(y);
-                if row == u16::MAX {
-                    return self.back_home(cat, HomeRow::SetLesson);
+            Event::Tap { x, y } => match self.list_tap(cursor as u16, N as u16, x, y) {
+                ListTap::Title => self.back_home(cat, HomeRow::SetLesson),
+                ListTap::Row(r) if r < 3 => self.open_lesson_picker(surah, from, to, r as u8),
+                ListTap::Row(3) => self.lesson_pick(cat, true, surah, from, to),
+                ListTap::Row(_) => self.lesson_pick(cat, false, surah, from, to),
+                ListTap::Page(c) => {
+                    self.screen = mk(surah, from, to, c as u8);
+                    Action::Redraw { full: false }
                 }
-                if row < 3 {
-                    return self.open_lesson_picker(surah, from, to, row as u8);
-                }
-                match row {
-                    3 => self.lesson_pick(cat, true, surah, from, to),
-                    4 => self.lesson_pick(cat, false, surah, from, to),
-                    _ => Action::None,
-                }
-            }
+                ListTap::Empty => Action::None,
+            },
             Event::Select => match cursor {
                 3 => self.lesson_pick(cat, true, surah, from, to),
                 4 => self.lesson_pick(cat, false, surah, from, to),
@@ -1824,6 +1822,7 @@ impl App {
         let goal = self.target_note(idx, cat);
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Memorize");
+        ui.page(cursor as u16, rows.len() as u16);
         for (i, row) in rows.iter().enumerate() {
             let r = i as u16;
             ui.preference_outline(r, i as u8 == cursor);
@@ -1891,7 +1890,7 @@ impl App {
         let refs: Vec<&str> = notes.iter().map(String::as_str).collect();
         ui.notes(n, &refs);
         // Week marks beside the first note.
-        if let Some(t) = self.today() {
+        if let Some(t) = self.today().filter(|_| !ui.hidden(n)) {
             let (x, y, w, _) = ui.row_rect(n);
             let size = 12;
             let x0 = x + w - 14 - 7 * (size + 6);
@@ -1950,6 +1949,7 @@ impl App {
         let mut ui = Ui::new(self, fonts, canvas, cache);
         let title = if p.whole() { format!("{}. {}", p.surah, Self::surah_name(idx, p.surah)) } else { Self::part_name(idx, p) };
         ui.title(&title);
+        ui.page(cursor as u16, rows.len() as u16);
         for (i, (_, label)) in rows.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
@@ -1985,6 +1985,7 @@ impl App {
     fn render_lesson(&self, idx: &PackIndex<'_>, s: u8, from: u16, to: u16, cursor: u8, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache) {
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Choose lesson");
+        ui.page(cursor as u16, 5);
         let values = [format!("{} >", Self::surah_name(idx, s)), format!("{from} >"), format!("{to} >")];
         for (i, (label, v)) in ["Surah", "From ayah", "To ayah"].iter().zip(values.iter()).enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
@@ -2029,6 +2030,7 @@ impl App {
         let today = self.today();
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Settings & goals");
+        ui.page(cursor as u16, GOAL_ROWS.len() as u16);
         let finish = match (h.goal, today) {
             (Some((_, end)), Some(t)) => short_date(end, t),
             (Some(_), None) => String::from("Set clock to see deadline"),
@@ -2108,6 +2110,7 @@ impl App {
             SETUP_CHECK => "6. Who checks reviews",
             _ => "All set",
         });
+        ui.page(cursor as u16, rows.len() as u16);
         for (i, label) in rows.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
@@ -2168,6 +2171,7 @@ impl App {
         }
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title(if step == 0 { "Next goal" } else { "By when?" });
+        ui.page(cursor as u16, rows.len() as u16);
         for (i, (label, value)) in rows.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.preference_row(i as u16, label, value);
@@ -2185,6 +2189,7 @@ impl App {
         let have = h.tally(cat).parts;
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title("Name & rewards");
+        ui.page(cursor as u16, rows as u16);
         ui.preference_outline(0, cursor == 0);
         ui.preference_row(0, "Learner's name", if h.name.is_empty() { "Tap to set it" } else { h.name.as_str() });
         for (i, r) in h.rewards.iter().enumerate() {
@@ -2198,7 +2203,7 @@ impl App {
             ui.preference_outline(n + 1, cursor as u16 == n + 1);
             ui.menu_row(n + 1, "Add a reward", false);
         }
-        if (rows as u16) + 2 <= self.rows() {
+        if ui.paged() || (rows as u16) + 2 <= self.rows() {
             let step = if self.caps.buttons_only { "Prev / Next move a reward sooner or later; below 1 takes it off." } else { "Tap a reward's left side for sooner, its right for later; below 1 takes it off." };
             let now = format!("{} memorized now.", self.tally_text(cat));
             ui.notes(rows as u16, &[step, now.as_str()]);
@@ -2328,6 +2333,7 @@ impl App {
         let name = self.session.as_ref().map(|s| Self::surah_name(idx, s.surah)).unwrap_or_default();
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title(&format!("How did {name} go?"));
+        ui.page(cursor as u16, 4);
         for (i, label) in ["No mistakes", "A slip or two", "I needed help", "Don't count it"].iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
@@ -2342,6 +2348,7 @@ impl App {
         let s = self.session.clone();
         let mut ui = Ui::new(self, fonts, canvas, cache);
         ui.title(&s.as_ref().map(|s| format!("{}, {}", Self::surah_name(idx, s.surah), ayah_range(s.from, s.to))).unwrap_or_default());
+        ui.page(cursor as u16, rows.len() as u16);
         for (i, (_, label)) in rows.iter().enumerate() {
             ui.preference_outline(i as u16, i as u8 == cursor);
             ui.menu_row(i as u16, label, false);
@@ -3636,6 +3643,41 @@ mod tests {
         assert_eq!(a.screen, Screen::Hifz { cursor: 0 });
         a.handle(Event::Back, &idx);
         assert_eq!(a.screen, Screen::Menu { cursor: row });
+    }
+
+    /// Sideways, Memorize and Settings & goals keep finger-sized rows and
+    /// page: the footer turns the page, a row on page two is its own entry.
+    #[test]
+    fn sideways_memorize_screens_page() {
+        let bytes = pack();
+        let idx = PackIndex::parse(&bytes.idx).unwrap();
+        let mut a = app(&idx);
+        a.caps.sideways = true;
+        a.state.settings.sideways = crate::app::Sideways::Left;
+        let row_y = |a: &App, r: u16| (a.ui_cfg().margin_top as f32 + a.row_h() * (1.2 + r as f32 + 0.5)) as u16;
+        a.screen = Screen::HifzGoal { cursor: 0 };
+        let rows = a.rows();
+        assert!(a.row_h() >= crate::app::MIN_ROW_H && (GOAL_ROWS.len() as u16) > rows, "row {} rows {rows}", a.row_h());
+        let right = a.base().width as u16 - 40;
+        a.handle(Event::Tap { x: right, y: row_y(&a, rows) }, &idx);
+        assert_eq!(a.screen, Screen::HifzGoal { cursor: rows as u8 });
+        a.handle(Event::Tap { x: 40, y: row_y(&a, rows) }, &idx);
+        assert_eq!(a.screen, Screen::HifzGoal { cursor: 0 });
+        // The last row, on the last page, steps its own value.
+        let last = GOAL_ROWS.len() as u16 - 1;
+        a.screen = Screen::HifzGoal { cursor: rows as u8 };
+        let before = a.state.settings.sleep_screen;
+        a.handle(Event::Tap { x: right, y: row_y(&a, last % rows) }, &idx);
+        assert_eq!(a.screen, Screen::HifzGoal { cursor: last as u8 });
+        assert_ne!(a.state.settings.sleep_screen, before);
+        // Memorize's home pages the same way; Down walks onto page two.
+        a.screen = Screen::Hifz { cursor: 0 };
+        let cat = Catalog::from_pack(&idx);
+        assert!(a.home_rows(&cat).len() as u16 > a.rows());
+        for _ in 0..a.rows() {
+            a.handle(Event::Down, &idx);
+        }
+        assert_eq!(a.screen, Screen::Hifz { cursor: a.rows() as u8 });
     }
 
     /// For Juz Amma, "Already memorized" ticks surahs and adds them, none due at once.
