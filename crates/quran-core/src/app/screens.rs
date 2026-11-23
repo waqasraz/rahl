@@ -10,7 +10,7 @@ use core::fmt::Write as _;
 
 use super::keyboard::{Area, Keyboard, Outcome, Purpose};
 use super::net::{Network, Reply, Request, UpdateInfo, WifiConfig};
-use super::{list_page, Action, App, Event, MenuId, Screen, SleepScreen, Ui, UI_ZOOM};
+use super::{list_page, Action, App, Event, ListTap, MenuId, Screen, SleepScreen, Ui, UI_ZOOM};
 use crate::canvas::Canvas;
 use crate::clock::{self, Face, Insets, Layout};
 use crate::time::{self, Tz};
@@ -343,17 +343,18 @@ impl App {
                 self.screen = Screen::ClockSettings { cursor: (cursor + 1) % n };
                 Action::Redraw { full: false }
             }
-            Event::Tap { y, .. } => {
-                let row = self.row_at(y);
-                if row < n as u16 {
-                    self.screen = Screen::ClockSettings { cursor: row as u8 };
-                    self.clock_activate(row as u8)
-                } else if row == u16::MAX {
-                    self.back_to_menu(MenuId::Clock)
-                } else {
-                    Action::None
+            Event::Tap { x, y } => match self.list_tap(cursor as u16, n as u16, x, y) {
+                ListTap::Row(i) => {
+                    self.screen = Screen::ClockSettings { cursor: i as u8 };
+                    self.clock_activate(i as u8)
                 }
-            }
+                ListTap::Page(c) => {
+                    self.screen = Screen::ClockSettings { cursor: c as u8 };
+                    Action::Redraw { full: false }
+                }
+                ListTap::Title => self.back_to_menu(MenuId::Clock),
+                ListTap::Empty => Action::None,
+            },
             Event::Select => self.clock_activate(cursor),
             Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(MenuId::Clock),
             _ => Action::None,
@@ -463,17 +464,18 @@ impl App {
                 self.screen = Screen::Network { cursor: (cursor + 1) % n };
                 Action::Redraw { full: false }
             }
-            Event::Tap { y, .. } => {
-                let row = self.row_at(y);
-                if row < n as u16 {
-                    self.screen = Screen::Network { cursor: row as u8 };
-                    self.net_activate(rows[row as usize].0)
-                } else if row == u16::MAX {
-                    self.back_to_menu(MenuId::Network)
-                } else {
-                    Action::None
+            Event::Tap { x, y } => match self.list_tap(cursor as u16, n as u16, x, y) {
+                ListTap::Row(i) => {
+                    self.screen = Screen::Network { cursor: i as u8 };
+                    self.net_activate(rows[i as usize].0)
                 }
-            }
+                ListTap::Page(c) => {
+                    self.screen = Screen::Network { cursor: c as u8 };
+                    Action::Redraw { full: false }
+                }
+                ListTap::Title => self.back_to_menu(MenuId::Network),
+                ListTap::Empty => Action::None,
+            },
             Event::Select => self.net_activate(rows[cursor as usize].0),
             Event::Back | Event::Menu | Event::Swipe { .. } => self.back_to_menu(MenuId::Network),
             _ => Action::None,
@@ -860,6 +862,7 @@ impl App {
             Screen::ClockSettings { cursor } => {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Clock & sleep");
+                ui.page(*cursor as u16, CLOCK_ROWS.len() as u16);
                 let s = &self.state.settings;
                 let zone = self.zone_label();
                 let hijri = match s.hijri_adjust {
@@ -946,6 +949,7 @@ impl App {
                 let mut ui = Ui::new(self, fonts, canvas, cache);
                 ui.title("Wi-Fi & updates");
                 let rows = self.net_rows();
+                ui.page(*cursor as u16, rows.len() as u16);
                 for (i, (id, label)) in rows.iter().enumerate() {
                     ui.preference_outline(i as u16, i as u8 == *cursor);
                     let value: String = match id {
@@ -1219,6 +1223,16 @@ impl Ui<'_> {
     /// Paragraphs of small text from the top of row `r` down (not
     /// selectable), word-wrapped to the list's width.
     pub(super) fn notes(&mut self, r: u16, texts: &[&str]) {
+        // Paged: the notes only where the last page has room, over the footer.
+        let mut limit = i32::MAX;
+        if self.paged() {
+            let (len, first) = (self.len, self.first);
+            self.footer(first, len);
+            if self.hidden(r) {
+                return;
+            }
+            limit = self.screen_rect(self.app.rows()).1 - 4;
+        }
         let (x, y0, w, _) = self.row_rect(r);
         let small = UI_ZOOM - 1;
         let room = w - 28;
@@ -1228,6 +1242,9 @@ impl Ui<'_> {
             let mut line = String::new();
             for word in text.split(' ').filter(|w| !w.is_empty()) {
                 if !line.is_empty() && uifont::text_width(&line, small) + uifont::text_width(" ", small) + uifont::text_width(word, small) > room as u32 {
+                    if y + line_h > limit {
+                        return;
+                    }
                     uifont::draw_text(self.canvas, &line, x + 14, y, small, 200);
                     y += line_h;
                     line.clear();
@@ -1238,6 +1255,9 @@ impl Ui<'_> {
                 line.push_str(word);
             }
             if !line.is_empty() {
+                if y + line_h > limit {
+                    return;
+                }
                 uifont::draw_text(self.canvas, &line, x + 14, y, small, 200);
                 y += line_h;
             }
@@ -1541,6 +1561,24 @@ mod tests {
         b.state.time.last_try = t0 + 10 * UPKEEP_EVERY_S;
         assert!(b.upkeep_due(t0));
         assert!(b.upkeep_at(t0).unwrap() <= t0);
+    }
+
+    /// Sideways, Clock & sleep and Wi-Fi & updates keep finger-sized rows,
+    /// and a tap still lands on the row under it.
+    #[test]
+    fn sideways_clock_and_network_rows_are_tall() {
+        let mut a = app();
+        a.caps.sideways = true;
+        a.state.settings.sideways = crate::app::Sideways::Left;
+        for screen in [Screen::ClockSettings { cursor: 0 }, Screen::Network { cursor: 0 }] {
+            a.screen = screen;
+            assert!(a.row_h() >= crate::app::MIN_ROW_H, "{:?} row {}", a.screen, a.row_h());
+        }
+        a.screen = Screen::ClockSettings { cursor: 0 };
+        let y = (a.ui_cfg().margin_top as f32 + a.row_h() * 2.7) as u16; // row 1: the clock format
+        let before = a.state.settings.clock_24h;
+        press(&mut a, Event::Tap { x: 100, y });
+        assert_eq!((a.screen.clone(), a.state.settings.clock_24h), (Screen::ClockSettings { cursor: 1 }, !before));
     }
 
     #[test]
