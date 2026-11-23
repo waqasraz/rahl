@@ -345,3 +345,22 @@ Fonts are KFGQPC property for personal, non-commercial use and are never
 modified (the V4 fonts' notice: not for sale, charitable use only, no
 printing or publishing without the Complex's permission). Personal use
 only; not for redistribution.
+
+## License
+
+Raḥl is free for non-commercial use under the
+[PolyForm Noncommercial License 1.0.0](LICENSE.md). You may install it on
+your own devices, share it, study it, change it, and use it at home, in a
+school, a masjid or a charity.
+
+**You may not sell it or use it commercially.** That includes selling
+devices with Raḥl installed, charging for installing it, and bundling it
+with a product. For commercial use, ask the copyright holder for a separate
+licence.
+
+It is provided as is, without warranty of any kind; see the licence's
+"No Liability" section.
+
+The Quran fonts and data in the pack are not ours and keep their own terms;
+see [THIRD_PARTY.md](THIRD_PARTY.md).
+
