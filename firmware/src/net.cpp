@@ -6,14 +6,22 @@
 // Every release the library installs is Ed25519-signed and hashed, so when
 // a verified handshake fails (a CA change) the request is retried without
 // verification instead of leaving the device unable to update.
+//
+// The core's mbedTLS takes its buffers from internal RAM (~40 KB a
+// connection), which the reader has mostly spent by the time the radio
+// comes on: handshakes failed with -32512 and downloads died mid-way with
+// -76 (internal heap down to 3 KB). TLS allocations go to PSRAM instead,
+// falling back to internal RAM on a board without it.
 #include "net.h"
 
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <NetworkClientSecure.h>
 #include <WiFi.h>
+#include <esp_heap_caps.h>
 #include <esp_sntp.h>
 #include <esp_wifi.h>
+#include <mbedtls/platform.h>
 
 #include <cstdlib>
 #include <cstring>
@@ -43,6 +51,12 @@ void setWhy(char* why, size_t cap, const char* fmt, ...) {
   vsnprintf(why, cap, fmt, ap);
   va_end(ap);
 }
+
+void* tlsCalloc(size_t n, size_t size) {
+  return heap_caps_calloc_prefer(n, size, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+
+void tlsFree(void* p) { heap_caps_free(p); }
 
 void onEvent(arduino_event_id_t event, arduino_event_info_t info) {
   if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) gDisconnectReason = info.wifi_sta_disconnected.reason;
@@ -75,6 +89,8 @@ bool on() {
   WiFi.persistent(false);  // keep NVS untouched
   static bool hooked = false;
   if (!hooked) {
+    // Before any TLS context exists, so every block is freed by its own allocator.
+    mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);
     WiFi.onEvent(onEvent);
     hooked = true;
   }
