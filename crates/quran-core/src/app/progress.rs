@@ -18,6 +18,7 @@ use crate::canvas::Canvas;
 use crate::clock::{self, Insets};
 use crate::fonts::FontSource;
 use crate::progress::face::{self, Facts};
+use crate::progress::finale;
 use crate::progress::{Day, Read, JUZ_FIRSTS};
 use crate::time;
 use crate::uifont;
@@ -29,6 +30,9 @@ use quran_pack::PAGE_COUNT;
 /// turned twice by mistake). Reading a Mushaf page takes a minute or more.
 pub const MIN_READ_S: i64 = 20;
 
+/// Reads of the khatam ending's ayah record before it goes without one.
+pub const AYAH_TRIES: u8 = 3;
+
 /// Rows of the Reading progress screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ProgressRow {
@@ -37,6 +41,7 @@ pub(super) enum ProgressRow {
     Here,
     New,
     Sleep,
+    Ending,
 }
 
 /// The daily goals offered, pages of the khatam a day (0: none).
@@ -67,7 +72,7 @@ impl App {
         self.counted = true;
         let today = self.today();
         if self.state.progress.read(self.state.page, today) == Read::Completed {
-            self.screen = Screen::ProgressView { celebrate: true };
+            self.begin_khatam_end(false);
         }
         true
     }
@@ -223,6 +228,7 @@ impl App {
         }
         v.push((ProgressRow::New, if khatam.is_some() { "Start a new khatam" } else { "Start a khatam" }));
         v.push((ProgressRow::Sleep, "Sleep screen"));
+        v.push((ProgressRow::Ending, "Khatam ending"));
         v
     }
 
@@ -256,6 +262,7 @@ impl App {
             },
             ProgressRow::New => String::from("from Al-Fatiha, page 1"),
             ProgressRow::Sleep => String::from(self.sleep_screen_label()),
+            ProgressRow::Ending => String::from("see how a khatam ends"),
         }
     }
 
@@ -335,7 +342,128 @@ impl App {
                 self.state.settings.sleep_screen = self.next_sleep_screen();
                 Action::Save
             }
+            ProgressRow::Ending => self.begin_khatam_end(true),
         }
+    }
+
+    // ------------------------------------------------------ the khatam ending
+
+    /// Show the khatam ending, a new one: its seed mixes the frontend's
+    /// randomness with the time and the reader's counts, so no two endings
+    /// are alike. `preview`: from Reading progress, nothing completed.
+    pub(super) fn begin_khatam_end(&mut self, preview: bool) -> Action {
+        let now = self.now.unwrap_or(0);
+        let p = &self.state.progress;
+        let seed = finale::mix(&[self.entropy, now as u32, (now >> 32) as u32, p.completed as u32, p.total, self.state.page as u32]);
+        // The next ending, even from the same moment, differs.
+        self.entropy = finale::mix(&[self.entropy, seed]);
+        self.khatam_ayah = None;
+        self.ayah_misses = 0;
+        self.screen = Screen::KhatamEnd { seed, step: 0, preview };
+        Action::Redraw { full: true }
+    }
+
+    /// The ayah the khatam ending on screen shows and is still without:
+    /// its global index and its record's place in `ayahs.bin`. The frontend
+    /// reads those bytes and hands them to [`give_ayah`](Self::give_ayah)
+    /// before it renders.
+    pub fn wanted_ayah(&self, idx: &PackIndex<'_>) -> Option<(u16, quran_pack::Loc)> {
+        let Screen::KhatamEnd { seed, .. } = self.screen else { return None };
+        let a = finale::ayah(seed, idx)?;
+        if self.khatam_ayah.as_ref().is_some_and(|(have, _)| *have == a) {
+            return None;
+        }
+        Some((a, idx.ayah_idx(a).ok()?.loc))
+    }
+
+    /// The `ayahs.bin` record of ayah `ayah` (see [`wanted_ayah`](Self::wanted_ayah)),
+    /// or empty when it could not be read: then it is wanted again on the
+    /// next frame, up to [`AYAH_TRIES`] reads, and the ending goes without.
+    pub fn give_ayah(&mut self, ayah: u16, record: &[u8]) {
+        let glyphs: Vec<quran_pack::GlyphRec> = quran_pack::AyahData::parse(record).map(|d| d.glyphs().collect()).unwrap_or_default();
+        if glyphs.is_empty() {
+            self.ayah_misses = self.ayah_misses.saturating_add(1);
+            if self.ayah_misses < AYAH_TRIES {
+                return;
+            }
+        }
+        self.khatam_ayah = Some((ayah, glyphs));
+    }
+
+    /// While the screen animates: how long after the panel has shown this
+    /// frame to show the next ([`animate`](Self::animate)).
+    pub fn frame_delay(&self) -> Option<u32> {
+        match self.screen {
+            Screen::KhatamEnd { step, .. } if step < finale::FINAL => Some(finale::FRAME_MS),
+            _ => None,
+        }
+    }
+
+    /// The next frame of an animating screen: redraw (the finished screen
+    /// with a full refresh, for its grays).
+    pub fn animate(&mut self) -> Action {
+        match self.screen {
+            Screen::KhatamEnd { seed, step, preview } if step < finale::FINAL => {
+                let step = step + 1;
+                self.screen = Screen::KhatamEnd { seed, step, preview };
+                Action::Redraw { full: step == finale::FINAL }
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Input on the khatam ending: while it draws, show it finished; once
+    /// finished, go on to the progress (or back to Reading progress).
+    pub(super) fn handle_khatam_end(&mut self, ev: Event, seed: u32, step: u8, preview: bool) -> Action {
+        if ev == Event::Bookmark {
+            return Action::None;
+        }
+        if step < finale::FINAL {
+            self.screen = Screen::KhatamEnd { seed, step: finale::FINAL, preview };
+        } else {
+            self.khatam_ayah = None;
+            self.screen = if preview { Screen::Progress { cursor: self.progress_rows().len() as u8 - 1 } } else { Screen::ProgressView { celebrate: true } };
+        }
+        Action::Redraw { full: true }
+    }
+
+    /// The khatam ending as it is at `step`.
+    pub(super) fn render_khatam_end(&self, idx: &PackIndex<'_>, fonts: &dyn FontSource, canvas: &mut Canvas, cache: &mut GlyphCache, seed: u32, step: u8) {
+        let c = self.ui_cfg();
+        let frame = finale::Frame {
+            x: c.margin_left as f32,
+            y: c.margin_top as f32,
+            w: (c.width - c.margin_left - c.margin_right) as f32,
+            h: (c.height - c.margin_top - c.margin_bottom) as f32,
+        };
+        let a = finale::ayah(seed, idx);
+        let glyphs: &[quran_pack::GlyphRec] = match (&self.khatam_ayah, a) {
+            (Some((have, g)), Some(a)) if *have == a => g,
+            _ => &[],
+        };
+        let ayah_ref = match a.map(|a| idx.ayah_idx(a)) {
+            Some(Ok(r)) => {
+                let name = idx.surah(r.surah as u16).map(|s| s.name).unwrap_or_default();
+                format!("{name} {}:{}", r.surah, r.ayah)
+            }
+            _ => String::new(),
+        };
+        let p = &self.state.progress;
+        let mut subtitle = match self.screen {
+            Screen::KhatamEnd { preview: true, .. } => String::from("A preview: each khatam ends its own way"),
+            _ => format!("Alhamdulillah, your {} khatam", ordinal(p.completed as u32)),
+        };
+        if let (Screen::KhatamEnd { preview: false, .. }, Some((_, Some(days)))) = (&self.screen, p.last_done) {
+            subtitle.push_str(&format!(", in {}", if days == 1 { String::from("a day") } else { format!("{days} days") }));
+        }
+        let words = finale::Words {
+            subtitle,
+            ayah: glyphs,
+            ayah_ref,
+            hadith: finale::hadith(seed),
+            hint: if self.caps.buttons_only { "Press any key to go on" } else { "Tap to go on" },
+        };
+        finale::draw(canvas, fonts, cache, frame, &finale::Art::new(seed), step, &words);
     }
 
     /// A khatam action, confirmed: carry it on from this page (and show the
@@ -513,6 +641,18 @@ impl Ui<'_> {
     }
 }
 
+/// "1st", "2nd", "3rd", "11th", "22nd".
+fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,10 +819,21 @@ mod tests {
         a.state.progress.move_khatam(PAGE_COUNT, None);
         a.jump(PAGE_COUNT);
         assert_eq!(read_on(&mut a, 120), Action::Save);
-        assert_eq!(a.screen, Screen::ProgressView { celebrate: true });
+        assert!(matches!(a.screen, Screen::KhatamEnd { step: 0, preview: false, .. }), "{:?}", a.screen);
         assert_eq!((a.state.progress.completed, a.state.progress.khatam), (1, None));
         assert!(a.full_view());
-        // Any key: back to the page; another turn at the end counts nothing.
+        // It draws itself frame by frame, the last with a full refresh...
+        let mut frames = 0;
+        while a.frame_delay().is_some() {
+            frames += 1;
+            let full = a.animate() == (Action::Redraw { full: true });
+            assert_eq!(full, a.frame_delay().is_none());
+        }
+        assert_eq!(frames, finale::FINAL);
+        assert_eq!(a.animate(), Action::None);
+        // ...then any key shows the progress, and another the page.
+        a.handle_extra(Event::Next);
+        assert_eq!(a.screen, Screen::ProgressView { celebrate: true });
         a.handle_extra(Event::Next);
         assert_eq!(a.screen, Screen::Reading);
         assert_eq!(read_on(&mut a, 120), Action::None);
@@ -715,7 +866,7 @@ mod tests {
         assert_eq!(a.screen, Screen::Progress { cursor: 0 });
         // On page 1 with no khatam: nothing to carry on from here.
         let ids = |a: &App| a.progress_rows().into_iter().map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(ids(&a), [ProgressRow::Show, ProgressRow::Goal, ProgressRow::New, ProgressRow::Sleep]);
+        assert_eq!(ids(&a), [ProgressRow::Show, ProgressRow::Goal, ProgressRow::New, ProgressRow::Sleep, ProgressRow::Ending]);
         // Mid-Quran: carry a khatam on from here, confirmed.
         a.jump(453);
         assert_eq!(ids(&a)[2], ProgressRow::Here);
@@ -883,5 +1034,101 @@ mod tests {
         assert_eq!(crate::app::goal_label(2, 3), "2 of 3 today");
         assert_eq!(crate::app::goal_label(3, 3), "goal met");
         assert_eq!(crate::app::goal_label(5, 3), "goal met, +2");
+    }
+
+    /// A pack index of `n` ayahs, ayah `i`'s record `glyphs(i)` glyphs long.
+    fn ayah_pack(n: u16, glyphs: impl Fn(u16) -> usize) -> quran_pack::PackBytes {
+        let ayahs = (0..n)
+            .map(|i| (i, quran_pack::AyahModel { ayah: i + 1, page: 1, glyphs: alloc::vec![quran_pack::GlyphRec::default(); glyphs(i)], ..Default::default() }))
+            .collect();
+        quran_pack::PackModel { ayahs, ..Default::default() }.serialize()
+    }
+
+    #[test]
+    fn each_khatam_ending_is_its_own_and_its_ayah_fits() {
+        let pack = ayah_pack(quran_pack::AYAH_COUNT, |i| if i % 3 == 0 { 40 } else { 400 });
+        let idx = quran_pack::PackIndex::parse(&pack.idx).unwrap();
+        let mut a = app();
+        let mut seeds = alloc::collections::BTreeSet::new();
+        let mut ayahs = alloc::collections::BTreeSet::new();
+        for _ in 0..50 {
+            a.begin_khatam_end(true);
+            let Screen::KhatamEnd { seed, .. } = a.screen else { panic!() };
+            seeds.insert(seed);
+            let (ayah, loc) = a.wanted_ayah(&idx).expect("the ending wants its ayah");
+            assert_eq!(ayah % 3, 0, "only ayahs that fit: {ayah}");
+            ayahs.insert(ayah);
+            let rec = &pack.ayahs[loc.offset as usize..(loc.offset + loc.len) as usize];
+            a.give_ayah(ayah, rec);
+            assert_eq!(a.wanted_ayah(&idx), None, "read once");
+            assert_eq!(a.khatam_ayah.as_ref().map(|(_, g)| g.len()), Some(40));
+        }
+        // Even at the same moment, every ending is new.
+        assert_eq!(seeds.len(), 50);
+        assert!(ayahs.len() > 30, "{}", ayahs.len());
+    }
+
+    #[test]
+    fn the_ending_finds_the_one_ayah_that_fits_or_goes_without() {
+        let one = ayah_pack(quran_pack::AYAH_COUNT, |i| if i == 4321 { 40 } else { 400 });
+        let idx = quran_pack::PackIndex::parse(&one.idx).unwrap();
+        for seed in 0..20 {
+            assert_eq!(finale::ayah(seed, &idx), Some(4321));
+        }
+        let none = ayah_pack(quran_pack::AYAH_COUNT, |_| 400);
+        let idx = quran_pack::PackIndex::parse(&none.idx).unwrap();
+        assert_eq!(finale::ayah(7, &idx), None);
+        let mut a = app();
+        a.begin_khatam_end(true);
+        assert_eq!(a.wanted_ayah(&idx), None);
+    }
+
+    #[test]
+    fn an_ayah_that_failed_to_read_is_read_again_a_few_times() {
+        let pack = ayah_pack(quran_pack::AYAH_COUNT, |_| 40);
+        let idx = quran_pack::PackIndex::parse(&pack.idx).unwrap();
+        let mut a = app();
+        a.begin_khatam_end(false);
+        let (ayah, _) = a.wanted_ayah(&idx).unwrap();
+        for _ in 1..AYAH_TRIES {
+            a.give_ayah(ayah, &[]);
+            assert_eq!(a.wanted_ayah(&idx).map(|w| w.0), Some(ayah), "wanted again");
+        }
+        a.give_ayah(ayah, &[]);
+        assert_eq!(a.wanted_ayah(&idx), None, "given up");
+        // A new ending starts its count afresh.
+        a.begin_khatam_end(false);
+        let (ayah, _) = a.wanted_ayah(&idx).unwrap();
+        a.give_ayah(ayah, &[]);
+        assert!(a.wanted_ayah(&idx).is_some());
+    }
+
+    #[test]
+    fn a_key_while_the_ending_draws_shows_it_finished() {
+        let mut a = app();
+        let ending = a.screen_rows_ending();
+        a.screen = Screen::Progress { cursor: ending };
+        assert_eq!(a.handle_extra(Event::Select), Some(Action::Redraw { full: true }));
+        let Screen::KhatamEnd { seed, step: 0, preview: true } = a.screen else { panic!("{:?}", a.screen) };
+        a.animate();
+        assert_eq!(a.handle_extra(Event::Next), Some(Action::Redraw { full: true }));
+        assert_eq!(a.screen, Screen::KhatamEnd { seed, step: finale::FINAL, preview: true });
+        assert_eq!(a.frame_delay(), None);
+        // The bookmark key does nothing; any other goes back where it came from.
+        assert_eq!(a.handle_extra(Event::Bookmark), Some(Action::None));
+        a.handle_extra(Event::Select);
+        assert_eq!(a.screen, Screen::Progress { cursor: ending });
+    }
+
+    #[test]
+    fn ordinals() {
+        let v: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111].iter().map(|&n| ordinal(n)).collect();
+        assert_eq!(v, ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "23rd", "101st", "111th"]);
+    }
+
+    impl App {
+        fn screen_rows_ending(&self) -> u8 {
+            self.progress_rows().iter().position(|(id, _)| *id == ProgressRow::Ending).unwrap() as u8
+        }
     }
 }

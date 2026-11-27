@@ -320,6 +320,7 @@ impl App {
                     Action::Redraw { full: true }
                 }
             },
+            Screen::KhatamEnd { seed, step, preview } => self.handle_khatam_end(ev, seed, step, preview),
             Screen::GrayTest => match ev {
                 Event::Bookmark => Action::None,
                 _ => {

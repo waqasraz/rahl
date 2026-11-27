@@ -80,6 +80,12 @@ const HEARTBEAT: &str = "/tmp/rahl.alive";
 static USB_PRODUCT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 const UPDATE_TARBALL: &str = net::UPDATE_TARBALL;
 
+/// Added to an animation frame's wait on the Kobo: its panel driver
+/// refreshes for 400-600 ms after taking a frame.
+const ANIM_PANEL_MS: u64 = 450;
+/// Times a failed animation frame is shown again before moving on.
+const ANIM_RETRIES: u8 = 3;
+
 struct DiskLoader {
     dir: PathBuf,
     paths: Vec<(u16, String)>,
@@ -260,6 +266,25 @@ fn render_screen(app: &App, idx_bytes: &[u8], pages_bin: &[u8], fonts: &FontStor
 }
 
 impl Reader {
+    /// The ayah the khatam ending shows, read from `ayahs.bin` once (an
+    /// unreadable record leaves the ending without its Arabic).
+    fn supply_ayah(&mut self) {
+        let want = match PackIndex::parse(&self.idx_bytes) {
+            Ok(idx) => self.app.wanted_ayah(&idx),
+            Err(_) => None,
+        };
+        let Some((ayah, loc)) = want else { return };
+        let read = || -> std::io::Result<Vec<u8>> {
+            let mut f = File::open(self.loader.dir.join("ayahs.bin"))?;
+            f.seek(SeekFrom::Start(loc.offset as u64))?;
+            let mut buf = vec![0u8; loc.len as usize];
+            f.read_exact(&mut buf)?;
+            Ok(buf)
+        };
+        let bytes = read().unwrap_or_default();
+        self.app.give_ayah(ayah, &bytes);
+    }
+
     /// The shared fonts and the page's own font: what one frame needs.
     fn ensure_page_font(&mut self, p: u16) {
         for id in quran_pack::SHARED_FONTS {
@@ -293,6 +318,7 @@ impl Reader {
             for id in quran_pack::SHARED_FONTS {
                 self.fonts.ensure(id, true, &mut self.loader);
             }
+            self.supply_ayah();
         }
         let Reader { app, idx_bytes, pages_bin, fonts, canvas, cache, curve, threshold, lut, .. } = self;
         let lut = lut.get(&curve.with_dark(app.state.settings.dark), app.state.settings.ink, app.state.settings.onebit, *threshold);
@@ -1969,6 +1995,11 @@ fn main() {
     let mut lines: Vec<String> = Vec::new();
     // Taps on the page wait a moment for a second one (double tap: magnify
     // a line); double_tap_ms=0 in rahl.cfg makes them act at once.
+    // The animating screen's next frame (the khatam ending), once due.
+    let mut anim_due: Option<Instant> = None;
+    // Panel updates of the current animation frame that failed: it is
+    // shown again (up to ANIM_RETRIES) before the animation moves on.
+    let mut anim_failed: u8 = 0;
     let mut taps = TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000));
     let clock_start = Instant::now();
     let clock_ms = || clock_start.elapsed().as_millis() as u32;
@@ -2008,6 +2039,18 @@ fn main() {
         }
         if let Some(d) = taps.due_in(clock_ms()) {
             timeout = timeout.min(d as i32 + 1);
+        }
+        // An animation: its first frame's wait starts after the panel has
+        // taken the last (the driver's refresh runs 400-600 ms on).
+        match (reader.app.frame_delay(), anim_due) {
+            // A failed frame waits to be shown again, the finished one too.
+            (_, Some(_)) if anim_failed > 0 => {}
+            (None, _) => anim_due = None,
+            (Some(ms), None) => anim_due = Some(Instant::now() + Duration::from_millis(ms as u64 + ANIM_PANEL_MS)),
+            (Some(_), Some(_)) => {}
+        }
+        if let Some(d) = anim_due.filter(|_| usb == Usb::Idle) {
+            timeout = timeout.min(d.saturating_duration_since(Instant::now()).as_millis() as i32 + 1);
         }
         watchdog::set(Phase::Idle, 0);
         let n = poll(&mut fds, timeout);
@@ -2225,8 +2268,33 @@ fn main() {
         }
 
         if events.is_empty() {
+            if usb == Usb::Idle && anim_due.is_some_and(|d| Instant::now() >= d) {
+                anim_due = None;
+                // The next frame, or the one whose update failed again.
+                let full = if anim_failed > 0 { reader.app.frame_delay().is_none() } else { reader.app.animate() == Action::Redraw { full: true } };
+                let shown = match reader.frame() {
+                    Ok(lum) => {
+                        fb.blit(&lum);
+                        fb.refresh(full, waveform).map_err(|e| log.line(&format!("refresh failed: {e}"))).is_ok()
+                    }
+                    Err(e) => {
+                        log.line(&format!("render error: {e}"));
+                        false
+                    }
+                };
+                log_panel(&mut fb, &log);
+                if shown || anim_failed >= ANIM_RETRIES {
+                    anim_failed = 0;
+                } else {
+                    anim_failed += 1;
+                    anim_due = Some(Instant::now() + Duration::from_millis(ANIM_PANEL_MS));
+                }
+            }
             continue;
         }
+        // Input during an animation: its next wait starts from this redraw.
+        anim_due = None;
+        anim_failed = 0;
         last_activity = Instant::now();
         // Someone is using it: no going back to sleep after an update.
         sleep_first = false;
@@ -2267,6 +2335,8 @@ fn main() {
 
         let mut redraw: Option<bool> = None;
         reader.app.now = net::now();
+        // When input comes is the device's randomness (the khatam ending's seed).
+        reader.app.entropy = reader.app.entropy.rotate_left(7) ^ t_in.duration_since(clock_start).subsec_nanos() ^ clock_ms().wrapping_mul(0x9E37_79B1);
         for ev in events {
             if let Some(full) = reader.handle(ev, &log) {
                 redraw = Some(redraw.unwrap_or(false) | full);

@@ -433,6 +433,11 @@ pub enum Screen {
     /// The progress, full screen, until any input: back to Reading
     /// progress, or (`celebrate`: a khatam was just completed) the page.
     ProgressView { celebrate: bool },
+    /// The khatam ending (see [`crate::progress::finale`]): its medallion
+    /// drawing itself frame by frame (`step`, moved on by
+    /// [`App::animate`]), then an ayah and a hadith, until any input; then
+    /// the progress (or, `preview`: back to Reading progress).
+    KhatamEnd { seed: u32, step: u8, preview: bool },
     /// Patches of the panel's two grays beside dither scales, to measure
     /// them (see [`crate::output::GrayLevels`]); until any input.
     GrayTest,
@@ -665,6 +670,14 @@ pub struct App {
     /// The memorization records have been fitted to the pack's parts
     /// since the app began (see [`crate::hifz::Hifz::fit`]).
     hifz_fitted: bool,
+    /// Randomness from the frontend (input times, a hardware generator),
+    /// mixed into the khatam ending's seed so no two are alike.
+    pub entropy: u32,
+    /// The khatam ending's ayah: its global index and glyphs, once the
+    /// frontend has read them (see [`App::wanted_ayah`]).
+    khatam_ayah: Option<(u16, Vec<quran_pack::GlyphRec>)>,
+    /// Failed reads of that record (see [`App::give_ayah`]).
+    ayah_misses: u8,
 }
 
 impl App {
@@ -696,6 +709,9 @@ impl App {
             counted: false,
             session: None,
             hifz_fitted: false,
+            entropy: 0,
+            khatam_ayah: None,
+            ayah_misses: 0,
         }
     }
 
@@ -830,7 +846,7 @@ impl App {
     /// to one from another screen deserves a full refresh, as going back to
     /// the page does.
     pub fn full_view(&self) -> bool {
-        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::GrayTest | Screen::HifzMap | Screen::HifzCelebrate { .. } | Screen::HifzDone)
+        matches!(self.screen, Screen::ClockPreview | Screen::ProgressView { .. } | Screen::KhatamEnd { .. } | Screen::GrayTest | Screen::HifzMap | Screen::HifzCelebrate { .. } | Screen::HifzDone)
     }
 
     pub fn page(&self) -> u16 {
@@ -1904,6 +1920,7 @@ impl App {
             Screen::Progress { cursor } => self.render_progress_list(*cursor, fonts, canvas, cache),
             Screen::Goal { cursor } => self.render_goal_list(*cursor, fonts, canvas, cache),
             Screen::ProgressView { celebrate } => self.render_progress_view(idx, canvas, *celebrate),
+            Screen::KhatamEnd { seed, step, .. } => self.render_khatam_end(idx, fonts, canvas, cache, *seed, *step),
             // Drawn by render_extra above.
             Screen::ClockSettings { .. }
             | Screen::Zones { .. }
