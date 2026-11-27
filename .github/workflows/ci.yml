@@ -94,6 +94,9 @@ jobs:
             out/kobo/glohd/KoboRoot.tgz
             out/kobo/glohd/restore-KoboRoot.tgz
           if-no-files-found: error
+          # Only this run's publish and release jobs read them: 3 days leaves
+          # time to re-run a failed job, without filling the storage quota.
+          retention-days: 3
 
   firmware:
     name: X4 firmware
@@ -150,6 +153,9 @@ jobs:
           name: firmware
           path: out/fw
           if-no-files-found: error
+          # Only this run's publish and release jobs read them: 3 days leaves
+          # time to re-run a failed job, without filling the storage quota.
+          retention-days: 3
 
   # The whole Quran pack (all 604 pages, fonts, sleep cards) for the release,
   # zipped per device so a card needs no build. The page data and fonts
@@ -204,6 +210,9 @@ jobs:
           path: out/zips
           compression-level: 0
           if-no-files-found: error
+          # Only this run's publish and release jobs read them: 3 days leaves
+          # time to re-run a failed job, without filling the storage quota.
+          retention-days: 3
 
   publish:
     name: Publish to the update server
