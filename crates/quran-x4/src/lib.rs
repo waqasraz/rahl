@@ -522,6 +522,9 @@ pub struct Reader {
     taps: TapGate,
     /// The last page record read, for the magnifier's line steps.
     record: Option<(u16, Vec<u8>)>,
+    /// When the animating screen's next frame is due (`millis`), once the
+    /// panel has shown the last one (see [`Reader::anim_poll`]).
+    anim_due: Option<u32>,
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -647,7 +650,48 @@ impl Reader {
             // double_tap_ms=0 in rahl.cfg: taps act at once, no zooming by touch.
             taps: TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000)),
             record: None,
+            anim_due: None,
         })
+    }
+
+    /// The ayah the khatam ending shows, read from `ayahs.bin` once (an
+    /// unreadable record leaves the ending without its Arabic).
+    fn supply_ayah(&mut self) {
+        let want = match PackIndex::parse(&self.idx_bytes) {
+            Ok(idx) => self.app.wanted_ayah(&idx),
+            Err(_) => None,
+        };
+        if let Some((ayah, loc)) = want {
+            let bytes = read_range(&format!("{PACK_DIR}/ayahs.bin"), loc.offset as usize, loc.len as usize);
+            if bytes.is_none() {
+                log("ayahs.bin: read failed");
+            }
+            self.app.give_ayah(ayah, bytes.as_deref().unwrap_or(&[]));
+        }
+    }
+
+    /// An animating screen (the khatam ending): `RESULT_HELD` while it
+    /// runs, so the loop keeps ticking; the next frame `FRAME_MS` after
+    /// the panel showed the last (the first tick after a redraw starts the
+    /// wait).
+    fn anim_poll(&mut self, now: u32) -> i32 {
+        let Some(delay) = self.app.frame_delay() else {
+            self.anim_due = None;
+            return 0;
+        };
+        match self.anim_due {
+            None => {
+                self.anim_due = Some(now.wrapping_add(delay));
+                RESULT_HELD
+            }
+            Some(due) if now.wrapping_sub(due) as i32 >= 0 => {
+                self.anim_due = None;
+                let full = self.app.animate() == Action::Redraw { full: true };
+                let more = if self.app.frame_delay().is_some() { RESULT_HELD } else { 0 };
+                RESULT_REDRAW | if full { RESULT_FULL } else { 0 } | more
+            }
+            Some(_) => RESULT_HELD,
+        }
     }
 
     /// The shared fonts and the page's own font: what one frame needs.
@@ -766,6 +810,7 @@ impl Reader {
             for id in quran_pack::SHARED_FONTS {
                 self.fonts.ensure(id, true, &mut self.loader);
             }
+            self.supply_ayah();
         }
         let app = self.app.clone();
         let frame = Rc::new(self.render_app(&app)?);
@@ -1322,9 +1367,17 @@ pub unsafe extern "C" fn rahl_event_at(r: *mut Reader, ev: i32, a: i32, b: i32, 
     // A tap on the page waits to see whether it is the first of a double
     // tap (the gate hands back what is due now, held taps first).
     let hold = reader.app.holds_taps();
+    // When input comes is the device's randomness (the khatam ending's seed).
+    reader.app.entropy = reader.app.entropy.rotate_left(7) ^ at_ms ^ millis().wrapping_mul(0x9E37_79B1);
     let mut out = 0;
     for ev in reader.taps.feed_at(ev, at_ms, millis(), hold).into_iter().flatten() {
         out |= result_bits(reader.handle(ev));
+    }
+    // An animation begun (or skipped to its end): its frames come by ticks,
+    // the wait starting once this redraw is on the panel.
+    reader.anim_due = None;
+    if reader.app.frame_delay().is_some() {
+        out |= RESULT_HELD;
     }
     out | if reader.taps.pending() { RESULT_HELD } else { 0 }
 }
@@ -1348,6 +1401,7 @@ pub unsafe extern "C" fn rahl_tick(r: *mut Reader) -> i32 {
         Some(ev) => result_bits(reader.handle(ev)),
         None => 0,
     };
+    let out = out | reader.anim_poll(millis());
     out | if reader.taps.pending() { RESULT_HELD } else { 0 }
 }
 
@@ -1949,6 +2003,42 @@ mod tests {
             assert_ne!(rahl_event(r, EV_BOOKMARK, 0, 0) & RESULT_REDRAW, 0);
             assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
             assert_eq!(base, before);
+            rahl_close(r);
+        }
+    }
+
+    #[test]
+    fn the_khatam_ending_animates_by_ticks_and_reads_its_ayah() {
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        let (mut base, mut lsb, mut msb) = buffers();
+        unsafe {
+            (*r).app.screen = Screen::Progress { cursor: 0 };
+            // The Reading progress rows end with the ending's preview.
+            assert_ne!(rahl_event(r, EV_UP, 0, 0) & RESULT_REDRAW, 0);
+            let out = rahl_event(r, EV_SELECT, 0, 0);
+            assert!(matches!((*r).app.screen, Screen::KhatamEnd { step: 0, .. }), "{:?}", (*r).app.screen);
+            assert_eq!(out & (RESULT_REDRAW | RESULT_FULL | RESULT_HELD), RESULT_REDRAW | RESULT_FULL | RESULT_HELD);
+            assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+            let idx = PackIndex::parse(&(*r).idx_bytes).unwrap();
+            assert_eq!((*r).app.wanted_ayah(&idx), None, "the render read the ayah");
+            let (mut frames, mut last) = (1, out);
+            let t0 = millis();
+            while last & RESULT_HELD != 0 {
+                assert!(millis() - t0 < 20_000, "the animation never ended");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                last = rahl_tick(r);
+                if last & RESULT_REDRAW != 0 {
+                    frames += 1;
+                    let before = base.clone();
+                    assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
+                    assert_ne!(base, before, "frame {frames} drew the same");
+                }
+            }
+            assert_eq!(frames, quran_core::progress::finale::FINAL as i32 + 1);
+            assert_ne!(last & RESULT_FULL, 0, "the finished screen comes with a full refresh");
+            // A key now goes back to Reading progress.
+            assert_ne!(rahl_event(r, EV_SELECT, 0, 0) & RESULT_REDRAW, 0);
+            assert!(matches!((*r).app.screen, Screen::Progress { .. }));
             rahl_close(r);
         }
     }

@@ -222,6 +222,11 @@ impl Sim {
     /// Render the current screen; returns luminance pixels and the time taken.
     fn render(&mut self) -> Result<(Vec<u8>, f64)> {
         self.ensure_fonts();
+        // The khatam ending's ayah, from ayahs.bin.
+        if let Some((ayah, loc)) = self.app.wanted_ayah(&PackIndex::parse(&self.idx_bytes)?) {
+            let bin = std::fs::read(self.loader.dir.join("ayahs.bin")).unwrap_or_default();
+            self.app.give_ayah(ayah, bin.get(loc.offset as usize..(loc.offset + loc.len) as usize).unwrap_or(&[]));
+        }
         let t0 = Instant::now();
         // Borrow the pack bytes and fonts immutably, canvas/cache mutably.
         let Sim { idx_bytes, pages_bin, fonts, cache, app, canvas, .. } = self;
@@ -374,6 +379,8 @@ impl Sim {
     /// Apply an event as a device would (keypad taps on Go to page, word
     /// taps while listening); true when the screen must be drawn again.
     fn handle(&mut self, ev: Event) -> bool {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        self.app.entropy = self.app.entropy.rotate_left(7) ^ nanos;
         // The page's fonts, for a listening session's word taps: events may
         // come before any render.
         if self.app.wants_words() {
@@ -674,6 +681,7 @@ fn main() -> Result<()> {
     // Clicks on the page wait a moment for a second one (double click =
     // double tap: magnify a line).
     let mut taps = quran_core::TapGate::default();
+    let mut anim_due: Option<Instant> = None;
     let started = Instant::now();
     let clock_ms = || started.elapsed().as_millis() as u32;
     // Draw a w×h luminance screen at the window's top-left, gray around it.
@@ -849,6 +857,18 @@ fn main() -> Result<()> {
             let before = sim.app.page();
             dirty |= sim.handle(ev);
             page_turned |= sim.app.page() != before;
+        }
+        // An animating screen (the khatam ending): the next frame once due,
+        // with a pause standing in for the panel's refresh.
+        match (sim.app.frame_delay(), anim_due) {
+            (None, _) => anim_due = None,
+            (Some(ms), None) if !dirty => anim_due = Some(Instant::now() + std::time::Duration::from_millis(ms as u64 + 400)),
+            _ => {}
+        }
+        if anim_due.is_some_and(|d| Instant::now() >= d) {
+            anim_due = None;
+            sim.app.animate();
+            dirty = true;
         }
 
         // Work the app asked for: show its "working" screen, do it, answer.

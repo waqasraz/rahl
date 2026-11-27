@@ -17,6 +17,8 @@
 //! date is reckoned at; the screen shows the day's pages against it.
 
 pub mod face;
+pub mod finale;
+mod hadith_en;
 
 use alloc::string::String;
 use alloc::vec::Vec;
