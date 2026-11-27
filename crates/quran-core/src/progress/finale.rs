@@ -101,21 +101,26 @@ pub fn hadith(seed: u32) -> &'static HadithEn {
 }
 
 /// The ayah (global 0-based index) of the ending seeded `seed`: drawn at
-/// random over the whole Quran, again until one fits the screen.
-pub fn ayah(seed: u32, idx: &PackIndex<'_>) -> u16 {
+/// random over the whole Quran, again until one fits the screen; after
+/// 200 misses, the first that fits from the last draw on. `None` when no
+/// ayah of the pack fits (the ending shows none).
+pub fn ayah(seed: u32, idx: &PackIndex<'_>) -> Option<u16> {
     let mut r = Rng::new(seed ^ 0xA7A4_0001);
-    let n = idx.ayah_count().max(1) as u32;
-    let mut first = None;
+    let n = idx.ayah_count();
+    if n == 0 {
+        return None;
+    }
+    let fits = |a: u16| {
+        idx.ayah_idx(a).is_ok_and(|rec| AYAH_GLYPHS.contains(&((rec.loc.len as usize).saturating_sub(AYAH_HEADER_SIZE) / GLYPH_REC_SIZE)))
+    };
+    let mut a = 0;
     for _ in 0..200 {
-        let a = r.below(n) as u16;
-        first.get_or_insert(a);
-        let Ok(rec) = idx.ayah_idx(a) else { continue };
-        let glyphs = (rec.loc.len as usize).saturating_sub(AYAH_HEADER_SIZE) / GLYPH_REC_SIZE;
-        if AYAH_GLYPHS.contains(&glyphs) {
-            return a;
+        a = r.below(n as u32) as u16;
+        if fits(a) {
+            return Some(a);
         }
     }
-    first.unwrap_or(0)
+    (0..n).map(|i| ((a as u32 + i as u32) % n as u32) as u16).find(|&a| fits(a))
 }
 
 // --------------------------------------------------------------- the art
@@ -350,7 +355,7 @@ impl Art {
             }
             Motif::Petals { fat } => {
                 for j in 0..n {
-                    petal_path(&mut p, cx, cy, r0, r1, angle(self.rot, j, n), fat * PI / n as f32);
+                    petal_path(&mut p, cx, cy, r0, r1, angle(self.rot, j, n), fat * PI / n as f32, false);
                 }
             }
             Motif::Diamonds => {
@@ -400,14 +405,13 @@ fn element(canvas: &mut Canvas, g: &Geo, motif: Motif, j: u32) {
             stroke(canvas, &pts, w);
         }
         Motif::Petals { fat } => {
+            // Outline: the petal with itself shrunk as a hole, so what is
+            // inside (the finished screen's gray) stays.
             let mut p = Path::new();
-            petal_path(&mut p, cx, cy, g.r0, g.r1, a, fat * PI / n as f32);
-            // Outline: the petal minus itself shrunk.
-            p.fill(canvas, BLACK, Mode::Over);
-            let mut inner = Path::new();
+            petal_path(&mut p, cx, cy, g.r0, g.r1, a, fat * PI / n as f32, false);
             let shrink = w * 1.2;
-            petal_path(&mut inner, cx, cy, g.r0 + shrink * 1.6, g.r1 - shrink * 1.6, a, (fat * PI / n as f32) * 0.62);
-            inner.fill(canvas, 255, Mode::Erase);
+            petal_path(&mut p, cx, cy, g.r0 + shrink * 1.6, g.r1 - shrink * 1.6, a, (fat * PI / n as f32) * 0.62, true);
+            p.fill(canvas, BLACK, Mode::Over);
         }
         Motif::Interlace => {
             let p0 = polar(cx, cy, g.r1, a);
@@ -496,16 +500,18 @@ fn heart_inner(n: u32, k: u32) -> f32 {
 }
 
 /// A lens from radius `r0` to `r1` along angle `a`, `half` radians wide
-/// at its middle.
-fn petal_path(p: &mut Path, cx: f32, cy: f32, r0: f32, r1: f32, a: f32, half: f32) {
+/// at its middle; `reverse` winds it the other way (a hole).
+#[allow(clippy::too_many_arguments)]
+fn petal_path(p: &mut Path, cx: f32, cy: f32, r0: f32, r1: f32, a: f32, half: f32, reverse: bool) {
     let rm = (r0 + r1) / 2.0;
     let (x0, y0) = polar(cx, cy, r0, a);
     let (x1, y1) = polar(cx, cy, r1, a);
     let (lx, ly) = polar(cx, cy, rm / libm::cosf(half).max(0.3), a - half * 1.6);
     let (rx, ry) = polar(cx, cy, rm / libm::cosf(half).max(0.3), a + half * 1.6);
+    let ((ax, ay), (bx, by)) = if reverse { ((rx, ry), (lx, ly)) } else { ((lx, ly), (rx, ry)) };
     p.move_to(x0, y0);
-    p.quad_to(lx, ly, x1, y1);
-    p.quad_to(rx, ry, x0, y0);
+    p.quad_to(ax, ay, x1, y1);
+    p.quad_to(bx, by, x0, y0);
     p.close();
 }
 
@@ -610,12 +616,19 @@ pub fn draw(canvas: &mut Canvas, fonts: &dyn FontSource, cache: &mut GlyphCache,
     if step < AYAH_STEP {
         return;
     }
-    // The ayah, in the Mushaf's type, and where it is.
+    // The ayah, in the Mushaf's type, and where it is. The rule between
+    // them: the hadith with its narrator and source always fits whole at
+    // its smallest size (and the hint under it), so the ayah gets at most
+    // what that leaves, and is set smaller to fit it.
     let bottom = f.y + f.h - 8.0 * s;
-    let ayah_room = if f.landscape() { f.h * 0.36 } else { f.h * 0.17 };
+    let hint = 11.5 * s;
+    let refs = 13.0 * s;
+    let src = format!("Narrated by {} - Sahih al-Bukhari {}", words.hadith.narrator, words.hadith.number);
+    let (_, _, hadith_min) = hadith_block(words.hadith.text, &src, MIN_HADITH * s, col_w);
+    let below = 4.0 * s + refs * 2.2 + 14.0 * s + hadith_min + hint * 2.2;
+    let ayah_room = (if f.landscape() { f.h * 0.36 } else { f.h * 0.17 }).min(bottom - y - below).max(0.0);
     let used = draw_ayah(canvas, fonts, cache, words.ayah, col_x0, col_x1, y, y + ayah_room, s);
     y = used + 4.0 * s;
-    let refs = 13.0 * s;
     centred(canvas, &words.ayah_ref, col_cx, y, refs, gray(DARK));
     y += refs * 2.2;
     if !finished {
@@ -629,16 +642,12 @@ pub fn draw(canvas: &mut Canvas, fonts: &dyn FontSource, cache: &mut GlyphCache,
     vector::star8(col_cx, mid, 6.0 * s, 0.0).fill(canvas, BLACK, Mode::Over);
     y += 14.0 * s;
     // The hadith, as large as fits above the hint.
-    let hint = 11.5 * s;
     let room = bottom - hint * 2.2 - y;
-    let src = format!("Narrated by {} - Sahih al-Bukhari {}", words.hadith.narrator, words.hadith.number);
     let mut size = 16.0 * s;
     let (lines, src_lines, h) = loop {
-        let lines = wrap(words.hadith.text, size, col_w);
-        let src_lines = wrap(&src, size * 0.8, col_w);
-        let h = lines.len() as f32 * size * 1.45 + size * 0.5 + src_lines.len() as f32 * size * 0.8 * 1.45;
-        if h <= room || size <= MIN_HADITH * s {
-            break (lines, src_lines, h);
+        let block = hadith_block(words.hadith.text, &src, size, col_w);
+        if block.2 <= room || size <= MIN_HADITH * s {
+            break block;
         }
         size -= 0.5 * s;
     };
@@ -657,6 +666,14 @@ pub fn draw(canvas: &mut Canvas, fonts: &dyn FontSource, cache: &mut GlyphCache,
     }
 }
 
+/// The hadith's lines and its source's at `size`, and their height.
+fn hadith_block(text: &str, src: &str, size: f32, col_w: f32) -> (Vec<String>, Vec<String>, f32) {
+    let lines = wrap(text, size, col_w);
+    let src_lines = wrap(src, size * 0.8, col_w);
+    let h = lines.len() as f32 * size * 1.45 + size * 0.5 + src_lines.len() as f32 * size * 0.8 * 1.45;
+    (lines, src_lines, h)
+}
+
 /// The smallest the hadith is set (px on the X4), to stay readable.
 const MIN_HADITH: f32 = 12.5;
 
@@ -666,7 +683,7 @@ const MIN_HADITH: f32 = 12.5;
 #[allow(clippy::too_many_arguments)]
 fn draw_ayah(canvas: &mut Canvas, fonts: &dyn FontSource, cache: &mut GlyphCache, glyphs: &[GlyphRec], left: f32, right: f32, top: f32, bottom: f32, s: f32) -> f32 {
     let Some(hafs) = fonts.face(FONT_ID_HAFS) else { return top };
-    if glyphs.is_empty() {
+    if glyphs.is_empty() || bottom <= top {
         return top;
     }
     let upem = hafs.units_per_em();
@@ -777,6 +794,38 @@ mod tests {
             let mut c = Canvas::new(300, 300);
             art.draw(&mut c, 150.0, 150.0, 100.0, FINAL);
             assert!(c.data.iter().any(|&v| v == DARK), "the finished medallion has its gray heart");
+        }
+    }
+
+    #[test]
+    fn finished_petals_keep_their_gray() {
+        let mut found = 0;
+        for seed in 0..400u32 {
+            let art = Art::new(mix(&[seed, 11]));
+            let Some(l) = art.layers.iter().find(|l| matches!(l.motif, Motif::Petals { .. }) && l.fill != 0) else { continue };
+            let mut c = Canvas::new(300, 300);
+            art.draw(&mut c, 150.0, 150.0, 100.0, FINAL);
+            // The middle of the first petal.
+            let (x, y) = polar(150.0, 150.0, (l.r0 + l.r1) / 2.0 * 100.0, angle(art.rot, 0, art.n));
+            let v = c.data[y as usize * 300 + x as usize];
+            assert!(v == l.fill || v == BLACK, "seed {seed}: petal middle is {v}, not its fill {}", l.fill);
+            found += 1;
+        }
+        assert!(found > 5, "{found}");
+    }
+
+    #[test]
+    fn the_hadith_and_its_source_fit_however_long_the_ayah() {
+        // Every hadith beside a long ayah: the ayah gives way.
+        let f = Frame { x: 8.0, y: 10.0, w: 464.0, h: 786.0 };
+        let s = f.s();
+        for h in HADITH_EN.iter() {
+            let src = format!("Narrated by {} - Sahih al-Bukhari {}", h.narrator, h.number);
+            let (_, _, min_h) = hadith_block(h.text, &src, MIN_HADITH * s, f.w - 44.0 * s);
+            // Below the medallion, the reference, divider and hint.
+            let top = f.y + 92.0 * s + (f.w * 0.27).min(f.h * 0.15) * 2.72;
+            let left = f.y + f.h - 8.0 * s - top - (4.0 * s + 13.0 * s * 2.2 + 14.0 * s + 11.5 * s * 2.2);
+            assert!(min_h < left - 60.0, "hadith {} leaves the ayah {:.0} px", h.number, left - min_h);
         }
     }
 

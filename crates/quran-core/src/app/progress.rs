@@ -30,6 +30,9 @@ use quran_pack::PAGE_COUNT;
 /// turned twice by mistake). Reading a Mushaf page takes a minute or more.
 pub const MIN_READ_S: i64 = 20;
 
+/// Reads of the khatam ending's ayah record before it goes without one.
+pub const AYAH_TRIES: u8 = 3;
+
 /// Rows of the Reading progress screen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ProgressRow {
@@ -355,6 +358,7 @@ impl App {
         // The next ending, even from the same moment, differs.
         self.entropy = finale::mix(&[self.entropy, seed]);
         self.khatam_ayah = None;
+        self.ayah_misses = 0;
         self.screen = Screen::KhatamEnd { seed, step: 0, preview };
         Action::Redraw { full: true }
     }
@@ -365,16 +369,24 @@ impl App {
     /// before it renders.
     pub fn wanted_ayah(&self, idx: &PackIndex<'_>) -> Option<(u16, quran_pack::Loc)> {
         let Screen::KhatamEnd { seed, .. } = self.screen else { return None };
-        let a = finale::ayah(seed, idx);
+        let a = finale::ayah(seed, idx)?;
         if self.khatam_ayah.as_ref().is_some_and(|(have, _)| *have == a) {
             return None;
         }
         Some((a, idx.ayah_idx(a).ok()?.loc))
     }
 
-    /// The `ayahs.bin` record of ayah `ayah` (see [`wanted_ayah`](Self::wanted_ayah)).
+    /// The `ayahs.bin` record of ayah `ayah` (see [`wanted_ayah`](Self::wanted_ayah)),
+    /// or empty when it could not be read: then it is wanted again on the
+    /// next frame, up to [`AYAH_TRIES`] reads, and the ending goes without.
     pub fn give_ayah(&mut self, ayah: u16, record: &[u8]) {
-        let glyphs = quran_pack::AyahData::parse(record).map(|d| d.glyphs().collect()).unwrap_or_default();
+        let glyphs: Vec<quran_pack::GlyphRec> = quran_pack::AyahData::parse(record).map(|d| d.glyphs().collect()).unwrap_or_default();
+        if glyphs.is_empty() {
+            self.ayah_misses = self.ayah_misses.saturating_add(1);
+            if self.ayah_misses < AYAH_TRIES {
+                return;
+            }
+        }
         self.khatam_ayah = Some((ayah, glyphs));
     }
 
@@ -425,16 +437,16 @@ impl App {
             h: (c.height - c.margin_top - c.margin_bottom) as f32,
         };
         let a = finale::ayah(seed, idx);
-        let glyphs: &[quran_pack::GlyphRec] = match &self.khatam_ayah {
-            Some((have, g)) if *have == a => g,
+        let glyphs: &[quran_pack::GlyphRec] = match (&self.khatam_ayah, a) {
+            (Some((have, g)), Some(a)) if *have == a => g,
             _ => &[],
         };
-        let ayah_ref = match idx.ayah_idx(a) {
-            Ok(r) => {
+        let ayah_ref = match a.map(|a| idx.ayah_idx(a)) {
+            Some(Ok(r)) => {
                 let name = idx.surah(r.surah as u16).map(|s| s.name).unwrap_or_default();
                 format!("{name} {}:{}", r.surah, r.ayah)
             }
-            Err(_) => String::new(),
+            _ => String::new(),
         };
         let p = &self.state.progress;
         let mut subtitle = match self.screen {
@@ -1054,6 +1066,41 @@ mod tests {
         // Even at the same moment, every ending is new.
         assert_eq!(seeds.len(), 50);
         assert!(ayahs.len() > 30, "{}", ayahs.len());
+    }
+
+    #[test]
+    fn the_ending_finds_the_one_ayah_that_fits_or_goes_without() {
+        let one = ayah_pack(quran_pack::AYAH_COUNT, |i| if i == 4321 { 40 } else { 400 });
+        let idx = quran_pack::PackIndex::parse(&one.idx).unwrap();
+        for seed in 0..20 {
+            assert_eq!(finale::ayah(seed, &idx), Some(4321));
+        }
+        let none = ayah_pack(quran_pack::AYAH_COUNT, |_| 400);
+        let idx = quran_pack::PackIndex::parse(&none.idx).unwrap();
+        assert_eq!(finale::ayah(7, &idx), None);
+        let mut a = app();
+        a.begin_khatam_end(true);
+        assert_eq!(a.wanted_ayah(&idx), None);
+    }
+
+    #[test]
+    fn an_ayah_that_failed_to_read_is_read_again_a_few_times() {
+        let pack = ayah_pack(quran_pack::AYAH_COUNT, |_| 40);
+        let idx = quran_pack::PackIndex::parse(&pack.idx).unwrap();
+        let mut a = app();
+        a.begin_khatam_end(false);
+        let (ayah, _) = a.wanted_ayah(&idx).unwrap();
+        for _ in 1..AYAH_TRIES {
+            a.give_ayah(ayah, &[]);
+            assert_eq!(a.wanted_ayah(&idx).map(|w| w.0), Some(ayah), "wanted again");
+        }
+        a.give_ayah(ayah, &[]);
+        assert_eq!(a.wanted_ayah(&idx), None, "given up");
+        // A new ending starts its count afresh.
+        a.begin_khatam_end(false);
+        let (ayah, _) = a.wanted_ayah(&idx).unwrap();
+        a.give_ayah(ayah, &[]);
+        assert!(a.wanted_ayah(&idx).is_some());
     }
 
     #[test]

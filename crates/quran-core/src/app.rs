@@ -676,6 +676,8 @@ pub struct App {
     /// The khatam ending's ayah: its global index and glyphs, once the
     /// frontend has read them (see [`App::wanted_ayah`]).
     khatam_ayah: Option<(u16, Vec<quran_pack::GlyphRec>)>,
+    /// Failed reads of that record (see [`App::give_ayah`]).
+    ayah_misses: u8,
 }
 
 impl App {
@@ -709,6 +711,7 @@ impl App {
             hifz_fitted: false,
             entropy: 0,
             khatam_ayah: None,
+            ayah_misses: 0,
         }
     }
 
