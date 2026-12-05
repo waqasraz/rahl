@@ -8,6 +8,29 @@ crisp, fast rendering of the Madinah Mushaf. See `REQUIREMENTS.md`.
 Or download a build from the [Releases page](https://github.com/waqasraz/rahl/releases)
 and follow [docs/flashing.md](docs/flashing.md) (X4, Kobo Mini / Glo HD).
 
+<table>
+  <tr>
+    <td align="center" width="33%"><img src="docs/images/x4/reading.png" width="260" alt="A page of the Madinah Mushaf on the X4 Pro"></td>
+    <td align="center" width="33%"><img src="docs/images/x4/progress.png" width="260" alt="Reading progress: khatam percentage, today's goal, finish date, the week's pages and the streak"></td>
+    <td align="center" width="33%"><img src="docs/images/x4/memorize-map.png" width="260" alt="Memorize progress map: the surahs of Juz Amma as stones"></td>
+  </tr>
+  <tr>
+    <td align="center"><b>Read</b><br>The Madinah Mushaf in four tones of gray; the header counts today's goal.</td>
+    <td align="center"><b>Track every day</b><br>Khatam, today's pages, the finish date at your pace, the week and the streak.</td>
+    <td align="center"><b>Memorize</b><br>Lessons and scheduled reviews; every surah of Juz Amma a stone on the map.</td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/images/x4/sideways.png" width="540" alt="The sideways view: larger text, each page in three screens"></td>
+    <td align="center"><img src="docs/images/x4/listen.png" width="260" alt="Review with a listener: a slipped word is boxed"></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><b>Sideways</b><br>Turn it on its side for 71% larger text, each page in three screens.</td>
+    <td align="center"><b>Review with a listener</b><br>A parent or teacher taps any word that slips.</td>
+  </tr>
+</table>
+
+<sub>Every picture is the X4 Pro's own panel, read back over USB with a developer build (docs/x4.md, "Developer USB").</sub>
+
 ## Layout
 
 ```
@@ -137,6 +160,8 @@ anything. docs/ota.md has the details, including the first install over USB.
 
 ## Reading progress
 
+<img src="docs/images/x4/progress-sideways.png" width="560" alt="The progress screen in the sideways view">
+
 Menu → Reading progress follows the reading (`quran_core::progress`). A
 page counts when the reader turns on from it after at least 20 seconds on
 it, so flipping through to find a place does not. The khatam follows the
@@ -177,6 +202,8 @@ quran-sim --example progress_preview` renders its states for the X4 (also
 sideways) and the Kobo.
 
 ## Memorize
+
+<img src="docs/images/x4/memorize.png" width="240" alt="The Memorize dashboard"> <img src="docs/images/x4/stamp.png" width="240" alt="After a listening review: confirm memorized, not yet, or don't count it">
 
 Menu → Memorize helps a learner keep up hifz (`quran_core::hifz`, the
 screens in `quran_core::app::hifz`). Settings & goals → What to memorize picks the
@@ -312,7 +339,6 @@ the arrow keys and swipes move it a line, and Esc or another double-click
 ends it. `--events dtap:X:Y,tap:X:Y` does the same headless.
 The title bar shows the page, render time, glyph cache size and loaded fonts.
 
-## Tests
 ## Tests
 
 ```sh

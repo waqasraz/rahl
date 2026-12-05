@@ -2,5 +2,7 @@
 /data/
 /out/
 *.png
+# README pictures (panel shots from tools/x4dev.py)
+!/docs/images/**/*.png
 /firmware/.pio/
 __pycache__/
