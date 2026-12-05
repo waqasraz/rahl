@@ -10,7 +10,12 @@ back (firmware env x4pro-dev / x4c-dev; docs/x4.md, "Developer USB").
     python3 tools/x4dev.py run demo.x4 --out out/x4shots
 
 A `run` script has one command per line (# comments): the commands above,
-`shot NAME` (saved as OUT/NAME.png) and `wait SECONDS`.
+`shot NAME [left|right]` (saved as OUT/NAME.png) and `wait SECONDS`.
+
+Shots come out as the panel stands in portrait. A screen of the sideways
+view (Settings -> Sideways) needs --turn left or right, as set there, to
+stand upright (`shot NAME left` in a script); with --turn, `tap X Y` takes
+the point on such an upright shot.
 
 Shots are portrait PNGs of the planes on the panel. --look panel (default)
 gives the grays the X4 Pro's panel shows (measured: light 81 %, dark 93 %
@@ -104,6 +109,17 @@ class Port:
         raise RuntimeError("no intact shot after %d tries" % tries)
 
 
+def turn_tap(line, turn):
+    """`tap X Y` / `dtap X Y` given on an upright sideways shot (800 x 480)
+    into the portrait pixels the reader takes."""
+    parts = line.split()
+    if not turn or parts[0] not in ("tap", "dtap") or len(parts) != 3:
+        return line
+    x, y = int(parts[1]), int(parts[2])
+    px, py = (479 - y, x) if turn == "left" else (y, 799 - x)
+    return "%s %d %d" % (parts[0], px, py)
+
+
 def find_port():
     ports = sorted(glob.glob("/dev/cu.usbmodem*") + glob.glob("/dev/ttyACM*"))
     if not ports:
@@ -111,7 +127,7 @@ def find_port():
     return ports[0]
 
 
-def to_image(w, h, rot, gray, data, look):
+def to_image(w, h, rot, gray, data, look, turn=None):
     import numpy as np
     from PIL import Image
 
@@ -131,17 +147,21 @@ def to_image(w, h, rot, gray, data, look):
         lum = lum[::-1, :].T
     elif rot == ROT_CCW:  # panel x = (w-1) - y, panel y = x
         lum = lum[:, ::-1].T
+    if turn == "left":  # the device turned counter-clockwise: its up is our right
+        lum = np.rot90(lum, 1)
+    elif turn == "right":
+        lum = np.rot90(lum, -1)
     return Image.fromarray(np.ascontiguousarray(lum), "L")
 
 
-def save_shot(port, path, look):
-    img = to_image(*port.shot(), look)
+def save_shot(port, path, look, turn=None):
+    img = to_image(*port.shot(), look, turn)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     img.save(path)
     print("saved", path, "%dx%d" % img.size)
 
 
-def run_script(port, path, out, look, pause):
+def run_script(port, path, out, look, pause, turn=None):
     with open(path, encoding="utf-8") as f:
         lines = [ln.split("#", 1)[0].strip() for ln in f]
     for ln in lines:
@@ -149,12 +169,14 @@ def run_script(port, path, out, look, pause):
             continue
         word, _, rest = ln.partition(" ")
         if word == "shot":
-            save_shot(port, os.path.join(out, (rest.strip() or "shot") + ".png"), look)
+            parts = rest.split()
+            name = parts[0] if parts else "shot"
+            save_shot(port, os.path.join(out, name + ".png"), look, parts[1] if len(parts) > 1 else turn)
         elif word == "wait":
             time.sleep(float(rest))
         else:
             print(">", ln)
-            port.command(ln, timeout=120)
+            port.command(turn_tap(ln, turn), timeout=120)
             time.sleep(pause)  # the gray pass and the panel settle
 
 
@@ -165,17 +187,18 @@ def main():
     ap.add_argument("--port", help="serial port (default: the first /dev/cu.usbmodem*)")
     ap.add_argument("--out", default="out/x4shots", help="where `run` saves its shots")
     ap.add_argument("--look", choices=sorted(LOOKS), default="panel")
+    ap.add_argument("--turn", choices=["left", "right"], help="a sideways-view screen: how the device is turned")
     ap.add_argument("--pause", type=float, default=0.3, help="seconds after each input in `run`")
     ap.add_argument("-v", "--verbose", action="store_true", help="show the reader's log lines")
     a = ap.parse_args()
     port = Port(a.port or find_port(), a.verbose)
     cmd = a.cmd
     if cmd[0] == "shot":
-        save_shot(port, cmd[1] if len(cmd) > 1 else os.path.join(a.out, "shot.png"), a.look)
+        save_shot(port, cmd[1] if len(cmd) > 1 else os.path.join(a.out, "shot.png"), a.look, a.turn)
     elif cmd[0] == "run":
-        run_script(port, cmd[1], a.out, a.look, a.pause)
+        run_script(port, cmd[1], a.out, a.look, a.pause, a.turn)
     else:
-        print(port.command(" ".join(cmd), timeout=120))
+        print(port.command(turn_tap(" ".join(cmd), a.turn), timeout=120))
 
 
 if __name__ == "__main__":
