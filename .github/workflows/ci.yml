@@ -130,6 +130,11 @@ jobs:
           workspaces: ". -> target/xtensa"
           key: xtensa
       - name: Toolchains
+        # espup asks the GitHub API for the esp toolchain release. Without a
+        # token it shares the runner IP's 60-an-hour limit and fails whenever
+        # the cache key changes (platformio.ini). The token can only read.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           pip install platformio
           if ! rustup run esp rustc --version >/dev/null 2>&1; then
