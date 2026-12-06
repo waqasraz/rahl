@@ -1,141 +1,39 @@
-# Raḥl — Quran reader for the Xteink X4 Pro (and Kobo)
+# Raḥl
 
-Offline Quran reader firmware (Rust app, C drivers) whose only job is correct,
-crisp, fast rendering of the Madinah Mushaf. See `REQUIREMENTS.md`.
+An offline Quran reader for e-ink: the Xteink X4 Pro and Classic, and the
+Kobo Mini and Glo HD. It shows the Madinah Mushaf (the 1441H print), all
+604 pages, crisp and fast; it keeps count of your daily reading; and it
+helps you memorize, with reviews it schedules for you and a parent or
+teacher listening. No account, and no internet needed to read.
+
+<p align="center">
+  <a href="docs/media/rahl-demo.mp4"><img src="docs/media/rahl-demo.gif" width="800" alt="Raḥl on the X4 Pro: reading a page, the sideways view, the daily goal and progress screen, then a Memorize review with a listener"></a>
+</p>
+
+<sub>Every frame is the X4 Pro's own panel, read back over USB with a developer build of the firmware.</sub>
 
 **Install it yourself:** on an Xteink X4 Pro / Classic, open the
 [web installer](https://rahl-ota-production.up.railway.app/flash) in Chrome or Edge.
 Or download a build from the [Releases page](https://github.com/waqasraz/rahl/releases)
 and follow [docs/flashing.md](docs/flashing.md) (X4, Kobo Mini / Glo HD).
 
-## Layout
+**Contents:** [Reading](#reading) · [Reading progress](#reading-progress) ·
+[Memorize](#memorize) · [Clock, Wi-Fi and updates](#clock-wi-fi-and-updates) ·
+[Developing](#developing) · [License](#license)
 
-```
-crates/quran-pack    render-pack format: records, zero-copy reader, writer (no_std + alloc)
-crates/quran-core    layout, justification, reflow, rasterizer, output stage (no_std + alloc)
-crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pack, verify
-crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
-crates/quran-kobo    Kobo kiosk frontend (framebuffer, e-ink refresh, touch); see docs/kobo.md
-crates/quran-x4      Xteink X4 family frontend as a C static library (no_std); see docs/x4.md
-crates/rahl-ota     signed update manifests (Ed25519), build identity, `rahl-release` signing tool
-crates/rahl-net     HTTPS (pure-Rust TLS), SNTP and the update server's API for the Kobo and the simulator
-firmware/            PlatformIO project: FreeInk SDK (submodule) + C++ glue around quran-x4
-server/              the update server (Rust, on Railway); see server/README.md
-.github/workflows    CI: tests and builds on every pull request; on main, signs and publishes the builds
-                     to the update server and makes a GitHub release (tools/release_notes.sh)
-deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
-deploy/x4            flash.py (backup / install / restore over USB), make_sd.py (card layout)
-tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
-tools/check_text.py  cross-check our text, letters and harakat, against Tanzil
-docs/pack-format.md  pack format reference
-docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
-docs/kobo.md         building, installing and restoring the Kobo kiosk
-docs/x4.md           building, installing (without bricking) and restoring on the Xteink X4 family
-docs/flashing.md     installing a release by cable, for people who do not build the firmware
-docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
-docs/ota.md          Wi-Fi, the clock and over-the-air updates: releases, keys, server, devices
-```
+## Reading
 
-## Build a pack and verify it
+<img src="docs/images/x4/reading.png" width="240" alt="A page of the Madinah Mushaf on the X4 Pro"> <img src="docs/images/x4/sideways.png" width="400" alt="The sideways view: larger text, each page in three screens">
 
-```sh
-cargo run --release -p quran-build -- fetch --pages 1-3      # cached under data/
-cargo run --release -p quran-build -- build --pages 1-3      # → out/pack (mirrors the microSD /quran dir)
-cargo run --release -p quran-build -- verify                 # → out/verify/*.png, fails on .notdef
-cargo run --release -p quran-build -- hadith --out out/pack --previews out/hadith   # Kobo sleep-screen cards (Sahih al-Bukhari)
-cargo run --release -p quran-build -- dump-shaping --pages 1-3
-uv run --with uharfbuzz tools/verify_hb.py out/shaping.json data
-python3 tools/check_text.py data                             # text vs Tanzil (letters + harakat)
-cargo run --release -p quran-build -- audit --pack out/pack_all   # needs a full pack
-cargo run --release -p quran-build -- clock-assets                # the sleep clock's type (committed)
-```
-
-`--pages all` builds all 604 pages (one 50–170 KB font per page is downloaded
-and cached; `tools/pipeline_all.sh` runs fetch → build → verify → HarfBuzz
-check → text check → audit for everything).
-
-### The 1441H Mushaf
-
-Pages follow the King Fahd Complex's 1441H print, with the look of
-quran-ios's "Madani Mushaf (1441)" reading (the Quran.com iOS app draws it
-from KFGQPC line images; here everything is vector):
-
-- text: QPC V4 page fonts (`QCF4xxx_X`, the 1441H calligraphy, plain black),
-  one per page, using the same glyph codes as the API's `code_v2`. QUL's
-  plain set lacks two glyphs: الذين in 24:19 (page 351) and U+FCD9 on page
-  307, the 1421H data's waqf mark after يأتوننا (19:38), which no 1441H font
-  draws (the tajweed V4 glyph is empty, quran-qcf4 has none).
-  `fetch` notices and also downloads those pages' tajweed V4 fonts, and
-  `build` draws the missing glyph from there (its colour layers, in black;
-  pack font id 1000+page);
-- lines: QUL's "KFGQPC V4 layout (1441H print)" (layout 19). The 1441H
-  print keeps every page's words but breaks lines differently from 1421H
-  on 375 pages (ayah numbers end the line rather than starting the next,
-  and 79 pages are re-set), so words go to the line QUL shows their glyphs
-  on, and the lines QUL centres are centred;
-- surah headers: سورة and the name from QUL's V4 surah-name font, in the
-  frame quran-ios draws (traced into `crates/quran-build/assets/ornaments.ttf`
-  by `tools/make_ornaments.py`, see `assets/NOTICE`);
-- basmalah: the 1441H basmalah, four glyphs from QUL's V4 basmalah font;
-- ayah numbers: quran-ios's ring with the number in Arabic-Indic digits
-  (`MarkerStyle::Ring`; `MarkerStyle::Font` keeps the print's medallion).
-  Frame and rings are drawn in `chrome_ink` (dark gray), as quran-ios tints
-  them green; `quran-sim --chrome-ink 255 --font-markers` shows the
-  alternatives.
-
-The V4 glyphs carry the print's word spacing, so a page needs only 2% extra
-(stored per page, `word_gap`); version 2 packs (1421H, V2 fonts) still render.
-
-Source-data quirks handled by `fetch`/`build`: the `by_page` endpoint lists
-some ayahs under the wrong page around boundaries (words carry the true page
-number, so pages are assembled from P−1..P+1 and filtered per word), words
-with a rub-el-hizb marker contain a space the page fonts cannot render, the
-word objects repeat `line_number`, the `/juzs` list is duplicated, and a
-surah header may sit on the last line of the previous page. The API's
-`line_number` is the 1421H print's (and wrong for a few words); the build
-ignores it and takes each word's line from QUL's 1441H layout by glyph code,
-failing if a code is missing or a word's glyphs fall on two lines.
-
-`audit` checks a full pack for what the other checks cannot see: every word
-of all 6236 ayahs exactly once and in reading order; 114 surah headers,
-each followed by its basmalah (not 1 and 9) and its first word; every line's
-glyphs identical to QUL's 1441H layout (fetched into `data/qul_v4/`), and
-every line starting and ending where the independent quran-qcf4 data has it
-(`data/qcf4/`); Mode B complete with no dotted circles; surah and juz
-tables; no glyph off screen. It also reports margin overhang, lines
-whose ink touches, and how small marks fare in 4-tone and 1-bit output
-(crops in `out/audit/`). `check_text.py` compares our KFGQPC text with the
-independent Tanzil Uthmani text: letters must match except three reviewed
-spelling conventions, and harakat must match except reviewed encoding
-differences.
-
-`verify` writes, per page, `pNNN_gray.png` (16 gray levels), `pNNN_1bit.png`
-(thresholded) and `pNNN_sheet.png` (both side by side), plus `ayahs_NNN.png`
-sheets of the Mode B reflow.
-
-## Clock, Wi-Fi and updates
-
-Every sleep screen (hadith, clock, reading progress, Memorize) shows the
-battery level as the device went to sleep, when the device reports one.
-
-The sleep screen can show a clock instead of a hadith (Menu → Clock &
-sleep): the time inside a pointed arch on a tiled wall of eight-pointed
-stars, the day in Arabic and English, the Hijri date (Umm al-Qura, with a
-±2 day correction) in Arabic and English, the Gregorian date and a dhikr
-for the day. Its type is shaped on the PC from Amiri and Aref Ruqaa (SIL
-OFL) by `quran-build clock-assets` and embedded in the firmware
-(`crates/quran-core/assets/clock.bin`), so the X4 redraws it once a minute
-without the card. `cargo run -p quran-sim --example clock_preview` renders
-it for the X4 and the Kobo.
-
-Wi-Fi is switched on only to set the clock and to fetch updates (Menu →
-Wi-Fi & updates; also for a few seconds once a day while the reader
-sleeps, and not again for six hours when that fails). Every merge
-to `main` is tested, built, signed and published by CI; the readers check
-the signature, the build and the pack version before they install
-anything. docs/ota.md has the details, including the first install over USB.
+Pages are the Madinah Mushaf in four tones of gray on the X4. Turn the
+reader on its side for text 71% larger, each page shown as three screens.
+The menu takes you to a page, surah or juz, your bookmarks, Memorize and
+Reading progress. The line at the top of the page can count the day's
+pages toward your goal; see below.
 
 ## Reading progress
+
+<img src="docs/images/x4/progress.png" width="240" alt="Reading progress: khatam percentage, today's goal, finish date, the week's pages and the streak"> <img src="docs/images/x4/progress-sideways.png" width="400" alt="The progress screen in the sideways view">
 
 Menu → Reading progress follows the reading (`quran_core::progress`). A
 page counts when the reader turns on from it after at least 20 seconds on
@@ -177,6 +75,8 @@ quran-sim --example progress_preview` renders its states for the X4 (also
 sideways) and the Kobo.
 
 ## Memorize
+
+<img src="docs/images/x4/memorize.png" width="180" alt="The Memorize dashboard"> <img src="docs/images/x4/memorize-map.png" width="180" alt="Memorize progress map: the surahs of Juz Amma as stones"> <img src="docs/images/x4/listen.png" width="180" alt="Review with a listener: a slipped word is boxed"> <img src="docs/images/x4/stamp.png" width="180" alt="After a listening review: confirm memorized, not yet, or don't count it">
 
 Menu → Memorize helps a learner keep up hifz (`quran_core::hifz`, the
 screens in `quran_core::app::hifz`). Settings & goals → What to memorize picks the
@@ -278,7 +178,140 @@ reviewed all the same.
 for the X4, the Mini and the Glo HD; `--demo-screens` includes the
 Memorize screens.
 
-## Simulator
+## Clock, Wi-Fi and updates
+
+Every sleep screen (hadith, clock, reading progress, Memorize) shows the
+battery level as the device went to sleep, when the device reports one.
+
+The sleep screen can show a clock instead of a hadith (Menu → Clock &
+sleep): the time inside a pointed arch on a tiled wall of eight-pointed
+stars, the day in Arabic and English, the Hijri date (Umm al-Qura, with a
+±2 day correction) in Arabic and English, the Gregorian date and a dhikr
+for the day. Its type is shaped on the PC from Amiri and Aref Ruqaa (SIL
+OFL) by `quran-build clock-assets` and embedded in the firmware
+(`crates/quran-core/assets/clock.bin`), so the X4 redraws it once a minute
+without the card. `cargo run -p quran-sim --example clock_preview` renders
+it for the X4 and the Kobo.
+
+Wi-Fi is switched on only to set the clock and to fetch updates (Menu →
+Wi-Fi & updates; also for a few seconds once a day while the reader
+sleeps, and not again for six hours when that fails). Every merge
+to `main` is tested, built, signed and published by CI; the readers check
+the signature, the build and the pack version before they install
+anything. docs/ota.md has the details, including the first install over USB.
+
+## Developing
+
+Firmware: a Rust app with C drivers, whose only job is correct, crisp,
+fast rendering of the Madinah Mushaf. `REQUIREMENTS.md` has the
+requirements.
+
+### Repository layout
+
+```
+crates/quran-pack    render-pack format: records, zero-copy reader, writer (no_std + alloc)
+crates/quran-core    layout, justification, reflow, rasterizer, output stage (no_std + alloc)
+crates/quran-build   PC tool: fetch data + fonts, shape with rustybuzz, write pack, verify
+crates/quran-sim     desktop simulator: 480×800 window running quran-core on a pack
+crates/quran-kobo    Kobo kiosk frontend (framebuffer, e-ink refresh, touch); see docs/kobo.md
+crates/quran-x4      Xteink X4 family frontend as a C static library (no_std); see docs/x4.md
+crates/rahl-ota     signed update manifests (Ed25519), build identity, `rahl-release` signing tool
+crates/rahl-net     HTTPS (pure-Rust TLS), SNTP and the update server's API for the Kobo and the simulator
+firmware/            PlatformIO project: FreeInk SDK (submodule) + C++ glue around quran-x4
+server/              the update server (Rust, on Railway); see server/README.md
+.github/workflows    CI: tests and builds on every pull request; on main, signs and publishes the builds
+                     to the update server and makes a GitHub release (tools/release_notes.sh)
+deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
+deploy/x4            flash.py (backup / install / restore over USB), make_sd.py (card layout)
+tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
+tools/check_text.py  cross-check our text, letters and harakat, against Tanzil
+docs/pack-format.md  pack format reference
+docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
+docs/kobo.md         building, installing and restoring the Kobo kiosk
+docs/x4.md           building, installing (without bricking) and restoring on the Xteink X4 family
+docs/flashing.md     installing a release by cable, for people who do not build the firmware
+docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
+docs/ota.md          Wi-Fi, the clock and over-the-air updates: releases, keys, server, devices
+```
+
+### Build a pack and verify it
+
+```sh
+cargo run --release -p quran-build -- fetch --pages 1-3      # cached under data/
+cargo run --release -p quran-build -- build --pages 1-3      # → out/pack (mirrors the microSD /quran dir)
+cargo run --release -p quran-build -- verify                 # → out/verify/*.png, fails on .notdef
+cargo run --release -p quran-build -- hadith --out out/pack --previews out/hadith   # Kobo sleep-screen cards (Sahih al-Bukhari)
+cargo run --release -p quran-build -- dump-shaping --pages 1-3
+uv run --with uharfbuzz tools/verify_hb.py out/shaping.json data
+python3 tools/check_text.py data                             # text vs Tanzil (letters + harakat)
+cargo run --release -p quran-build -- audit --pack out/pack_all   # needs a full pack
+cargo run --release -p quran-build -- clock-assets                # the sleep clock's type (committed)
+```
+
+`--pages all` builds all 604 pages (one 50–170 KB font per page is downloaded
+and cached; `tools/pipeline_all.sh` runs fetch → build → verify → HarfBuzz
+check → text check → audit for everything).
+
+#### The 1441H Mushaf
+
+Pages follow the King Fahd Complex's 1441H print, with the look of
+quran-ios's "Madani Mushaf (1441)" reading (the Quran.com iOS app draws it
+from KFGQPC line images; here everything is vector):
+
+- text: QPC V4 page fonts (`QCF4xxx_X`, the 1441H calligraphy, plain black),
+  one per page, using the same glyph codes as the API's `code_v2`. QUL's
+  plain set lacks two glyphs: الذين in 24:19 (page 351) and U+FCD9 on page
+  307, the 1421H data's waqf mark after يأتوننا (19:38), which no 1441H font
+  draws (the tajweed V4 glyph is empty, quran-qcf4 has none).
+  `fetch` notices and also downloads those pages' tajweed V4 fonts, and
+  `build` draws the missing glyph from there (its colour layers, in black;
+  pack font id 1000+page);
+- lines: QUL's "KFGQPC V4 layout (1441H print)" (layout 19). The 1441H
+  print keeps every page's words but breaks lines differently from 1421H
+  on 375 pages (ayah numbers end the line rather than starting the next,
+  and 79 pages are re-set), so words go to the line QUL shows their glyphs
+  on, and the lines QUL centres are centred;
+- surah headers: سورة and the name from QUL's V4 surah-name font, in the
+  frame quran-ios draws (traced into `crates/quran-build/assets/ornaments.ttf`
+  by `tools/make_ornaments.py`, see `assets/NOTICE`);
+- basmalah: the 1441H basmalah, four glyphs from QUL's V4 basmalah font;
+- ayah numbers: quran-ios's ring with the number in Arabic-Indic digits
+  (`MarkerStyle::Ring`; `MarkerStyle::Font` keeps the print's medallion).
+  Frame and rings are drawn in `chrome_ink` (dark gray), as quran-ios tints
+  them green; `quran-sim --chrome-ink 255 --font-markers` shows the
+  alternatives.
+
+The V4 glyphs carry the print's word spacing, so a page needs only 2% extra
+(stored per page, `word_gap`); version 2 packs (1421H, V2 fonts) still render.
+
+Source-data quirks handled by `fetch`/`build`: the `by_page` endpoint lists
+some ayahs under the wrong page around boundaries (words carry the true page
+number, so pages are assembled from P−1..P+1 and filtered per word), words
+with a rub-el-hizb marker contain a space the page fonts cannot render, the
+word objects repeat `line_number`, the `/juzs` list is duplicated, and a
+surah header may sit on the last line of the previous page. The API's
+`line_number` is the 1421H print's (and wrong for a few words); the build
+ignores it and takes each word's line from QUL's 1441H layout by glyph code,
+failing if a code is missing or a word's glyphs fall on two lines.
+
+`audit` checks a full pack for what the other checks cannot see: every word
+of all 6236 ayahs exactly once and in reading order; 114 surah headers,
+each followed by its basmalah (not 1 and 9) and its first word; every line's
+glyphs identical to QUL's 1441H layout (fetched into `data/qul_v4/`), and
+every line starting and ending where the independent quran-qcf4 data has it
+(`data/qcf4/`); Mode B complete with no dotted circles; surah and juz
+tables; no glyph off screen. It also reports margin overhang, lines
+whose ink touches, and how small marks fare in 4-tone and 1-bit output
+(crops in `out/audit/`). `check_text.py` compares our KFGQPC text with the
+independent Tanzil Uthmani text: letters must match except three reviewed
+spelling conventions, and harakat must match except reviewed encoding
+differences.
+
+`verify` writes, per page, `pNNN_gray.png` (16 gray levels), `pNNN_1bit.png`
+(thresholded) and `pNNN_sheet.png` (both side by side), plus `ayahs_NNN.png`
+sheets of the Mode B reflow.
+
+### Simulator
 
 ```sh
 cargo run --release -p quran-sim                                # opens out/pack_all (or out/pack) at the saved page
@@ -312,15 +345,14 @@ the arrow keys and swipes move it a line, and Esc or another double-click
 ends it. `--events dtap:X:Y,tap:X:Y` does the same headless.
 The title bar shows the page, render time, glyph cache size and loaded fonts.
 
-## Tests
-## Tests
+### Tests
 
 ```sh
 cargo test
 cargo check -p quran-core --no-default-features --target thumbv7em-none-eabi   # no_std check
 ```
 
-## Data and fonts
+### Data and fonts
 
 - Words and `code_v2` glyph codes: quran.com API v4
   `verses/by_page/{n}?words=true&word_fields=code_v2,line_number,page_number,text_qpc_hafs`.
