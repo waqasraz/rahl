@@ -29,7 +29,7 @@ and follow [docs/flashing.md](docs/flashing.md) (X4, Kobo Mini / Glo HD).
   </tr>
 </table>
 
-<sub>Every picture is the X4 Pro's own panel, read back over USB with a developer build (docs/x4.md, "Developer USB").</sub>
+<sub>Every picture is the X4 Pro's own panel, read back over USB with a developer build of the firmware.</sub>
 
 ## Layout
 
