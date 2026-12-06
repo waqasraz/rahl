@@ -126,6 +126,13 @@ static uint32_t lastPowerPress = 0;  // 0 = not pressed
 static uint32_t lastBackPress = 0;
 static bool backLongFired = false;
 static bool usbWasPresent = false;
+#if RAHL_DEV_USB
+// Developer build (env x4pro-dev / x4c-dev): commands over the USB serial
+// port drive the reader and read the panel back (see devPoll, docs/x4.md
+// "Developer USB"). Release builds have none of this.
+static bool devShownGray = false;     // the panel shows the gray masks too
+static int64_t devClockOffset = 0;    // seconds added to the clock (`time`)
+#endif
 
 // Every rahl_* call on `reader`, and every card access, happens under this
 // lock: the prefetch task renders the neighbouring pages on the other core
@@ -429,6 +436,9 @@ static size_t frameBytes() { return display.getBufferSize(); }
 static void show(bool full, bool gray) {
   uint8_t* fb = display.getFrameBuffer();
   memcpy(fb, planeBase, frameBytes());
+#if RAHL_DEV_USB
+  devShownGray = gray;
+#endif
   const auto mode = full ? EInkDisplay::FULL_REFRESH : EInkDisplay::FAST_REFRESH;
   if (!gray) {
     display.displayBuffer(mode);
@@ -787,6 +797,9 @@ static bool checkHolds(Pending& out, uint32_t* at) {
 // syncs), or 0 while it was never set.
 static int64_t clockNow() {
   const int64_t t = static_cast<int64_t>(time(nullptr));
+#if RAHL_DEV_USB
+  if (t >= rahl_time_floor() - 86400) return t + devClockOffset;
+#endif
   return t >= rahl_time_floor() - 86400 ? t : 0;
 }
 
@@ -1776,13 +1789,201 @@ void setup() {
   usbWasPresent = usbPresent();
   // A cable already present at start (plug in, then wake) is offered now,
   // the second recovery route that needs no UI.
+#if !RAHL_DEV_USB  // the developer build keeps the cable for its commands
   if (usbWasPresent) showUsbPrompt();
+#endif
   // A key still down now was pressed to wake the reader (or again while it
   // woke): its release must not put it back to sleep.
   powerIgnoreUntilRelease = powerKeyDown();
   // From here the input task reads the keys and the touch panel.
   startInputTask();
 }
+
+#if RAHL_DEV_USB
+// ------------------------------------------------------- developer USB
+//
+// Lines on the serial port, one command each; every answer line starts
+// with "@@" so a host tells them from the log (tools/x4dev.py):
+//
+//   ping                     @@ok ping <version> <device>
+//   key next|prev|menu|up|down|select|back|bookmark|0..9
+//   tap X Y | dtap X Y       portrait pixels (480 x 800); dtap = double tap
+//   swipe DX | scroll up|down
+//   time SECONDS             shift the clock by SECONDS (0 = the real time);
+//                            what is read meanwhile is saved under those days
+//   redraw                   draw the current screen again (full refresh)
+//   shot                     the planes on the panel, base64 (below)
+//   drive                    open the card on the computer (as the prompt did)
+//
+// Input commands answer "@@ok" once the screen they lead to is on the
+// panel. `shot` answers "@@shot W H ROT GRAY BYTES CRC32" (the panel's
+// width and height, rahl rotation, 1 when the gray masks are on the panel,
+// the bytes that follow, their zlib CRC-32), then "@@b <base64>" lines of
+// the base plane, then the LSB and MSB masks when GRAY, then "@@end".
+
+static char devLine[96];
+static size_t devLen = 0;
+static bool devAckDue = false;
+static char devAckWhat[32];
+
+static uint32_t devCrc(uint32_t crc, const uint8_t* p, size_t n) {
+  crc = ~crc;
+  while (n--) {
+    crc ^= *p++;
+    for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+  }
+  return ~crc;
+}
+
+static void devPlane(const uint8_t* p, size_t n) {
+  static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  char line[4 + 128 + 2];
+  for (size_t off = 0; off < n; off += 96) {
+    const size_t m = n - off < 96 ? n - off : 96;
+    size_t o = 0;
+    line[o++] = '@';
+    line[o++] = '@';
+    line[o++] = 'b';
+    line[o++] = ' ';
+    for (size_t i = 0; i < m; i += 3) {
+      const uint32_t v = (uint32_t(p[off + i]) << 16) | (i + 1 < m ? uint32_t(p[off + i + 1]) << 8 : 0) |
+                         (i + 2 < m ? uint32_t(p[off + i + 2]) : 0);
+      line[o++] = kB64[(v >> 18) & 63];
+      line[o++] = kB64[(v >> 12) & 63];
+      line[o++] = i + 1 < m ? kB64[(v >> 6) & 63] : '=';
+      line[o++] = i + 2 < m ? kB64[v & 63] : '=';
+    }
+    line[o++] = '\n';
+    Serial.write(reinterpret_cast<const uint8_t*>(line), o);
+  }
+}
+
+static void devShot() {
+  const size_t n = frameBytes();
+  const bool gray = devShownGray;
+  uint32_t crc = devCrc(0, planeBase, n);
+  if (gray) {
+    crc = devCrc(crc, planeLsb, n);
+    crc = devCrc(crc, planeMsb, n);
+  }
+  // The host is reading: let a full ring wait for it rather than drop.
+  Serial.setTxTimeoutMs(500);
+  Serial.printf("@@shot %u %u %d %d %u %08lx\n", display.getDisplayWidth(), display.getDisplayHeight(), rotation,
+                gray ? 1 : 0, static_cast<unsigned>(gray ? 3 * n : n), static_cast<unsigned long>(crc));
+  devPlane(planeBase, n);
+  if (gray) {
+    devPlane(planeLsb, n);
+    devPlane(planeMsb, n);
+  }
+  Serial.print("@@end\n");
+  Serial.flush();
+  Serial.setTxTimeoutMs(2);
+}
+
+static int devKey(const char* k) {
+  static const struct {
+    const char* name;
+    int ev;
+  } kKeys[] = {{"next", RAHL_EV_NEXT}, {"prev", RAHL_EV_PREV},     {"menu", RAHL_EV_MENU},
+               {"up", RAHL_EV_UP},     {"down", RAHL_EV_DOWN},     {"select", RAHL_EV_SELECT},
+               {"back", RAHL_EV_BACK}, {"bookmark", RAHL_EV_BOOKMARK}};
+  for (const auto& e : kKeys)
+    if (!strcmp(k, e.name)) return e.ev;
+  return 0;
+}
+
+// Runs one command line. Input becomes `pending` (handled this pass, like
+// a key), answered on a later pass once it is drawn.
+static void devRun(char* line, Pending& pending, uint32_t* at) {
+  char* save = nullptr;
+  const char* cmd = strtok_r(line, " ", &save);
+  const char* a1 = strtok_r(nullptr, " ", &save);
+  const char* a2 = strtok_r(nullptr, " ", &save);
+  if (!cmd) return;
+  const uint32_t now = millis();
+  auto input = [&](int ev, int a, int b) {
+    if (pending.n >= 8) return false;
+    at[pending.n] = now;
+    pending.push(ev, a, b);
+    return true;
+  };
+  auto ack = [&](const char* what) {
+    devAckDue = true;
+    snprintf(devAckWhat, sizeof devAckWhat, "%s", what);
+  };
+  bool ok = true;
+  if (!strcmp(cmd, "ping")) {
+    char version[32];
+    rahl_version(version, sizeof version);
+    Serial.printf("@@ok ping %s %s\n", version, kDeviceId);
+    return;
+  } else if (!strcmp(cmd, "shot")) {
+    devShot();
+    return;
+  } else if (!strcmp(cmd, "key") && a1) {
+    if (a1[0] >= '0' && a1[0] <= '9' && !a1[1]) ok = input(RAHL_EV_DIGIT, a1[0] - '0', 0);
+    else if (const int ev = devKey(a1)) ok = input(ev, 0, 0);
+    else ok = false;
+  } else if ((!strcmp(cmd, "tap") || !strcmp(cmd, "dtap")) && a1 && a2) {
+    const int x = atoi(a1), y = atoi(a2);
+    const int taps = cmd[0] == 'd' ? 2 : 1;
+    // Both taps of a double tap or neither: a refused command changes nothing.
+    ok = pending.n + taps <= 8;
+    for (int i = 0; ok && i < taps; i++) input(RAHL_EV_TAP, x, y);
+  } else if (!strcmp(cmd, "swipe") && a1) {
+    ok = input(RAHL_EV_SWIPE, atoi(a1), 0);
+  } else if (!strcmp(cmd, "scroll") && a1) {
+    ok = input(RAHL_EV_SCROLL, !strcmp(a1, "up") ? 1 : 0, 0);
+  } else if (!strcmp(cmd, "time") && a1) {
+    devClockOffset = strtoll(a1, nullptr, 10);
+    logf("dev: clock shifted by %lld s", static_cast<long long>(devClockOffset));
+    pushTime(false);
+    redraw(true);
+  } else if (!strcmp(cmd, "redraw")) {
+    redraw(true);
+  } else if (!strcmp(cmd, "drive")) {
+#if FREEINK_CAP_USB_MSC
+    Serial.print("@@ok drive\n");
+    Serial.flush();
+    usbDrive();  // restarts the reader when the host lets go
+    return;
+#else
+    ok = false;
+#endif
+  } else {
+    ok = false;
+  }
+  if (!ok) {
+    Serial.printf("@@err %s\n", cmd);
+    return;
+  }
+  ack(cmd);
+}
+
+// Once per loop pass: answer the last command when its screen is drawn,
+// then take at most one new line (so its answer waits for its own draw).
+static void devPoll(Pending& pending, uint32_t* at, bool tapHeld) {
+  if (devAckDue) {
+    if (tapHeld) return;  // its double-tap wait is still running
+    devAckDue = false;
+    Serial.printf("@@ok %s\n", devAckWhat);
+  }
+  while (Serial.available() > 0) {
+    const int c = Serial.read();
+    if (c < 0) break;
+    if (c == '\r') continue;
+    if (c != '\n') {
+      if (devLen < sizeof devLine - 1) devLine[devLen++] = static_cast<char>(c);
+      continue;
+    }
+    devLine[devLen] = 0;
+    devLen = 0;
+    lastActivity = millis();  // a session at the desk keeps the reader awake
+    devRun(devLine, pending, at);
+    return;
+  }
+}
+#endif
 
 void loop() {
   const uint32_t now = millis();
@@ -1885,6 +2086,9 @@ void loop() {
   // double tap (magnify a line); the reader hands it over when the wait is
   // over.
   static bool tapHeld = false;
+#if RAHL_DEV_USB
+  devPoll(pending, at, tapHeld);
+#endif
   if (pending.n || tapHeld) holdPrefetch();
   if (pending.n) {
     const uint32_t t = millis();
@@ -1951,7 +2155,9 @@ void loop() {
     const bool present = usbPresent();
     if (present && !usbWasPresent) {
       logf("usb cable detected");
+#if !RAHL_DEV_USB  // the developer build keeps the cable for its commands (`drive`)
       showUsbPrompt();
+#endif
     }
     usbWasPresent = present;
   }
@@ -1965,7 +2171,8 @@ void loop() {
     rahl_log_flush(false);
     xSemaphoreGive(readerLock);
   }
-  if (idleSleepMs && now - lastActivity >= idleSleepMs) {
+  // millis(), not `now`: a command this pass may have set lastActivity later.
+  if (idleSleepMs && millis() - lastActivity >= idleSleepMs) {
     goToSleep("idle", false);
     backToPage();
     return;
