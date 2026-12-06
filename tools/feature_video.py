@@ -178,7 +178,7 @@ def main():
     lst = os.path.join(work, "list.txt")
     with open(lst, "w") as f:
         for s in segs:
-            f.write("file '%s'\n" % s)
+            f.write("file '%s'\n" % os.path.basename(s))  # beside the list: no path to quote
     out = os.path.join(OUT, "rahl-features.mp4")
     subprocess.check_call(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy",
                            "-movflags", "+faststart", out])

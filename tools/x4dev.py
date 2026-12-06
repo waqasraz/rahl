@@ -24,6 +24,7 @@ ink, as `quran_core::output::GrayLevels`), --look even spaces them evenly
 """
 import argparse
 import base64
+import binascii
 import fcntl
 import glob
 import os
@@ -102,7 +103,10 @@ class Port:
                     break
                 if ln.startswith("@@b "):
                     chunks.append(ln[4:])
-            data = base64.b64decode("".join(chunks))
+            try:
+                data = base64.b64decode("".join(chunks))
+            except binascii.Error:  # a character lost on the way
+                data = b""
             if len(data) == int(nbytes) and zlib.crc32(data) == int(crc, 16):
                 return int(w), int(h), int(rot), gray == "1", data
             print("shot damaged in transit (%d of %s bytes); again" % (len(data), nbytes), file=sys.stderr)

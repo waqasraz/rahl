@@ -1926,7 +1926,10 @@ static void devRun(char* line, Pending& pending, uint32_t* at) {
     else ok = false;
   } else if ((!strcmp(cmd, "tap") || !strcmp(cmd, "dtap")) && a1 && a2) {
     const int x = atoi(a1), y = atoi(a2);
-    ok = input(RAHL_EV_TAP, x, y) && (cmd[0] != 'd' || input(RAHL_EV_TAP, x, y));
+    const int taps = cmd[0] == 'd' ? 2 : 1;
+    // Both taps of a double tap or neither: a refused command changes nothing.
+    ok = pending.n + taps <= 8;
+    for (int i = 0; ok && i < taps; i++) input(RAHL_EV_TAP, x, y);
   } else if (!strcmp(cmd, "swipe") && a1) {
     ok = input(RAHL_EV_SWIPE, atoi(a1), 0);
   } else if (!strcmp(cmd, "scroll") && a1) {
@@ -2168,7 +2171,8 @@ void loop() {
     rahl_log_flush(false);
     xSemaphoreGive(readerLock);
   }
-  if (idleSleepMs && now - lastActivity >= idleSleepMs) {
+  // millis(), not `now`: a command this pass may have set lastActivity later.
+  if (idleSleepMs && millis() - lastActivity >= idleSleepMs) {
     goToSleep("idle", false);
     backToPage();
     return;
