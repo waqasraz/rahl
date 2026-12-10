@@ -77,6 +77,12 @@ impl FontStore {
         self.slots.iter().map(|s| s.id)
     }
 
+    /// Bytes held: (shared fonts, page fonts).
+    pub fn resident_bytes(&self) -> (usize, usize) {
+        let sum = |pinned: bool| self.slots.iter().filter(|s| s.pinned == pinned).map(|s| s.bytes.len()).sum();
+        (sum(true), sum(false))
+    }
+
     /// Parsed faces over the stored bytes (parsing is lazy and cheap).
     pub fn faces(&self) -> Faces<'_> {
         Faces { faces: self.slots.iter().filter_map(|s| Face::parse(&s.bytes, 0).ok().map(|f| (s.id, f))).collect() }
