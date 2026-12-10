@@ -13,6 +13,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use quran_core::hadith::{Cards, Writer, FONT_ID_BASE};
 use quran_core::output::{to_gray, ToneCurve};
+use quran_core::fonts::Glyphs;
 use quran_core::{Canvas, FontSource, GlyphCache};
 use ttf_parser::Face;
 
@@ -337,8 +338,8 @@ struct OneFont<'a> {
 }
 
 impl FontSource for OneFont<'_> {
-    fn face(&self, font_id: u16) -> Option<&Face<'_>> {
-        (font_id == self.id).then_some(&self.face)
+    fn face(&self, font_id: u16) -> Option<&dyn Glyphs> {
+        (font_id == self.id).then_some(&self.face as &dyn Glyphs)
     }
 }
 

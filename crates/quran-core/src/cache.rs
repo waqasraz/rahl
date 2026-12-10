@@ -10,7 +10,9 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use ab_glyph_rasterizer::Rasterizer;
-use ttf_parser::{Face, GlyphId};
+use ttf_parser::GlyphId;
+
+use crate::fonts::Glyphs;
 
 use crate::canvas::Canvas;
 use crate::raster::{ceil_i32, floor_i32, Sink};
@@ -80,7 +82,7 @@ impl GlyphBitmap {
     /// Rasterize `glyph` at `scale` with its origin (`ox`, `oy`) pixels
     /// right of and below a whole pixel (the subpixel phase). `None` for
     /// glyphs without an outline.
-    pub fn rasterize(r: &mut Rasterizer, face: &Face<'_>, glyph: GlyphId, scale: f32, ox: f32, oy: f32) -> Option<Self> {
+    pub fn rasterize(r: &mut Rasterizer, face: &dyn Glyphs, glyph: GlyphId, scale: f32, ox: f32, oy: f32) -> Option<Self> {
         let bbox = face.glyph_bounding_box(glyph)?;
         let dx0 = ox + bbox.x_min as f32 * scale;
         let dx1 = ox + bbox.x_max as f32 * scale;
@@ -204,7 +206,7 @@ impl GlyphCache {
 
     /// Rasterize the bitmap `key` names: at its subpixel phase, thickened
     /// when the key asks for Bold.
-    fn rasterize(&mut self, face: &Face<'_>, key: &GlyphKey) -> Option<GlyphBitmap> {
+    fn rasterize(&mut self, face: &dyn Glyphs, key: &GlyphKey) -> Option<GlyphBitmap> {
         let (ox, oy) = (key.phase as f32 / self.x_phases as f32, key.yphase as f32 / self.y_phases as f32);
         let mut b = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(key.glyph_id), key.scale(), ox, oy)?;
         // The bitmap has a pixel of padding all round to grow into.
@@ -228,13 +230,13 @@ impl GlyphCache {
 
     /// Draw a glyph through the cache; origin at (`x`, `y`) in device pixels.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, canvas: &mut Canvas, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32) {
+    pub fn draw(&mut self, canvas: &mut Canvas, face: &dyn Glyphs, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32) {
         self.draw_ink(canvas, face, font_id, glyph_id, scale, x, y, 255);
     }
 
     /// [`draw`](Self::draw) with the coverage scaled by `ink` / 255.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
+    pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &dyn Glyphs, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
         let (key, xi, yi) = self.key(font_id, glyph_id, scale, x, y, ink);
         self.clock += 1;
         let clock = self.clock;
@@ -260,7 +262,7 @@ impl GlyphCache {
     /// Rasterize a glyph into the cache without drawing it (used to
     /// pre-render the next page while idle).
     #[allow(clippy::too_many_arguments)]
-    pub fn warm(&mut self, face: &Face<'_>, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
+    pub fn warm(&mut self, face: &dyn Glyphs, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
         let (key, _, _) = self.key(font_id, glyph_id, scale, x, y, ink);
         self.clock += 1;
         if let Some(e) = self.map.get_mut(&key) {

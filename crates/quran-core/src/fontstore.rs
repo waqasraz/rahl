@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use ttf_parser::Face;
 
-use crate::fonts::FontSource;
+use crate::fonts::{FontSource, Glyphs};
 
 pub trait FontLoader {
     /// Read the whole font file for `font_id`, or `None` if unavailable.
@@ -94,7 +94,7 @@ pub struct Faces<'a> {
 }
 
 impl FontSource for Faces<'_> {
-    fn face(&self, font_id: u16) -> Option<&Face<'_>> {
-        self.faces.iter().find(|(id, _)| *id == font_id).map(|(_, f)| f)
+    fn face(&self, font_id: u16) -> Option<&dyn Glyphs> {
+        self.faces.iter().find(|(id, _)| *id == font_id).map(|(_, f)| f as &dyn Glyphs)
     }
 }

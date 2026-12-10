@@ -17,10 +17,10 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use quran_pack::{GlyphRec, LineAlign, LineKind, PageData, FONT_ID_HAFS, FONT_ID_ORNAMENTS, GLYPH_AYAH_END, NO_AYAH};
-use ttf_parser::{Face, GlyphId};
+use ttf_parser::GlyphId;
 
 use crate::canvas::Canvas;
-use crate::fonts::{FontSource, VMetrics};
+use crate::fonts::{FontSource, Glyphs, VMetrics};
 use crate::raster::GlyphRasterizer;
 
 /// How ayah-end markers are drawn.
@@ -514,7 +514,7 @@ fn centred_gap(page: &PageData<'_>, fonts: &dyn FontSource, em_px: f32, usable: 
 }
 
 /// Baseline that puts the vertical middle of `glyphs`' ink at `mid`.
-fn ink_centred_baseline(face: &Face<'_>, glyphs: &[GlyphRec], scale: f32, mid: f32) -> Option<f32> {
+fn ink_centred_baseline(face: &dyn Glyphs, glyphs: &[GlyphRec], scale: f32, mid: f32) -> Option<f32> {
     let (mut top, mut bot) = (i32::MIN, i32::MAX);
     for g in glyphs {
         if let Some(bb) = face.glyph_bounding_box(GlyphId(g.glyph_id)) {

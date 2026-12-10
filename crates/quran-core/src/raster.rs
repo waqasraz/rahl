@@ -1,7 +1,9 @@
 //! Glyph rasterization from TrueType outlines by glyph id.
 
 use ab_glyph_rasterizer::{point, Point, Rasterizer};
-use ttf_parser::{Face, GlyphId, OutlineBuilder};
+use ttf_parser::{GlyphId, OutlineBuilder};
+
+use crate::fonts::Glyphs;
 
 use crate::canvas::Canvas;
 
@@ -78,13 +80,13 @@ impl GlyphRasterizer {
     /// subpixel phases.
     ///
     /// Returns `false` if the glyph has no outline (space or missing glyph).
-    pub fn draw(&mut self, canvas: &mut Canvas, face: &Face<'_>, glyph: GlyphId, scale: f32, x: f32, y: f32) -> bool {
+    pub fn draw(&mut self, canvas: &mut Canvas, face: &dyn Glyphs, glyph: GlyphId, scale: f32, x: f32, y: f32) -> bool {
         self.draw_ink(canvas, face, glyph, scale, x, y, 255)
     }
 
     /// [`draw`](Self::draw) with the coverage scaled by `ink` / 255.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &Face<'_>, glyph: GlyphId, scale: f32, x: f32, y: f32, ink: u8) -> bool {
+    pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &dyn Glyphs, glyph: GlyphId, scale: f32, x: f32, y: f32, ink: u8) -> bool {
         let Some(bbox) = face.glyph_bounding_box(glyph) else {
             return false;
         };

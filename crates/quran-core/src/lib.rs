@@ -34,7 +34,7 @@ pub mod vector;
 
 pub use cache::GlyphCache;
 pub use canvas::Canvas;
-pub use fonts::FontSource;
+pub use fonts::{FontSource, Glyphs};
 pub use gesture::TapGate;
 pub use layout::{layout_page, LayoutConfig, PageLayout, PlacedGlyph, Rect};
 pub use raster::GlyphRasterizer;

@@ -1498,10 +1498,19 @@ static PREFETCH_WAITERS: AtomicU32 = AtomicU32::new(0);
 /// pair up. Safe to call without the reader lock.
 #[no_mangle]
 pub extern "C" fn rahl_prefetch_pause(on: i32) {
+    #[cfg(target_has_atomic = "32")]
     if on != 0 {
         PREFETCH_WAITERS.fetch_add(1, Ordering::AcqRel);
     } else {
         let _ = PREFETCH_WAITERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+    // The original X4's core (riscv32imc) has no atomic read-modify-write.
+    // One core, and its reader keeps no neighbour frames to prefetch (see
+    // `lowmem`): a load and a store are enough there.
+    #[cfg(not(target_has_atomic = "32"))]
+    {
+        let n = PREFETCH_WAITERS.load(Ordering::Acquire);
+        PREFETCH_WAITERS.store(if on != 0 { n + 1 } else { n.saturating_sub(1) }, Ordering::Release);
     }
 }
 
