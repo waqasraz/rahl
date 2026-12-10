@@ -660,7 +660,7 @@ mod tests {
     const EVEN: GrayLevels = GrayLevels { light: 85, dark: 170 };
 
     fn canvas(vals: &[u8], w: usize) -> Canvas {
-        Canvas { width: w, height: vals.len() / w, data: vals.to_vec(), top: 0 }
+        Canvas { width: w, height: vals.len() / w, data: vals.to_vec(), top: 0, left: 0, cols: 0 }
     }
 
     #[test]

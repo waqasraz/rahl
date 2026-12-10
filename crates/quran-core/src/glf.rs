@@ -259,7 +259,20 @@ impl Entry {
 
 /// Index records kept: a direct-mapped cache of this many, for fonts whose
 /// whole index is too big to hold (`hafs` has some 2,800 glyphs).
-const SLOTS: usize = 64;
+const SLOTS: usize = 256;
+
+/// Character maps up to this size are read whole (the ornaments, the surah
+/// names); a bigger one (`hafs`) is searched on the card.
+pub const WHOLE_CMAP_MAX: usize = 2 * 1024;
+
+/// Characters remembered per font, by code point (direct-mapped).
+const CHAR_SLOTS: usize = 32;
+
+/// A character the font does not map, as remembered.
+const NO_GLYPH: u16 = u16::MAX;
+
+/// The outline buffer kept between glyphs, bytes.
+const SCRATCH_KEEP: usize = 1024;
 
 /// Indexes up to this size are read whole by [`GlfFont::open`] (a page
 /// font: a few hundred glyphs).
@@ -280,6 +293,11 @@ pub struct GlfFont<R: ReadAt> {
     outlines_off: u32,
     /// The whole index, when it is at most [`WHOLE_INDEX_MAX`].
     index: Option<Vec<u8>>,
+    /// The whole character map, when it is at most [`WHOLE_CMAP_MAX`].
+    cmap: Option<Vec<u8>>,
+    /// Characters looked up on the card: digits and ornaments, asked for
+    /// again on every ayah marker of every strip.
+    chars: RefCell<[(u32, u16); CHAR_SLOTS]>,
     slots: RefCell<Vec<Option<(u16, Entry)>>>,
     scratch: RefCell<Vec<u8>>,
 }
@@ -303,10 +321,20 @@ impl<R: ReadAt> GlfFont<R> {
             index_off: u32_at(&h, 24),
             outlines_off: u32_at(&h, 28),
             index: None,
+            cmap: None,
+            chars: RefCell::new([(u32::MAX, 0); CHAR_SLOTS]),
             slots: RefCell::new(Vec::new()),
             scratch: RefCell::new(Vec::new()),
             src,
         };
+        let cmap = f.cmap_count as usize * CMAP_REC;
+        if cmap <= WHOLE_CMAP_MAX {
+            let mut b = alloc::vec![0u8; cmap];
+            if !f.src.read_at(f.cmap_off, &mut b) {
+                return None;
+            }
+            f.cmap = Some(b);
+        }
         let size = f.num_glyphs as usize * INDEX_REC;
         if size <= WHOLE_INDEX_MAX {
             let mut idx = alloc::vec![0u8; size];
@@ -323,6 +351,7 @@ impl<R: ReadAt> GlfFont<R> {
     /// Bytes held besides `src`.
     pub fn resident_bytes(&self) -> usize {
         self.index.as_ref().map_or(0, |i| i.capacity())
+            + self.cmap.as_ref().map_or(0, |c| c.capacity())
             + self.slots.borrow().capacity() * core::mem::size_of::<Option<(u16, Entry)>>()
             + self.scratch.borrow().capacity()
     }
@@ -365,20 +394,33 @@ impl<R: ReadAt> Glyphs for GlfFont<R> {
     fn capital_height(&self) -> Option<i16> {
         self.cap_height
     }
-    /// A binary search of the character map on the card: a few reads, and
-    /// only the clock, digits and ornaments ask.
+    /// A binary search of the character map, held or on the card (a few
+    /// reads, then kept: only the clock, digits and ornaments ask).
     fn glyph_index(&self, c: char) -> Option<GlyphId> {
         let c = c as u32;
+        let slot = c as usize % CHAR_SLOTS;
+        let (k, g) = self.chars.borrow()[slot];
+        if k == c {
+            return (g != NO_GLYPH).then_some(GlyphId(g));
+        }
         let (mut lo, mut hi) = (0u32, self.cmap_count);
         let mut rec = [0u8; CMAP_REC];
+        let mut found = None;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if !self.src.read_at(self.cmap_off + mid * CMAP_REC as u32, &mut rec) {
-                return None;
+            let at = mid as usize * CMAP_REC;
+            match &self.cmap {
+                Some(m) => rec.copy_from_slice(&m[at..at + CMAP_REC]),
+                None => {
+                    if !self.src.read_at(self.cmap_off + at as u32, &mut rec) {
+                        return None;
+                    }
+                }
             }
             let k = u32_at(&rec, 0);
             if k == c {
-                return Some(GlyphId(u16_at(&rec, 4)));
+                found = Some(u16_at(&rec, 4));
+                break;
             }
             if k < c {
                 lo = mid + 1;
@@ -386,7 +428,8 @@ impl<R: ReadAt> Glyphs for GlfFont<R> {
                 hi = mid;
             }
         }
-        None
+        self.chars.borrow_mut()[slot] = (c, found.unwrap_or(NO_GLYPH));
+        found.map(GlyphId)
     }
     fn glyph_hor_advance(&self, glyph: GlyphId) -> Option<u16> {
         self.entry(glyph).map(|e| e.advance)
@@ -402,7 +445,12 @@ impl<R: ReadAt> Glyphs for GlfFont<R> {
         if !self.src.read_at(self.outlines_off + e.off, &mut buf) {
             return None;
         }
-        decode(&buf, builder)?;
+        let drawn = decode(&buf, builder);
+        // A long outline's buffer is not kept for the next glyph.
+        if buf.capacity() > SCRATCH_KEEP {
+            *buf = Vec::new();
+        }
+        drawn?;
         Some(e.rect)
     }
 }

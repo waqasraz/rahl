@@ -83,6 +83,16 @@ impl GlyphBitmap {
     /// right of and below a whole pixel (the subpixel phase). `None` for
     /// glyphs without an outline.
     pub fn rasterize(r: &mut Rasterizer, face: &dyn Glyphs, glyph: GlyphId, scale: f32, ox: f32, oy: f32) -> Option<Self> {
+        Self::rasterize_within(r, face, glyph, scale, ox, oy, usize::MAX)
+    }
+
+    /// [`rasterize`](Self::rasterize) with the rasterizer's buffer (4 bytes
+    /// a pixel) kept to `max_buffer` bytes: a bigger glyph is rasterized a
+    /// band of rows at a time. A 426×40 surah banner takes 68 KB at once,
+    /// which the original X4 cannot spare. Bands may differ from the
+    /// whole glyph in the last bit of a pixel's coverage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_within(r: &mut Rasterizer, face: &dyn Glyphs, glyph: GlyphId, scale: f32, ox: f32, oy: f32, max_buffer: usize) -> Option<Self> {
         let bbox = face.glyph_bounding_box(glyph)?;
         let dx0 = ox + bbox.x_min as f32 * scale;
         let dx1 = ox + bbox.x_max as f32 * scale;
@@ -97,13 +107,26 @@ impl GlyphBitmap {
         if w > 2048 || h > 2048 {
             return None;
         }
-        r.reset(w, h);
-        let mut sink = Sink::new(r, scale, ox - px0 as f32, oy - py0 as f32);
-        face.outline_glyph(glyph, &mut sink)?;
+        let band = (max_buffer / (4 * w)).clamp(1, h);
         let mut data = alloc::vec![0u8; w * h];
-        r.for_each_pixel(|i, a| {
-            data[i] = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        });
+        let mut y = 0;
+        while y < h {
+            let rows = band.min(h - y);
+            // Rows above the band fall off the rasterizer's top, rows below
+            // off its bottom: each band sees its own rows of the outline.
+            r.reset(w, rows);
+            let mut sink = Sink::new(r, scale, ox - px0 as f32, oy - (py0 + y as i32) as f32);
+            face.outline_glyph(glyph, &mut sink)?;
+            let out = &mut data[y * w..(y + rows) * w];
+            r.for_each_pixel(|i, a| {
+                out[i] = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            });
+            y += rows;
+        }
+        if band < h {
+            // Give the band's buffer back rather than keep it for the next.
+            *r = Rasterizer::new(1, 1);
+        }
         Some(GlyphBitmap { w: w as u16, h: h as u16, left: px0 as i16, top: py0 as i16, data })
     }
 
@@ -118,24 +141,24 @@ impl GlyphBitmap {
         let y0 = y + self.top as i32;
         let w = self.w as i32;
         let h = self.h as i32;
-        let (ry0, ry1) = canvas.rows();
-        let cx0 = x0.max(0);
+        let ((ry0, ry1), (rx0, rx1), stride) = (canvas.rows(), canvas.columns(), canvas.stride());
+        let cx0 = x0.max(rx0);
         let cy0 = y0.max(ry0);
-        let cx1 = (x0 + w).min(canvas.width as i32);
+        let cx1 = (x0 + w).min(rx1);
         let cy1 = (y0 + h).min(ry1);
         if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
         for cy in cy0..cy1 {
             let src_row = ((cy - y0) * w) as usize;
-            let dst_row = (cy - ry0) as usize * canvas.width;
+            let dst_row = (cy - ry0) as usize * stride;
             for cx in cx0..cx1 {
                 let mut s = self.data[src_row + (cx - x0) as usize];
                 if ink != 255 {
                     s = ((s as u16 * ink as u16 + 127) / 255) as u8;
                 }
                 if s != 0 {
-                    let d = &mut canvas.data[dst_row + cx as usize];
+                    let d = &mut canvas.data[dst_row + (cx - rx0) as usize];
                     *d = d.saturating_add(s);
                 }
             }
@@ -148,6 +171,24 @@ struct Entry {
     last_used: u64,
 }
 
+/// False when the glyph drawn at (`x`, `y`) cannot reach the window of a
+/// canvas that holds only part of its screen (the original X4's strips):
+/// it is then not rasterized at all, where each strip would otherwise
+/// rasterize the whole page. A canvas holding its whole screen draws every
+/// glyph as it always has.
+fn touches_window(canvas: &Canvas, face: &dyn Glyphs, glyph_id: u16, scale: f32, x: f32, y: f32) -> bool {
+    let ((y0, y1), (x0, x1)) = (canvas.rows(), canvas.columns());
+    if y0 == 0 && x0 == 0 && y1 as usize == canvas.height && x1 as usize == canvas.width {
+        return true;
+    }
+    let Some(b) = face.glyph_bounding_box(GlyphId(glyph_id)) else { return true };
+    // Bold grows a pixel, the bitmap has a pixel of padding, the phase
+    // snaps half a pixel: two pixels of margin cover them.
+    let (gx0, gx1) = (floor_i32(x + b.x_min as f32 * scale) - 2, ceil_i32(x + b.x_max as f32 * scale) + 2);
+    let (gy0, gy1) = (floor_i32(y - b.y_max as f32 * scale) - 2, ceil_i32(y - b.y_min as f32 * scale) + 2);
+    gx1 >= x0 && gx0 < x1 && gy1 >= y0 && gy0 < y1
+}
+
 /// LRU cache of rasterized glyphs bounded by a byte budget.
 pub struct GlyphCache {
     map: BTreeMap<GlyphKey, Entry>,
@@ -155,6 +196,8 @@ pub struct GlyphCache {
     used: usize,
     clock: u64,
     rasterizer: Rasterizer,
+    /// Largest rasterizer buffer, bytes (see [`GlyphCache::set_raster_limit`]).
+    raster_limit: usize,
     x_phases: u8,
     y_phases: u8,
     bold: u8,
@@ -175,6 +218,7 @@ impl GlyphCache {
             used: 0,
             clock: 0,
             rasterizer: Rasterizer::new(1, 1),
+            raster_limit: usize::MAX,
             x_phases: x_phases.max(1),
             y_phases: y_phases.max(1),
             bold: 0,
@@ -190,6 +234,13 @@ impl GlyphCache {
     /// weight. Both weights can sit in the cache at once.
     pub fn set_bold(&mut self, bold: bool) {
         self.set_bold_grow(if bold { BOLD_GROW } else { 0 });
+    }
+
+    /// Rasterize glyphs a band of rows at a time when the whole glyph would
+    /// take more than `bytes` of rasterizer buffer (the original X4; the
+    /// others leave it unbounded).
+    pub fn set_raster_limit(&mut self, bytes: usize) {
+        self.raster_limit = bytes.max(1);
     }
 
     /// [`set_bold`](Self::set_bold) with its own growth (0 = off).
@@ -209,7 +260,7 @@ impl GlyphCache {
     /// when the key asks for Bold.
     fn rasterize(&mut self, face: &dyn Glyphs, key: &GlyphKey) -> Option<GlyphBitmap> {
         let (ox, oy) = (key.phase as f32 / self.x_phases as f32, key.yphase as f32 / self.y_phases as f32);
-        let mut b = GlyphBitmap::rasterize(&mut self.rasterizer, face, GlyphId(key.glyph_id), key.scale(), ox, oy)?;
+        let mut b = GlyphBitmap::rasterize_within(&mut self.rasterizer, face, GlyphId(key.glyph_id), key.scale(), ox, oy, self.raster_limit)?;
         // The bitmap has a pixel of padding all round to grow into.
         crate::canvas::embolden(&mut b.data, b.w as usize, b.h as usize, key.bold);
         Some(b)
@@ -238,6 +289,9 @@ impl GlyphCache {
     /// [`draw`](Self::draw) with the coverage scaled by `ink` / 255.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_ink(&mut self, canvas: &mut Canvas, face: &dyn Glyphs, font_id: u16, glyph_id: u16, scale: f32, x: f32, y: f32, ink: u8) {
+        if !touches_window(canvas, face, glyph_id, scale, x, y) {
+            return;
+        }
         let (key, xi, yi) = self.key(font_id, glyph_id, scale, x, y, ink);
         self.clock += 1;
         let clock = self.clock;

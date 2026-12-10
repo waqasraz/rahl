@@ -414,13 +414,20 @@ mod tests {
             let (w, h) = (w as usize, h as usize);
             let mut want = Canvas::new(w, h);
             app.render(&idx, pd.as_ref(), &faces, &mut want, &mut cache).unwrap();
-            let rows = 37;
-            let mut strip = Canvas::strip(w, h, 0, rows);
-            for top in (0..h).step_by(rows) {
-                strip.set_window(top, rows);
+            // Rows (37 at a time), columns (as the C3's panel strips land on
+            // a portrait screen) and tiles.
+            let mut strip = Canvas::strip(w, h, 0, 0, 0, 0);
+            let windows = (0..h).step_by(37).map(|y| (0, w, y, y + 37)).chain((0..w).step_by(40).map(|x| (x, x + 40, 0, h))).chain((0..h).step_by(150).flat_map(|y| (0..w).step_by(130).map(move |x| (x, x + 130, y, y + 150))));
+            for (x0, x1, y0, y1) in windows {
+                strip.set_window(x0, x1, y0, y1);
                 app.render(&idx, pd.as_ref(), &faces, &mut strip, &mut cache).unwrap();
-                let n = strip.data.len();
-                assert!(strip.data[..] == want.data[top * w..top * w + n], "page {} rows {top}..: the strip differs ({:?})", app.page(), app.frame_key());
+                let ((sy0, sy1), (sx0, sx1)) = (strip.rows(), strip.columns());
+                for y in sy0..sy1 {
+                    for x in sx0..sx1 {
+                        let (got, exp) = (strip.data[strip.index(x, y).unwrap()], want.data[y as usize * w + x as usize]);
+                        assert!(got == exp, "page {} window {x0}..{x1} × {y0}..{y1}: ({x}, {y}) is {got}, drawn whole {exp} ({:?})", app.page(), app.frame_key());
+                    }
+                }
             }
         }
     }

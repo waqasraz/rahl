@@ -55,8 +55,12 @@ pub extern "C" fn x4_file_size(path: *const c_char) -> i64 {
     }
 }
 
+/// Card reads so far (`examples/mem_budget.rs` reports them a screen).
+pub static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[no_mangle]
 pub extern "C" fn x4_file_read(path: *const c_char, offset: u32, buf: *mut u8, len: u32) -> i32 {
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(p) = map(path) else { return -1 };
     let Ok(mut f) = fs::File::open(p) else { return -1 };
     if f.seek(SeekFrom::Start(offset as u64)).is_err() {

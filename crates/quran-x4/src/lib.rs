@@ -38,6 +38,7 @@
 
 extern crate alloc;
 
+mod lowmem;
 pub mod online;
 pub mod rotate;
 
@@ -55,7 +56,9 @@ use core::ffi::{c_char, CStr};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use quran_core::app::{Action, App, Caps, Event, FrameKey, PageRender, Persisted, Screen};
-use quran_core::fontstore::{FontLoader, FontStore};
+use quran_core::fontstore::FontLoader;
+#[cfg(not(feature = "lowmem"))]
+use quran_core::fontstore::FontStore;
 use quran_core::hadith::{Card, Cards};
 use quran_core::output::{finish_lut, pack_1bpp, pack_lut_rows, raw_planes, to_1bit, GrayLevels, Planes, PlanesJob, ToneBands, ToneCurve, ToneMethod};
 use quran_core::{uifont, Canvas, GlyphCache, LayoutConfig, TapGate};
@@ -247,21 +250,84 @@ impl Config {
 
 // ------------------------------------------------------------------- fonts
 
+/// Where fonts are kept: whole, or (the original X4) read from the card a
+/// glyph at a time.
+#[cfg(not(feature = "lowmem"))]
+type Fonts = FontStore;
+#[cfg(feature = "lowmem")]
+type Fonts = lowmem::CardFonts;
+
+/// Page fonts kept: the current page's, its neighbours' and a companion
+/// (none kept ahead where nothing is prefetched).
+#[cfg(not(feature = "lowmem"))]
+const PAGE_FONTS: usize = 4;
+#[cfg(feature = "lowmem")]
+const PAGE_FONTS: usize = 2;
+
+/// Default glyph cache, KiB (`cache_kib`).
+#[cfg(not(feature = "lowmem"))]
+const CACHE_KIB: u32 = 3072;
+#[cfg(feature = "lowmem")]
+const CACHE_KIB: u32 = 32;
+
+/// The rasterizer's largest buffer on the original X4: bigger glyphs are
+/// rasterized a band of rows at a time.
+#[cfg(feature = "lowmem")]
+const RASTER_LIMIT: usize = 16 * 1024;
+
 struct SdLoader {
     /// font id → path relative to the pack directory.
+    #[cfg(not(feature = "lowmem"))]
     paths: Vec<(u16, String)>,
+    /// The original X4 looks a path up in pack.idx when a font opens: a
+    /// list of 611 paths would take 47 KB.
+    #[cfg(feature = "lowmem")]
+    idx: Rc<Vec<u8>>,
 }
 
 impl SdLoader {
     /// The pack has a font with this id.
     fn has(&self, font_id: u16) -> bool {
-        self.paths.iter().any(|(id, _)| *id == font_id)
+        self.path(font_id).is_some()
     }
+
+    /// Font `font_id`'s path in the pack directory.
+    fn path(&self, font_id: u16) -> Option<String> {
+        #[cfg(not(feature = "lowmem"))]
+        return self.paths.iter().find(|(id, _)| *id == font_id).map(|(_, p)| p.clone());
+        #[cfg(feature = "lowmem")]
+        return PackIndex::parse_with_ayahs(&self.idx, &lowmem::NoAyahs).ok()?.font_by_id(font_id).map(|f| f.path);
+    }
+}
+
+/// The pack index over `bytes`, its ayah table in them or (the original
+/// X4) on the card.
+pub(crate) fn pack_index<'a>(bytes: &'a [u8], ayahs: &'a lowmem::CardAyahs) -> Result<PackIndex<'a>, quran_pack::PackError> {
+    if ayahs.in_use() {
+        PackIndex::parse_with_ayahs(bytes, ayahs)
+    } else {
+        PackIndex::parse(bytes)
+    }
+}
+
+/// `pack.idx`: all of it, or (the original X4) all but the ayah table,
+/// which stays on the card when it comes last.
+fn read_pack_index() -> Result<(Vec<u8>, lowmem::CardAyahs), String> {
+    let path = format!("{PACK_DIR}/pack.idx");
+    if cfg!(feature = "lowmem") {
+        let head = read_range(&path, 0, 64).ok_or("NO PACK: quran/pack.idx")?;
+        if let Some(off) = PackIndex::ayahs_last(&head) {
+            let bytes = read_range(&path, 0, off).ok_or("NO PACK: quran/pack.idx")?;
+            let ayahs = lowmem::CardAyahs::on_card(&path, off as u32).ok_or("pack.idx path")?;
+            return Ok((bytes, ayahs));
+        }
+    }
+    Ok((read_whole(&path, 4 << 20).ok_or("NO PACK: quran/pack.idx")?, lowmem::CardAyahs::none()))
 }
 
 impl FontLoader for SdLoader {
     fn load(&mut self, font_id: u16) -> Option<Vec<u8>> {
-        let path = self.paths.iter().find(|(id, _)| *id == font_id).map(|(_, p)| p.clone())?;
+        let path = self.path(font_id)?;
         let t = millis();
         // The largest page font is ~700 KB; nothing legitimate is near 4 MB.
         let bytes = read_whole(&format!("{PACK_DIR}/{path}"), 4 << 20);
@@ -468,11 +534,13 @@ pub const CAP_WIFI: u32 = 32;
 pub const CAP_CLOCK: u32 = 64;
 
 pub struct Reader {
-    idx_bytes: Vec<u8>,
+    idx_bytes: Rc<Vec<u8>>,
+    /// The ayah table, when it is not in `idx_bytes` (the original X4).
+    ayahs: lowmem::CardAyahs,
     /// Size of `quran/pages.bin`; page records are read from it on demand
     /// (a few KB each) rather than holding 1.6 MB that a boot has to wait for.
     pages_len: usize,
-    fonts: FontStore,
+    fonts: Fonts,
     loader: SdLoader,
     cache: GlyphCache,
     app: App,
@@ -526,6 +594,9 @@ pub struct Reader {
     /// When the animating screen's next frame is due (`millis`), once the
     /// panel has shown the last one (see [`Reader::anim_poll`]).
     anim_due: Option<u32>,
+    /// The page record of the screen being drawn in strips, from its base
+    /// pass until its gray strips are done (see [`Reader::render_base_strips`]).
+    strip_record: Option<Vec<u8>>,
 }
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -550,6 +621,13 @@ fn set_error(msg: &str) {
         buf[..n].copy_from_slice(&msg.as_bytes()[..n]);
         buf[n] = 0;
     }
+}
+
+/// The glyph cache's (hits, misses) so far (host only, for the tools).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub unsafe fn rahl_cache_stats(r: *const Reader) -> (u64, u64) {
+    ((*r).cache.hits, (*r).cache.misses)
 }
 
 /// What a reader holds, by part, in bytes (host only: `examples/mem_budget.rs`
@@ -589,13 +667,18 @@ impl Reader {
         let cfg = Config::load();
         let (width, height) = (480usize, 800usize);
         let t = millis();
-        let idx_bytes = read_whole(&format!("{PACK_DIR}/pack.idx"), 4 << 20).ok_or("NO PACK: quran/pack.idx")?;
+        let (idx_bytes, ayahs) = read_pack_index()?;
+        let idx_bytes = Rc::new(idx_bytes);
         let pages_len = file_size(&format!("{PACK_DIR}/pages.bin")).ok_or("NO PAGES: quran/pages.bin")?;
-        let mut paths: Vec<(u16, String)> = match PackIndex::parse(&idx_bytes) {
-            Ok(idx) => idx.fonts().map(|f| (f.id, f.path)).collect(),
+        let font_count = match pack_index(&idx_bytes, &ayahs) {
+            Ok(idx) => idx.font_count(),
             Err(e) => return Err(format!("BAD PACK: {e:?}")),
         };
-        log(&format!("pack read: idx {} KiB, pages.bin {} KiB, {} fonts, {} ms", idx_bytes.len() / 1024, pages_len / 1024, paths.len(), millis().wrapping_sub(t)));
+        #[cfg(not(feature = "lowmem"))]
+        let mut paths: Vec<(u16, String)> = pack_index(&idx_bytes, &ayahs).map(|idx| idx.fonts().map(|f| (f.id, f.path)).collect()).unwrap_or_default();
+        log(&format!("pack read: idx {} KiB, pages.bin {} KiB, {} fonts, {} ms", idx_bytes.len() / 1024, pages_len / 1024, font_count, millis().wrapping_sub(t)));
+        // The original X4 has no sleep cards yet: a card is drawn whole.
+        #[cfg(not(feature = "lowmem"))]
         let cards = if cfg.get_u32("sleep_card", 1) == 1 {
             SleepCards::open(width, height).map(|(c, fonts)| {
                 paths.extend(fonts);
@@ -604,6 +687,8 @@ impl Reader {
         } else {
             None
         };
+        #[cfg(feature = "lowmem")]
+        let cards = None;
         let (probe, loaded) = read_state();
         let state_unreadable = state_unreadable(probe, loaded.is_some());
         if state_unreadable {
@@ -611,7 +696,7 @@ impl Reader {
         }
         let mut state = loaded.unwrap_or_default();
         let (mut app, refit) = {
-            let idx = PackIndex::parse(&idx_bytes).map_err(|e| format!("{e:?}"))?;
+            let idx = pack_index(&idx_bytes, &ayahs).map_err(|e| format!("{e:?}"))?;
             on_pack(&mut state, &idx);
             let mut app = App::new(state);
             // Fitted here, once: the look-ahead copies of the app inherit it.
@@ -641,21 +726,33 @@ impl Reader {
             .and_then(|b| String::from_utf8(b).ok())
             .map(|t| quran_core::app::WifiConfig::from_text(&t))
             .unwrap_or_default();
-        let pack_version = PackIndex::parse(&idx_bytes).map(|i| i.version()).unwrap_or(0);
-        let cache_kib = cfg.get_u32("cache_kib", 3072);
+        let pack_version = pack_index(&idx_bytes, &ayahs).map(|i| i.version()).unwrap_or(0);
+        let cache_kib = cfg.get_u32("cache_kib", CACHE_KIB);
         let pack_hash = fnv64(FNV_OFFSET, &idx_bytes);
         let cfg_hash = fnv64(FNV_OFFSET, cfg.text.as_bytes());
+        #[allow(unused_mut)]
+        let mut cache = GlyphCache::new(cache_kib as usize * 1024);
+        #[cfg(feature = "lowmem")]
+        cache.set_raster_limit(RASTER_LIMIT);
+        #[cfg(feature = "lowmem")]
+        let loader_idx = Rc::clone(&idx_bytes);
         Ok(Reader {
             idx_bytes,
+            ayahs,
             pages_len,
-            fonts: FontStore::new(4),
+            fonts: Fonts::new(PAGE_FONTS),
+            #[cfg(not(feature = "lowmem"))]
             loader: SdLoader { paths },
-            cache: GlyphCache::new(cache_kib as usize * 1024),
+            #[cfg(feature = "lowmem")]
+            loader: SdLoader { idx: Rc::clone(&loader_idx) },
+            cache,
             app,
-            canvas: Canvas::new(width, height),
+            // The original X4 draws a strip at a time into a strip's worth.
+            canvas: if cfg!(feature = "lowmem") { Canvas::strip(width, height, 0, 0, 0, 0) } else { Canvas::new(width, height) },
             curve: ToneCurve { gamma: cfg.get_f32("gamma", 0.8), contrast: cfg.get_f32("contrast", 1.0), dark: false },
             bands: ToneBands::from_gray_start(cfg.get_u32("gray_start", 64).clamp(1, 252) as u8),
-            method: if cfg.get_u32("diffuse", 1) == 0 { ToneMethod::Bands } else { ToneMethod::Diffuse },
+            // Diffusion needs whole rows in order; strips are columns.
+            method: if cfg.get_u32("diffuse", 1) == 0 || cfg!(feature = "lowmem") { ToneMethod::Bands } else { ToneMethod::Diffuse },
             levels: GrayLevels::from_percent(cfg.get_u32("gray_light", 81), cfg.get_u32("gray_dark", 93)),
             threshold: cfg.get_u32("threshold", 110).min(255) as u8,
             gray: caps & CAP_GRAY != 0,
@@ -682,13 +779,14 @@ impl Reader {
             taps: TapGate::new(cfg.get_u32("double_tap_ms", quran_core::gesture::DOUBLE_TAP_MS).min(1000)),
             record: None,
             anim_due: None,
+            strip_record: None,
         })
     }
 
     /// The ayah the khatam ending shows, read from `ayahs.bin` once (an
     /// unreadable record leaves the ending without its Arabic).
     fn supply_ayah(&mut self) {
-        let want = match PackIndex::parse(&self.idx_bytes) {
+        let want = match pack_index(&self.idx_bytes, &self.ayahs) {
             Ok(idx) => self.app.wanted_ayah(&idx),
             Err(_) => None,
         };
@@ -762,7 +860,7 @@ impl Reader {
     /// card copy) is an error, not a panic, so the firmware keeps the screen
     /// instead of restarting into the same page forever.
     fn read_record(&self, page: u16) -> Result<Option<Vec<u8>>, String> {
-        let idx = PackIndex::parse(&self.idx_bytes).map_err(|e| format!("{e:?}"))?;
+        let idx = pack_index(&self.idx_bytes, &self.ayahs).map_err(|e| format!("{e:?}"))?;
         let record = match idx.page_loc(page) {
             Ok(l) if l.len > 0 => {
                 let start = l.offset as usize;
@@ -797,7 +895,7 @@ impl Reader {
     }
 
     fn render_app(&mut self, app: &App) -> Result<Frame, String> {
-        let idx = PackIndex::parse(&self.idx_bytes).map_err(|e| format!("{e:?}"))?;
+        let idx = pack_index(&self.idx_bytes, &self.ayahs).map_err(|e| format!("{e:?}"))?;
         // Only the reading screen draws the page; menus and lists read
         // nothing from pages.bin.
         let record = if app.screen == Screen::Reading { self.read_record(app.page())? } else { None };
@@ -816,6 +914,64 @@ impl Reader {
             Some(left) => turn_touch(ev, left, self.width as i32, self.height as i32),
             None => ev,
         }
+    }
+
+    /// The panel mapping for the current screen: a sideways screen goes on
+    /// a quarter turn round.
+    fn panel_rotation(&self, rotation: i32) -> Rotation {
+        match self.app.sideways() {
+            Some(left) => Rotation::from_code(rotation).turned(left),
+            None => Rotation::from_code(rotation),
+        }
+    }
+
+    /// Coverage → panel bits for the current settings, a pixel at a time.
+    fn strip_tones(&self) -> lowmem::Tones {
+        let s = &self.app.state.settings;
+        lowmem::Tones::new(self.gray, s.onebit, self.app.raw_tones(), &self.curve.with_dark(s.dark), s.ink, &self.bands, self.threshold)
+    }
+
+    /// Draw the current screen's B/W base a strip at a time into `base`,
+    /// the whole panel frame, keeping only a strip's canvas (the original
+    /// X4). 0 = it has gray tones: [`Reader::render_gray_strips`] then gives
+    /// the gray masks; 1 = black and white only.
+    #[cfg_attr(not(feature = "lowmem"), allow(dead_code))]
+    fn render_base_strips(&mut self, rot: Rotation, base: &mut [u8]) -> Result<i32, String> {
+        let reading = self.app.screen == Screen::Reading;
+        if reading {
+            self.ensure_page_font(self.app.page());
+        } else {
+            for id in quran_pack::SHARED_FONTS {
+                self.fonts.ensure(id, true, &mut self.loader);
+            }
+            self.supply_ayah();
+        }
+        self.strip_record = if reading { self.read_record(self.app.page())? } else { None };
+        let tones = self.strip_tones();
+        let gray = self.draw_strips(|canvas, draw| lowmem::render_base(canvas, rot, &tones, base, draw))?;
+        Ok(if gray && tones.is_gray() { 0 } else { 1 })
+    }
+
+    /// The gray masks of panel rows `py0 .. py0 + rows` of the screen
+    /// [`Reader::render_base_strips`] drew last, into `lsb` and `msb` (those
+    /// rows only).
+    fn render_gray_strips(&mut self, rot: Rotation, py0: usize, rows: usize, lsb: &mut [u8], msb: &mut [u8]) -> Result<(), String> {
+        let tones = self.strip_tones();
+        self.draw_strips(|canvas, draw| lowmem::render_gray_strip(canvas, rot, &tones, py0, rows, lsb, msb, draw))
+    }
+
+    /// Run `pass` with the canvas set to the current screen's size and a
+    /// way to draw the screen into whatever window the canvas holds.
+    fn draw_strips<T>(&mut self, pass: impl FnOnce(&mut Canvas, &mut dyn FnMut(&mut Canvas) -> Result<(), String>) -> Result<T, String>) -> Result<T, String> {
+        let idx = pack_index(&self.idx_bytes, &self.ayahs).map_err(|e| format!("{e:?}"))?;
+        let page = self.strip_record.as_deref().and_then(|b| PageData::parse(b).ok());
+        let (w, h) = self.app.screen_size();
+        self.canvas.width = w as usize;
+        self.canvas.height = h as usize;
+        let faces = self.fonts.faces();
+        let (app, cache) = (&self.app, &mut self.cache);
+        let mut draw = |c: &mut Canvas| app.render(&idx, page.as_ref(), &faces, c, cache).map_err(|e| format!("{e:?}"));
+        pass(&mut self.canvas, &mut draw)
     }
 
     /// The frame for the current screen, using the prefetched one when it
@@ -884,7 +1040,7 @@ impl Reader {
         let mut tmp = self.app.clone();
         tmp.screen = Screen::Reading;
         let (before, third) = (tmp.page(), tmp.state.settings.third);
-        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        let idx = pack_index(&self.idx_bytes, &self.ayahs).expect("validated");
         tmp.assume_read();
         tmp.handle_page(ev, &idx, page);
         let page = self.skipped(before, tmp.page());
@@ -1038,7 +1194,7 @@ impl Reader {
                         }
                         continue;
                     }
-                    let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+                    let idx = pack_index(&self.idx_bytes, &self.ayahs).expect("validated");
                     let faces = self.fonts.faces();
                     let drawn = r.step(&idx, &faces, &mut self.cache, stop);
                     drop(faces);
@@ -1120,7 +1276,7 @@ impl Reader {
             log("state.txt still unreadable: not saved");
             return false;
         };
-        let Ok(idx) = PackIndex::parse(&self.idx_bytes) else { return false };
+        let Ok(idx) = pack_index(&self.idx_bytes, &self.ayahs) else { return false };
         on_pack(&mut state, &idx);
         let mut app = App::new(state);
         app.cfg = self.app.cfg.clone();
@@ -1141,7 +1297,7 @@ impl Reader {
     }
 
     fn has_page(&self, page: u16) -> bool {
-        PackIndex::parse(&self.idx_bytes).ok().and_then(|i| i.page_loc(page).ok()).map(|l| l.len > 0).unwrap_or(false)
+        pack_index(&self.idx_bytes, &self.ayahs).ok().and_then(|i| i.page_loc(page).ok()).map(|l| l.len > 0).unwrap_or(false)
     }
 
     /// Partial packs: continue in the same direction to the nearest page present.
@@ -1195,7 +1351,7 @@ impl Reader {
         let from_menu = self.app.screen != Screen::Reading;
         let rec = self.zoom_record(Some(ev));
         let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
-        let idx = PackIndex::parse(&self.idx_bytes).expect("validated");
+        let idx = pack_index(&self.idx_bytes, &self.ayahs).expect("validated");
         let ev = match (ev, &self.app.screen) {
             (Event::Tap { x, y }, Screen::GoToPage { .. }) => self.app.keypad_event(x, y).unwrap_or(ev),
             _ => ev,
@@ -1261,13 +1417,13 @@ fn turn_touch(ev: Event, left: bool, w: i32, h: i32) -> Event {
     }
 }
 
-/// Give `canvas` `w`×`h` pixels (portrait and sideways have the same count,
-/// so this only swaps the dimensions).
+/// Give `canvas` `w`×`h` pixels, all of them held (portrait and sideways
+/// have the same count, so this mostly swaps the dimensions; a canvas left
+/// as a strip's window by the strip drawing is made whole again).
 fn shape_canvas(canvas: &mut Canvas, w: usize, h: usize) {
-    if (canvas.width, canvas.height) != (w, h) {
-        canvas.width = w;
-        canvas.height = h;
-        canvas.data.resize(w * h, 0);
+    let whole = canvas.top == 0 && canvas.left == 0 && canvas.cols == 0 && canvas.data.len() == w * h;
+    if (canvas.width, canvas.height) != (w, h) || !whole {
+        canvas.resize(w, h);
     }
 }
 
@@ -1451,6 +1607,25 @@ pub unsafe extern "C" fn rahl_render(r: *mut Reader, base: *mut u8, lsb: *mut u8
         return -1;
     }
     let t = millis();
+    // The original X4: the B/W base in strips, the grays by rahl_gray_strip.
+    #[cfg(feature = "lowmem")]
+    {
+        let _ = (lsb, msb);
+        let rot = reader.panel_rotation(rotation);
+        let (pw, ph) = rot.panel_size(reader.app.screen_size().0 as usize, reader.app.screen_size().1 as usize);
+        let base = core::slice::from_raw_parts_mut(base, stride(pw) * ph);
+        return match reader.render_base_strips(rot, base) {
+            Ok(kind) => {
+                log(&format!("page {} {:?} base in strips {} ms {}", reader.app.page(), reader.app.state.settings.view, millis().wrapping_sub(t), if kind == 1 { "bw" } else { "gray" }));
+                kind
+            }
+            Err(e) => {
+                set_error(&format!("render: {e}"));
+                -1
+            }
+        };
+    }
+    #[allow(unreachable_code)]
     let key = reader.app.frame_key();
     let reading = reader.app.screen == Screen::Reading;
     let hit = if !reading {
@@ -1482,6 +1657,32 @@ pub unsafe extern "C" fn rahl_render(r: *mut Reader, base: *mut u8, lsb: *mut u8
         }
         Err(e) => {
             set_error(&format!("render: {e}"));
+            -1
+        }
+    }
+}
+
+/// The gray masks of panel rows `y0 .. y0 + rows` of the screen the last
+/// `rahl_render` drew, into `lsb` and `msb` (`rows` panel rows each, from
+/// `y0`), for the original X4 to send to the controller a strip at a time
+/// (`writeGrayscalePlaneStrip`). Call for consecutive strips after a
+/// `rahl_render` that returned 0, with the same `rotation`; 0 on success.
+#[no_mangle]
+pub unsafe extern "C" fn rahl_gray_strip(r: *mut Reader, lsb: *mut u8, msb: *mut u8, y0: i32, rows: i32, rotation: i32) -> i32 {
+    let Some(reader) = r.as_mut() else { return -1 };
+    if lsb.is_null() || msb.is_null() || y0 < 0 || rows <= 0 {
+        return -1;
+    }
+    let rot = reader.panel_rotation(rotation);
+    let (w, h) = reader.app.screen_size();
+    let (pw, ph) = rot.panel_size(w as usize, h as usize);
+    let (y0, rows) = (y0 as usize, (rows as usize).min(ph.saturating_sub(y0 as usize)));
+    let n = stride(pw) * rows;
+    let (lsb, msb) = (core::slice::from_raw_parts_mut(lsb, n), core::slice::from_raw_parts_mut(msb, n));
+    match reader.render_gray_strips(rot, y0, rows, lsb, msb) {
+        Ok(()) => 0,
+        Err(e) => {
+            set_error(&format!("gray strip: {e}"));
             -1
         }
     }
@@ -1523,6 +1724,10 @@ pub extern "C" fn rahl_prefetch_pause(on: i32) {
 /// `r` must come from `rahl_open`.
 #[no_mangle]
 pub unsafe extern "C" fn rahl_prefetch(r: *mut Reader) -> i32 {
+    // The original X4 has no room for frames drawn ahead.
+    if cfg!(feature = "lowmem") {
+        return 0;
+    }
     let Some(reader) = r.as_mut() else { return 0 };
     reader.prefetch() as i32
 }
@@ -1883,7 +2088,72 @@ mod tests {
         assert!(white < 100 * 480 * 8, "some ink");
     }
 
+    /// The original X4's strips (B/W base in one pass, gray masks a panel
+    /// strip at a time) set exactly the bits the whole-frame path sets with
+    /// the same tone method, for every panel mapping and look.
     #[test]
+    fn a_screen_in_strips_is_the_frame_drawn_whole() {
+        let Some((_one_at_a_time, r)) = open_reader() else { return };
+        let looks: [fn(&mut App); 6] = [
+            |_| {},
+            |a| a.state.settings.ink = quran_core::output::Ink::Bold,
+            |a| a.state.settings.onebit = true,
+            |a| a.state.settings.dark = true,
+            |a| {
+                a.caps.sideways = true;
+                a.state.settings.sideways = quran_core::app::Sideways::Left;
+            },
+            |a| a.screen = Screen::Menu { cursor: 1 },
+        ];
+        unsafe {
+            (*r).method = ToneMethod::Bands;
+            let base_app = (*r).app.clone();
+            for rotation in [1, 2, 0] {
+                for (i, look) in looks.iter().enumerate() {
+                    for page in [1u16, 2] {
+                        let mut app = base_app.clone();
+                        app.state.page = page;
+                        look(&mut app);
+                        (*r).app = app;
+                        (*r).clear_frames();
+                        let (mut base, mut lsb, mut msb) = buffers();
+                        // The whole frame, as the Pro and Classic draw it.
+                        let rot = (*r).panel_rotation(rotation);
+                        if (*r).app.screen == Screen::Reading {
+                            (*r).ensure_page_font((*r).app.page());
+                        } else {
+                            for id in quran_pack::SHARED_FONTS {
+                                (*r).fonts.ensure(id, true, &mut (*r).loader);
+                            }
+                        }
+                        let app = (*r).app.clone();
+                        let frame = (*r).render_app(&app).unwrap();
+                        let kind = emit(&frame, rot, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr());
+                        let mut base2 = vec![0u8; base.len()];
+                        let kind2 = (*r).render_base_strips(rot, &mut base2).unwrap();
+                        assert_eq!(kind, kind2, "rotation {rotation} look {i} page {page}: kind");
+                        assert!(base == base2, "rotation {rotation} look {i} page {page}: base");
+                        if kind == 0 {
+                            let (w, h) = (*r).app.screen_size();
+                            let (pw, ph) = rot.panel_size(w as usize, h as usize);
+                            let s = stride(pw);
+                            let (mut lsb2, mut msb2) = (vec![0u8; s * ph], vec![0u8; s * ph]);
+                            let rows = 48;
+                            for y0 in (0..ph).step_by(rows) {
+                                let n = rows.min(ph - y0);
+                                (*r).render_gray_strips(rot, y0, n, &mut lsb2[y0 * s..(y0 + n) * s], &mut msb2[y0 * s..(y0 + n) * s]).unwrap();
+                            }
+                            assert!(lsb == lsb2 && msb == msb2, "rotation {rotation} look {i} page {page}: gray masks");
+                        }
+                    }
+                }
+            }
+            rahl_close(r);
+        }
+    }
+
+    #[test]
+    #[cfg(not(feature = "lowmem"))] // prefetched frames: none on the original X4
     fn reader_renders_and_turns() {
         // Start from the first page every run: the saved page of an earlier
         // run can be the last one in the small test pack.
@@ -1938,6 +2208,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "lowmem"))] // prefetched frames: none on the original X4
     fn prefetched_in_slices_the_frames_are_the_rendered_ones() {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         let (mut base, mut lsb, mut msb) = buffers();
@@ -1983,6 +2254,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "lowmem"))] // prefetched frames: none on the original X4
     fn after_a_wake_frame_boot_the_prefetch_loads_every_font_it_needs() {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         unsafe {
@@ -2004,6 +2276,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "lowmem"))] // prefetched frames: none on the original X4
     fn a_turn_onto_a_half_made_frame_finishes_it() {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         let (mut base, mut lsb, mut msb) = buffers();
@@ -2031,6 +2304,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "lowmem"))] // prefetched frames: none on the original X4
     fn a_bookmark_shows_on_a_page_already_drawn() {
         let Some((_one_at_a_time, r)) = open_reader() else { return };
         let (mut base, mut lsb, mut msb) = buffers();
@@ -2059,7 +2333,7 @@ mod tests {
             assert!(matches!((*r).app.screen, Screen::KhatamEnd { step: 0, .. }), "{:?}", (*r).app.screen);
             assert_eq!(out & (RESULT_REDRAW | RESULT_FULL | RESULT_HELD), RESULT_REDRAW | RESULT_FULL | RESULT_HELD);
             assert!(rahl_render(r, base.as_mut_ptr(), lsb.as_mut_ptr(), msb.as_mut_ptr(), 1) >= 0);
-            let idx = PackIndex::parse(&(*r).idx_bytes).unwrap();
+            let idx = pack_index(&(*r).idx_bytes, &(*r).ayahs).unwrap();
             assert_eq!((*r).app.wanted_ayah(&idx), None, "the render read the ayah");
             let (mut frames, mut last) = (1, out);
             let t0 = millis();
