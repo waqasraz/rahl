@@ -4,16 +4,59 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Coverage buffer: one byte per pixel, 0 = no ink, 255 = full ink.
+///
+/// `width` × `height` is the screen drawn on. `data` holds rows `top ..
+/// top + data.len() / width` of it: all of them, except where there is no
+/// room for a whole screen (the original X4 draws in strips, see
+/// [`Canvas::set_window`]). Drawing outside the rows held is clipped, as
+/// drawing off the screen is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
+    /// The first row `data` holds.
+    pub top: usize,
 }
 
 impl Canvas {
     pub fn new(width: usize, height: usize) -> Self {
-        Canvas { width, height, data: vec![0; width * height] }
+        Canvas { width, height, data: vec![0; width * height], top: 0 }
+    }
+
+    /// A `width` × `height` screen of which only `rows` rows from `top` are
+    /// held (cleared).
+    pub fn strip(width: usize, height: usize, top: usize, rows: usize) -> Self {
+        let mut c = Canvas { width, height, data: Vec::new(), top: 0 };
+        c.set_window(top, rows);
+        c
+    }
+
+    /// Hold rows `top .. top + rows` of the screen (clipped to it), cleared.
+    pub fn set_window(&mut self, top: usize, rows: usize) {
+        let top = top.min(self.height);
+        let rows = rows.min(self.height - top);
+        self.top = top;
+        self.data.clear();
+        self.data.resize(self.width * rows, 0);
+    }
+
+    /// The rows held, as screen rows: `y0 .. y1`.
+    #[inline]
+    pub fn rows(&self) -> (i32, i32) {
+        let held = if self.width == 0 { 0 } else { self.data.len() / self.width };
+        (self.top as i32, (self.top + held).min(self.height) as i32)
+    }
+
+    /// Where pixel (`x`, `y`) is in `data`; `None` off the screen or outside
+    /// the rows held.
+    #[inline]
+    pub fn index(&self, x: i32, y: i32) -> Option<usize> {
+        let (y0, y1) = self.rows();
+        if x < 0 || x as usize >= self.width || y < y0 || y >= y1 {
+            return None;
+        }
+        Some((y - y0) as usize * self.width + x as usize)
     }
 
     pub fn clear(&mut self) {
@@ -26,28 +69,31 @@ impl Canvas {
     pub fn resize(&mut self, width: usize, height: usize) {
         self.width = width;
         self.height = height;
+        self.top = 0;
         self.data.resize(width * height, 0);
     }
 
+    /// Coverage at (`x`, `y`); 0 outside the rows held.
     #[inline]
     pub fn get(&self, x: usize, y: usize) -> u8 {
-        self.data[y * self.width + x]
+        self.index(x as i32, y as i32).map_or(0, |i| self.data[i])
     }
 
     /// Composite coverage with saturating add (overlapping marks stay solid).
     #[inline]
     pub fn blend(&mut self, x: i32, y: i32, cov: u8) {
-        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
-            return;
+        if let Some(i) = self.index(x, y) {
+            let p = &mut self.data[i];
+            *p = p.saturating_add(cov);
         }
-        let p = &mut self.data[y as usize * self.width + x as usize];
-        *p = p.saturating_add(cov);
     }
 
     /// Thicken strokes in place by about `grow` / 255 of a pixel on each
-    /// side; see [`embolden`].
+    /// side; see [`embolden`]. On a strip, the rows next to its edges see no
+    /// neighbours beyond them: draw a strip with a margin of rows.
     pub fn embolden(&mut self, grow: u8) {
-        embolden(&mut self.data, self.width, self.height, grow);
+        let (y0, y1) = self.rows();
+        embolden(&mut self.data, self.width, (y1 - y0) as usize, grow);
     }
 
     /// Outline of a rectangle with rounded corners (radius `r`), `thickness`
@@ -79,12 +125,13 @@ impl Canvas {
 
     /// Fill an axis-aligned rectangle (clipped) with full coverage.
     pub fn fill_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32, cov: u8) {
+        let (ry0, ry1) = self.rows();
         let xa = x0.max(0);
-        let ya = y0.max(0);
+        let ya = y0.max(ry0);
         let xb = (x0 + w).min(self.width as i32);
-        let yb = (y0 + h).min(self.height as i32);
+        let yb = (y0 + h).min(ry1);
         for y in ya..yb {
-            let row = y as usize * self.width;
+            let row = (y - ry0) as usize * self.width;
             for x in xa..xb {
                 self.data[row + x as usize] = cov;
             }

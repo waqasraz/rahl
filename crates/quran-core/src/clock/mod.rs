@@ -584,9 +584,8 @@ pub(crate) fn lattice(canvas: &mut Canvas, a: &Area, (bx0, by0, bx1, bottom): (f
         for tx in 0..w {
             let v = tile.get(tx as usize, ty as usize);
             if v > 0 {
-                let (x, y) = ((x0 + tx) as usize, (y0 + ty) as usize);
-                if x < canvas.width && y < canvas.height {
-                    canvas.data[y * canvas.width + x] = v;
+                if let Some(i) = canvas.index((x0 + tx) as i32, (y0 + ty) as i32) {
+                    canvas.data[i] = v;
                 }
             }
         }

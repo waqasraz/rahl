@@ -16,6 +16,7 @@ pub mod cache;
 pub mod canvas;
 pub mod clock;
 pub mod fonts;
+pub mod glf;
 pub mod fontstore;
 pub mod gesture;
 pub mod hadith;

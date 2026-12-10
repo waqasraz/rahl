@@ -147,14 +147,13 @@ fn draw_glyph(canvas: &mut Canvas, r: &mut Rasterizer, face: &Face<'_>, g: Glyph
 /// Composite the rasterizer's coverage at (`px0`, `py0`): each pixel moves
 /// toward `cov` by its coverage, so text works on paper and on a fill.
 fn put(canvas: &mut Canvas, r: &Rasterizer, px0: i32, py0: i32, cov: u8) {
-    let (cw, ch) = (canvas.width as i32, canvas.height as i32);
     let to = cov as i32;
     r.for_each_pixel_2d(|gx, gy, a| {
-        let (cx, cy) = (px0 + gx as i32, py0 + gy as i32);
-        if a <= 0.002 || cx < 0 || cy < 0 || cx >= cw || cy >= ch {
+        if a <= 0.002 {
             return;
         }
-        let p = &mut canvas.data[cy as usize * canvas.width + cx as usize];
+        let Some(i) = canvas.index(px0 + gx as i32, py0 + gy as i32) else { return };
+        let p = &mut canvas.data[i];
         let from = *p as i32;
         let d = (to - from) as f32 * a.min(1.0);
         *p = (from + if d >= 0.0 { d + 0.5 } else { d - 0.5 } as i32) as u8;

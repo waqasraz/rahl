@@ -375,6 +375,56 @@ mod tests {
         assert!(r.canvas() == &want);
     }
 
+    /// The original X4 has no room for a whole screen: it draws one strip
+    /// of rows at a time, each a full render clipped to the strip. Every
+    /// look of every page, and the menu, come out row for row the same.
+    #[test]
+    fn a_screen_drawn_in_strips_is_the_screen_drawn_whole() {
+        let Some((idx_bytes, pages, dir)) = test_pack() else {
+            std::eprintln!("out/pack missing: skipping");
+            return;
+        };
+        let idx = PackIndex::parse(&idx_bytes).unwrap();
+        let mut loader = Disk { dir: dir.clone(), paths: idx.fonts().map(|f| (f.id, f.path)).collect() };
+        let mut fonts = FontStore::new(8);
+        for id in quran_pack::SHARED_FONTS {
+            fonts.ensure(id, true, &mut loader);
+        }
+        let present: Vec<u16> = (1..=quran_pack::PAGE_COUNT).filter(|&p| record(&idx, &pages, p).is_some()).collect();
+        for &p in &present {
+            fonts.ensure_page(p, &mut loader);
+        }
+        let faces = fonts.faces();
+        let mut cache = GlyphCache::new(8 << 20);
+        let mut apps: Vec<App> = Vec::new();
+        for &p in &present {
+            for look in looks() {
+                let mut app = App::new(Persisted { page: p, ..Default::default() });
+                look(&mut app);
+                apps.push(app);
+            }
+        }
+        let mut menu = App::new(Persisted { page: present[0], ..Default::default() });
+        menu.screen = Screen::Menu { cursor: 1 };
+        apps.push(menu);
+        for app in apps {
+            let rec = record(&idx, &pages, app.page());
+            let pd = rec.as_deref().and_then(|b| PageData::parse(b).ok());
+            let (w, h) = app.screen_size();
+            let (w, h) = (w as usize, h as usize);
+            let mut want = Canvas::new(w, h);
+            app.render(&idx, pd.as_ref(), &faces, &mut want, &mut cache).unwrap();
+            let rows = 37;
+            let mut strip = Canvas::strip(w, h, 0, rows);
+            for top in (0..h).step_by(rows) {
+                strip.set_window(top, rows);
+                app.render(&idx, pd.as_ref(), &faces, &mut strip, &mut cache).unwrap();
+                let n = strip.data.len();
+                assert!(strip.data[..] == want.data[top * w..top * w + n], "page {} rows {top}..: the strip differs ({:?})", app.page(), app.frame_key());
+            }
+        }
+    }
+
     #[test]
     fn frame_keys_tell_every_look_apart() {
         let base = App::new(Persisted { page: 5, ..Default::default() });

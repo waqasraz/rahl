@@ -118,16 +118,17 @@ impl GlyphBitmap {
         let y0 = y + self.top as i32;
         let w = self.w as i32;
         let h = self.h as i32;
+        let (ry0, ry1) = canvas.rows();
         let cx0 = x0.max(0);
-        let cy0 = y0.max(0);
+        let cy0 = y0.max(ry0);
         let cx1 = (x0 + w).min(canvas.width as i32);
-        let cy1 = (y0 + h).min(canvas.height as i32);
+        let cy1 = (y0 + h).min(ry1);
         if cx0 >= cx1 || cy0 >= cy1 {
             return;
         }
         for cy in cy0..cy1 {
             let src_row = ((cy - y0) * w) as usize;
-            let dst_row = cy as usize * canvas.width;
+            let dst_row = (cy - ry0) as usize * canvas.width;
             for cx in cx0..cx1 {
                 let mut s = self.data[src_row + (cx - x0) as usize];
                 if ink != 255 {
