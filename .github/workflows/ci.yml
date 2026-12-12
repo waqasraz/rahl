@@ -14,6 +14,11 @@
 # crates/rahl-ota/src/keys.rs) and OTA_RELEASE_TOKEN (the server's
 # RELEASE_TOKEN). Variable (optional): OTA_SERVER.
 #
+# The secrets live in the `release` environment, whose deployment branch
+# policy admits main alone, not in the repository: a branch pushed with an
+# edited workflow (a leaked write token, as at HashiCorp in December 2026)
+# cannot read them, and pull requests from forks get no secrets at all.
+#
 # Actions are pinned to commits (tags can move): the publish job runs
 # them before it holds the signing key.
 name: CI
@@ -223,6 +228,7 @@ jobs:
     name: Publish to the update server
     needs: [test, firmware, pack]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
