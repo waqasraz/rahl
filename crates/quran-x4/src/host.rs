@@ -11,7 +11,8 @@ use std::time::Instant;
 
 static BASE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-#[allow(dead_code)] // the tests point it at the repository root
+/// The tests and `examples/mem_budget.rs` point it at the repository root.
+#[allow(dead_code)]
 pub fn set_base(repo_root: &Path) {
     *BASE.lock().unwrap() = Some(repo_root.to_path_buf());
 }
@@ -20,9 +21,12 @@ fn map(path: *const c_char) -> Option<PathBuf> {
     let p = unsafe { CStr::from_ptr(path) }.to_str().ok()?;
     let root = BASE.lock().unwrap().clone().unwrap_or_else(|| PathBuf::from("."));
     if let Some(rest) = p.strip_prefix("/quran/") {
-        Some(root.join("out/pack").join(rest))
+        // RAHL_PACK picks another pack (e.g. out/pack_all, all 604 pages).
+        let pack = std::env::var("RAHL_PACK").unwrap_or_else(|_| "out/pack".into());
+        Some(root.join(pack).join(rest))
     } else if let Some(rest) = p.strip_prefix("/rahl/") {
-        let dir = root.join("target/rahl_host");
+        // RAHL_HOST_DIR keeps a tool's state and config apart from the tests'.
+        let dir = root.join(std::env::var("RAHL_HOST_DIR").unwrap_or_else(|_| "target/rahl_host".into()));
         let _ = fs::create_dir_all(&dir);
         Some(dir.join(rest))
     } else {
@@ -51,8 +55,12 @@ pub extern "C" fn x4_file_size(path: *const c_char) -> i64 {
     }
 }
 
+/// Card reads so far (`examples/mem_budget.rs` reports them a screen).
+pub static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[no_mangle]
 pub extern "C" fn x4_file_read(path: *const c_char, offset: u32, buf: *mut u8, len: u32) -> i32 {
+    READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let Some(p) = map(path) else { return -1 };
     let Ok(mut f) = fs::File::open(p) else { return -1 };
     if f.seek(SeekFrom::Start(offset as u64)).is_err() {

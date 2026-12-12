@@ -246,11 +246,7 @@ impl Path {
             if a <= 0.002 {
                 return;
             }
-            let (x, y) = (px0 + gx as i32, py0 + gy as i32);
-            if x < 0 || y < 0 || x >= canvas.width as i32 || y >= canvas.height as i32 {
-                return;
-            }
-            let i = y as usize * canvas.width + x as usize;
+            let Some(i) = canvas.index(px0 + gx as i32, py0 + gy as i32) else { return };
             let old = canvas.data[i] as f32;
             let new = match mode {
                 Mode::Add => old + a * k,
@@ -273,19 +269,20 @@ pub fn fill_rect(canvas: &mut Canvas, x: f32, y: f32, w: f32, h: f32, ink: u8, m
     if !(x1 > x && y1 > y) {
         return;
     }
-    let cols = floor_i32(x).max(0)..ceil_i32(x1).min(canvas.width as i32);
-    let rows = floor_i32(y).max(0)..ceil_i32(y1).min(canvas.height as i32);
+    let ((ry0, ry1), (rx0, rx1), stride) = (canvas.rows(), canvas.columns(), canvas.stride());
+    let cols = floor_i32(x).max(rx0)..ceil_i32(x1).min(rx1);
+    let rows = floor_i32(y).max(ry0)..ceil_i32(y1).min(ry1);
     let span = |p: i32, a: f32, b: f32| (b.min(p as f32 + 1.0) - a.max(p as f32)).max(0.0);
     let k = ink as f32;
     for py in rows {
         let ay = span(py, y, y1);
-        let row = py as usize * canvas.width;
+        let row = (py - ry0) as usize * stride;
         for px in cols.clone() {
             let a = (ay * span(px, x, x1)).min(1.0);
             if a <= 0.002 {
                 continue;
             }
-            let i = row + px as usize;
+            let i = row + (px - rx0) as usize;
             let old = canvas.data[i] as f32;
             let new = match mode {
                 Mode::Add => old + a * k,

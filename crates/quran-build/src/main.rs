@@ -16,6 +16,7 @@ mod clock;
 mod data;
 mod dump;
 mod fetch;
+mod glyphs;
 mod hadith;
 mod shape;
 mod verify;
@@ -101,6 +102,12 @@ enum Cmd {
         #[arg(long, default_value = "crates/quran-core/assets/clock.bin")]
         out: PathBuf,
     },
+    /// Write a `.glf` beside every `.ttf` of a pack, for the original X4
+    /// (ESP32-C3), which reads fonts a glyph at a time.
+    Glyphs {
+        #[arg(long, default_value = "out/pack_all")]
+        pack: PathBuf,
+    },
     /// Dump rustybuzz shaping results as JSON for `tools/verify_hb.py`.
     DumpShaping {
         #[arg(long, default_value = "1-3")]
@@ -122,6 +129,7 @@ fn main() -> Result<()> {
         Cmd::Audit { pack, out, onebit_threshold } => audit::run(&cli.data, &pack, &out, onebit_threshold),
         Cmd::Hadith { out, previews, max, width, height } => hadith::run(&cli.data, &out, previews.as_deref(), max, width, height),
         Cmd::ClockAssets { out } => clock::run(&cli.data, &out),
+        Cmd::Glyphs { pack } => glyphs::run(&pack),
         Cmd::DumpShaping { pages, out } => dump::run(&cli.data, &parse_pages(&pages)?, &out),
     }
 }

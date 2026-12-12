@@ -4,16 +4,88 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 /// Coverage buffer: one byte per pixel, 0 = no ink, 255 = full ink.
+///
+/// `width` × `height` is the screen drawn on. `data` holds a window of it:
+/// the whole screen, except where there is no room for one (the original
+/// X4 draws in strips, see [`Canvas::set_window`]). The window is rows
+/// `top ..` and columns `left .. left + cols` (`cols` 0: every column), a
+/// row of it `stride()` bytes, as many rows as `data` has. Drawing outside
+/// the window is clipped, as drawing off the screen is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
+    /// The window's first row.
+    pub top: usize,
+    /// The window's first column.
+    pub left: usize,
+    /// The window's width; 0 = the whole screen's.
+    pub cols: usize,
 }
 
 impl Canvas {
     pub fn new(width: usize, height: usize) -> Self {
-        Canvas { width, height, data: vec![0; width * height] }
+        Canvas { width, height, data: vec![0; width * height], top: 0, left: 0, cols: 0 }
+    }
+
+    /// A `width` × `height` screen of which only the window `x0 .. x1`,
+    /// `y0 .. y1` is held (cleared).
+    pub fn strip(width: usize, height: usize, x0: usize, x1: usize, y0: usize, y1: usize) -> Self {
+        let mut c = Canvas { width, height, data: Vec::new(), top: 0, left: 0, cols: 0 };
+        c.set_window(x0, x1, y0, y1);
+        c
+    }
+
+    /// Hold the window `x0 .. x1`, `y0 .. y1` of the screen (clipped to
+    /// it), cleared.
+    pub fn set_window(&mut self, x0: usize, x1: usize, y0: usize, y1: usize) {
+        let (x0, y0) = (x0.min(self.width), y0.min(self.height));
+        let (x1, y1) = (x1.clamp(x0, self.width), y1.clamp(y0, self.height));
+        self.top = y0;
+        self.left = x0;
+        // An empty window still says it is one, not "every column".
+        self.cols = if x0 == 0 && x1 == self.width { 0 } else { (x1 - x0).max(1) };
+        self.data.clear();
+        if x1 > x0 {
+            self.data.resize((x1 - x0) * (y1 - y0), 0);
+        }
+    }
+
+    /// Bytes a row of the window takes.
+    #[inline]
+    pub fn stride(&self) -> usize {
+        if self.cols == 0 {
+            self.width
+        } else {
+            self.cols
+        }
+    }
+
+    /// The rows held, as screen rows: `y0 .. y1`.
+    #[inline]
+    pub fn rows(&self) -> (i32, i32) {
+        let s = self.stride();
+        let held = if s == 0 { 0 } else { self.data.len() / s };
+        (self.top as i32, (self.top + held).min(self.height) as i32)
+    }
+
+    /// The columns held, as screen columns: `x0 .. x1`.
+    #[inline]
+    pub fn columns(&self) -> (i32, i32) {
+        (self.left as i32, (self.left + self.stride()).min(self.width) as i32)
+    }
+
+    /// Where pixel (`x`, `y`) is in `data`; `None` off the screen or outside
+    /// the window.
+    #[inline]
+    pub fn index(&self, x: i32, y: i32) -> Option<usize> {
+        let (y0, y1) = self.rows();
+        let (x0, x1) = self.columns();
+        if x < x0 || x >= x1 || y < y0 || y >= y1 {
+            return None;
+        }
+        Some((y - y0) as usize * self.stride() + (x - x0) as usize)
     }
 
     pub fn clear(&mut self) {
@@ -26,28 +98,33 @@ impl Canvas {
     pub fn resize(&mut self, width: usize, height: usize) {
         self.width = width;
         self.height = height;
+        self.top = 0;
+        self.left = 0;
+        self.cols = 0;
         self.data.resize(width * height, 0);
     }
 
+    /// Coverage at (`x`, `y`); 0 outside the rows held.
     #[inline]
     pub fn get(&self, x: usize, y: usize) -> u8 {
-        self.data[y * self.width + x]
+        self.index(x as i32, y as i32).map_or(0, |i| self.data[i])
     }
 
     /// Composite coverage with saturating add (overlapping marks stay solid).
     #[inline]
     pub fn blend(&mut self, x: i32, y: i32, cov: u8) {
-        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
-            return;
+        if let Some(i) = self.index(x, y) {
+            let p = &mut self.data[i];
+            *p = p.saturating_add(cov);
         }
-        let p = &mut self.data[y as usize * self.width + x as usize];
-        *p = p.saturating_add(cov);
     }
 
     /// Thicken strokes in place by about `grow` / 255 of a pixel on each
-    /// side; see [`embolden`].
+    /// side; see [`embolden`]. On a strip, the rows next to its edges see no
+    /// neighbours beyond them: draw a strip with a margin of rows.
     pub fn embolden(&mut self, grow: u8) {
-        embolden(&mut self.data, self.width, self.height, grow);
+        let ((y0, y1), stride) = (self.rows(), self.stride());
+        embolden(&mut self.data, stride, (y1 - y0) as usize, grow);
     }
 
     /// Outline of a rectangle with rounded corners (radius `r`), `thickness`
@@ -79,14 +156,15 @@ impl Canvas {
 
     /// Fill an axis-aligned rectangle (clipped) with full coverage.
     pub fn fill_rect(&mut self, x0: i32, y0: i32, w: i32, h: i32, cov: u8) {
-        let xa = x0.max(0);
-        let ya = y0.max(0);
-        let xb = (x0 + w).min(self.width as i32);
-        let yb = (y0 + h).min(self.height as i32);
+        let ((ry0, ry1), (rx0, rx1), s) = (self.rows(), self.columns(), self.stride());
+        let xa = x0.max(rx0);
+        let ya = y0.max(ry0);
+        let xb = (x0 + w).min(rx1);
+        let yb = (y0 + h).min(ry1);
         for y in ya..yb {
-            let row = y as usize * self.width;
+            let row = (y - ry0) as usize * s;
             for x in xa..xb {
-                self.data[row + x as usize] = cov;
+                self.data[row + (x - rx0) as usize] = cov;
             }
         }
     }

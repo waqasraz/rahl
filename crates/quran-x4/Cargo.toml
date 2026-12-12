@@ -16,6 +16,9 @@ crate-type = ["staticlib", "rlib"]
 # and the standard allocator. Device builds use `--no-default-features`.
 default = ["std"]
 std = ["quran-pack/std", "quran-core/std", "rahl-ota/std"]
+# The original X4 (ESP32-C3, no PSRAM): fonts read a glyph at a time from
+# `.glf` files, screens drawn in strips, no frames kept (see src/lowmem.rs).
+lowmem = []
 
 [dependencies]
 quran-pack = { workspace = true }

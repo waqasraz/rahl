@@ -454,7 +454,7 @@ pub unsafe extern "C" fn rahl_sleep_screen(r: *mut Reader, base: *mut u8, lsb: *
     }
     if reader.app.sleep_progress() {
         reader.clear_frames();
-        if let Ok(idx) = quran_pack::PackIndex::parse(&reader.idx_bytes) {
+        if let Ok(idx) = crate::pack_index(&reader.idx_bytes, &reader.ayahs) {
             let t = millis();
             let mut c = Canvas::new(reader.width, reader.height);
             if reader.app.draw_sleep_progress(&idx, &mut c) {

@@ -9,6 +9,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use quran_core::output::{to_1bit, to_gray, ToneCurve};
 use quran_core::reflow::{reflow, ReflowConfig};
+use quran_core::fonts::Glyphs;
 use quran_core::{Canvas, FontSource, GlyphRasterizer, LayoutConfig};
 use quran_pack::{AyahData, GlyphRec, PackIndex, PageData, FONT_ID_HAFS};
 use ttf_parser::{Face, GlyphId};
@@ -18,8 +19,8 @@ pub struct FontSet<'a> {
 }
 
 impl FontSource for FontSet<'_> {
-    fn face(&self, font_id: u16) -> Option<&Face<'_>> {
-        self.faces.get(&font_id)
+    fn face(&self, font_id: u16) -> Option<&dyn Glyphs> {
+        self.faces.get(&font_id).map(|f| f as &dyn Glyphs)
     }
 }
 

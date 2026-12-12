@@ -502,15 +502,49 @@ struct Header {
     ayahs_off: u32,
 }
 
+/// The ayah table of a `pack.idx` kept somewhere other than in memory (the
+/// original X4 reads its records from the card): record `ayah` (0-based)
+/// into `out`, false if it cannot.
+pub trait AyahTable {
+    fn read(&self, ayah: u16, out: &mut [u8; AYAH_IDX_SIZE]) -> bool;
+}
+
 /// Zero-copy view over `pack.idx`.
 #[derive(Clone, Copy)]
 pub struct PackIndex<'a> {
     data: &'a [u8],
     h: Header,
+    /// Where the ayah table is when `data` stops before it.
+    ayahs: Option<&'a dyn AyahTable>,
 }
 
 impl<'a> PackIndex<'a> {
+    /// Where the ayah table starts, if `head` (the start of a `pack.idx`)
+    /// has a header and the table comes after every other one: then
+    /// `head[..that]` and an [`AyahTable`] make a whole index
+    /// ([`PackIndex::parse_with_ayahs`]).
+    pub fn ayahs_last(head: &[u8]) -> Option<usize> {
+        if head.len() < HEADER_SIZE || head[0..4] != MAGIC {
+            return None;
+        }
+        let ayahs = u32_at(head, 36) as usize;
+        let others = [20, 24, 28, 32].iter().map(|&o| u32_at(head, o) as usize);
+        others.into_iter().all(|o| o < ayahs).then_some(ayahs)
+    }
+
+    /// A `pack.idx` whose bytes stop where its ayah table begins (see
+    /// [`PackIndex::ayahs_last`]), the table read through `ayahs`.
+    pub fn parse_with_ayahs(data: &'a [u8], ayahs: &'a dyn AyahTable) -> Result<Self, PackError> {
+        let mut idx = Self::parse_tables(data, false)?;
+        idx.ayahs = Some(ayahs);
+        Ok(idx)
+    }
+
     pub fn parse(data: &'a [u8]) -> Result<Self, PackError> {
+        Self::parse_tables(data, true)
+    }
+
+    fn parse_tables(data: &'a [u8], with_ayahs: bool) -> Result<Self, PackError> {
         if data.len() < HEADER_SIZE {
             return Err(PackError::TooShort);
         }
@@ -533,13 +567,15 @@ impl<'a> PackIndex<'a> {
             pages_off: u32_at(data, 32),
             ayahs_off: u32_at(data, 36),
         };
-        let idx = PackIndex { data, h };
+        let idx = PackIndex { data, h, ayahs: None };
         // Validate that every table fits.
         slice(data, h.fonts_off as usize, h.font_count as usize * FONT_REC_SIZE)?;
         slice(data, h.surahs_off as usize, h.surah_count as usize * SURAH_REC_SIZE)?;
         slice(data, h.juzs_off as usize, h.juz_count as usize * JUZ_REC_SIZE)?;
         slice(data, h.pages_off as usize, h.page_count as usize * PAGE_IDX_SIZE)?;
-        slice(data, h.ayahs_off as usize, h.ayah_count as usize * AYAH_IDX_SIZE)?;
+        if with_ayahs {
+            slice(data, h.ayahs_off as usize, h.ayah_count as usize * AYAH_IDX_SIZE)?;
+        }
         Ok(idx)
     }
 
@@ -612,6 +648,13 @@ impl<'a> PackIndex<'a> {
     pub fn ayah_idx(&self, ayah: u16) -> Result<AyahIdx, PackError> {
         if ayah >= self.h.ayah_count {
             return Err(PackError::OutOfRange);
+        }
+        if let Some(t) = self.ayahs {
+            let mut rec = [0u8; AYAH_IDX_SIZE];
+            if !t.read(ayah, &mut rec) {
+                return Err(PackError::Corrupt("ayah record unreadable"));
+            }
+            return AyahIdx::parse(&rec);
         }
         AyahIdx::parse(slice(self.data, self.h.ayahs_off as usize + ayah as usize * AYAH_IDX_SIZE, AYAH_IDX_SIZE)?)
     }
