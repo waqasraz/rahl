@@ -49,7 +49,10 @@ pub fn redact_macs(text: &str) -> String {
                     && (1..6).all(|k| b.get(i + k * 3 - 1) == Some(&sep));
                 // Not when the pattern goes on (`AC:aa:…:ee` in
                 // `MAC:aa:…:ff`); the MAC starts further on.
-                let goes_on = b.get(i + 17) == Some(&sep) && hex(i + 18);
+                // Only a whole extra pair counts: in `…:ff:error` the MAC
+                // ends at `ff`.
+                let goes_on =
+                    b.get(i + 17) == Some(&sep) && hex(i + 18) && hex(i + 19) && !hex(i + 20);
                 (ok && !goes_on).then_some(17)?
             }
             None => (0..12).all(|k| hex(i + k)).then_some(12)?,
@@ -222,6 +225,9 @@ mod tests {
         assert_eq!(redact_macs("-aa:bb:cc:dd:ee:ff"), "-<mac>");
         assert_eq!(redact_macs("MAC:aa:bb:cc:dd:ee:ff"), "MAC:<mac>");
         assert_eq!(redact_macs(":aabbccddeeff:"), ":<mac>:");
+        assert_eq!(redact_macs("aa:bb:cc:dd:ee:ff:error"), "<mac>:error");
+        assert_eq!(redact_macs("aa-bb-cc-dd-ee-ff-error"), "<mac>-error");
+        assert_eq!(redact_macs("aa:bb:cc:dd:ee:ff:abcdef"), "<mac>:abcdef");
         assert_eq!(
             redact_macs("مِداد aa-bb-cc-dd-ee-ff مِداد"),
             "مِداد <mac> مِداد"
