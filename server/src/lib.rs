@@ -13,6 +13,7 @@ pub mod geo;
 pub mod manifest;
 mod page;
 pub mod routes;
+pub mod stats;
 pub mod storage;
 
 pub use config::Config;

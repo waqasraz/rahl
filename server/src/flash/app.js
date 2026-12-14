@@ -59,8 +59,27 @@ const stamp = (d = new Date()) => d.toISOString().slice(0, 19).replace(/[-:]/g, 
 
 function done(stepId, yes = true) { $(stepId).classList.toggle("done", yes); }
 
-/** Runs one operation at a time; errors land in the step's status line. */
-async function run(statusId, fn) {
+/**
+ * Tells the server a step finished or failed, for the counts on its status
+ * page. Sends the step, the model or pack, its build and the error shown;
+ * never the X4's MAC address or anything from its flash or card.
+ */
+function report(step, ok, extra = {}) {
+  const body = { step, ok, ...extra };
+  if (body.error) body.error = body.error.replace(/\b([0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/gi, "<mac>");
+  fetch("/v1/installer", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    keepalive: true,
+  }).catch(() => {});
+}
+
+/**
+ * Runs one operation at a time; errors land in the step's status line and,
+ * when `step` is given, are reported (except the user cancelling a picker).
+ */
+async function run(statusId, fn, step) {
   if (S.busy) return;
   S.busy = true;
   refresh();
@@ -69,6 +88,8 @@ async function run(statusId, fn) {
   } catch (e) {
     console.error(e);
     status(statusId, explain(e), "err");
+    const cancelled = e && (e.name === "NotFoundError" || e.name === "AbortError");
+    if (step && !cancelled) report(step, false, { error: explain(e) });
   } finally {
     S.busy = false;
     refresh();
@@ -256,9 +277,11 @@ async function connect() {
   showDevice();
   if (S.locked.length) {
     status("connect-status", "Nothing will be written: " + S.locked.join("; ") + ". See “If something goes wrong”.", "err");
+    report("connect", false, { error: "locked: " + S.locked.join("; ") });
   } else {
     status("connect-status", "Connected.", "ok");
     done("step-connect");
+    report("connect", true);
   }
   showBackup();
 }
@@ -371,6 +394,7 @@ async function backup() {
   showBackup();
   status("backup-status", `${describeBackup(S.backup)}. Saved to your Downloads as ${backupName(rec)}` +
     (kept ? " and kept in this browser." : ". This browser couldn't keep a copy, so keep that file."), "ok");
+  report("backup", true);
 }
 
 async function useBackupFile(file) {
@@ -431,6 +455,7 @@ async function install() {
   status("install-status", `Raḥl ${m.version} is installed (app${plan.slot}; the stock firmware stays in app${plan.stock}). ` +
     "The X4 restarts into it. If the card has no Quran yet, do step 4.", "ok");
   done("step-install");
+  report("install", true, { device: model, build: m.build });
 }
 
 /** writeFlash with overall progress and the device's MD5 check of each file. */
@@ -474,6 +499,7 @@ async function restore() {
   await disconnect();
   progress("restore-progress", null);
   status("restore-status", "The stock boot selector and app slots are back. The X4 restarts into the stock firmware.", "ok");
+  report("restore", true);
 }
 
 // ---- 4. card ----
@@ -506,6 +532,7 @@ async function card() {
   status("card-status", `The Quran is on the card (pack of build ${m.build}): ${written} files written, ${same} already up to date` +
     (removed ? `, ${removed} old ones removed` : "") + ". Eject the card before unplugging the X4.", "ok");
   done("step-card");
+  report("card", true, { device: "pack-x4", build: m.build });
 }
 
 // ---- wiring ----
@@ -513,9 +540,9 @@ async function card() {
 function init() {
   if (!navigator.serial || !window.showDirectoryPicker) $("unsupported").hidden = false;
   $("agree").onchange = refresh;
-  $("connect").onclick = () => run("connect-status", connect);
+  $("connect").onclick = () => run("connect-status", connect, "connect");
   $("disconnect").onclick = () => run("connect-status", async () => { await disconnect(); status("connect-status", "Disconnected."); });
-  $("backup").onclick = () => run("backup-status", backup);
+  $("backup").onclick = () => run("backup-status", backup, "backup");
   $("backup-file").onchange = (ev) => {
     const f = ev.target.files[0];
     ev.target.value = "";
@@ -523,9 +550,9 @@ function init() {
   };
   $("backup-save").onclick = () => S.backup && saveFile(S.backup.data, backupName(S.backup));
   for (const r of document.querySelectorAll('input[name="model"]')) r.onchange = refresh;
-  $("install").onclick = () => run("install-status", install);
-  $("restore").onclick = () => run("restore-status", restore);
-  $("card").onclick = () => run("card-status", card);
+  $("install").onclick = () => run("install-status", install, "install");
+  $("restore").onclick = () => run("restore-status", restore, "restore");
+  $("card").onclick = () => run("card-status", card, "card");
   if (navigator.serial) {
     navigator.serial.addEventListener("disconnect", (ev) => {
       if (S.port && ev.target === S.port && !S.busy) {

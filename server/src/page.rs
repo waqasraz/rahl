@@ -1,11 +1,22 @@
-//! The status page at `/`: current releases and recent check-ins, as one
-//! self-contained HTML document. Every value is escaped.
+//! The status page at `/`: current releases, usage, and recent check-ins,
+//! as one self-contained HTML document. Every value is escaped.
 
 use std::fmt::Write;
 use std::net::IpAddr;
 
 use crate::checkins::Checkin;
 use crate::manifest::Manifest;
+use crate::stats::{DeviceRow, Report, StepRow};
+
+/// The page's usage figures.
+pub struct Usage {
+    /// The figures cover the last `days` days.
+    pub days: u64,
+    pub devices: Vec<DeviceRow>,
+    pub installer: Vec<StepRow>,
+    /// The newest installer reports, newest first.
+    pub reports: Vec<Report>,
+}
 
 const HEAD: &str = r#"<!doctype html>
 <html lang="en">
@@ -38,7 +49,12 @@ td.num { text-align: right; white-space: nowrap; }
 "#;
 
 /// Renders the page. `generated` is the time shown in the header.
-pub fn render(releases: &[Manifest], checkins: &[Checkin], generated: &str) -> String {
+pub fn render(
+    releases: &[Manifest],
+    usage: &Usage,
+    checkins: &[Checkin],
+    generated: &str,
+) -> String {
     let mut html = String::with_capacity(8 * 1024 + 256 * (releases.len() + checkins.len()));
     html.push_str(HEAD);
     let _ = writeln!(
@@ -74,6 +90,8 @@ pub fn render(releases: &[Manifest], checkins: &[Checkin], generated: &str) -> S
         html.push_str("</tbody></table></div>\n");
     }
 
+    render_usage(&mut html, usage);
+
     html.push_str("<h2>Recent check-ins</h2>\n");
     if checkins.is_empty() {
         html.push_str("<p class=\"empty\">No device has checked in yet.</p>\n");
@@ -101,6 +119,83 @@ pub fn render(releases: &[Manifest], checkins: &[Checkin], generated: &str) -> S
     }
     html.push_str("</body>\n</html>\n");
     html
+}
+
+fn render_usage(html: &mut String, usage: &Usage) {
+    let _ = writeln!(
+        html,
+        "<h2>Devices running Raḥl (last {} days)</h2>",
+        usage.days
+    );
+    if usage.devices.is_empty() {
+        html.push_str("<p class=\"empty\">No device has checked in.</p>\n");
+    } else {
+        html.push_str(
+            "<p class=\"meta\">Counted by address: devices send no id. Build 0 is a development build.</p>\n\
+             <div class=\"scroll\"><table>\n<thead><tr><th>Device</th><th>Addresses</th>\
+             <th>On a release build</th><th>Newest build</th><th>Last seen (UTC)</th></tr></thead>\n<tbody>\n",
+        );
+        for d in &usage.devices {
+            let newest = d
+                .newest_build
+                .map_or_else(|| "—".to_owned(), |b| b.to_string());
+            let _ = writeln!(
+                html,
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td>\
+                 <td class=\"mono\">{}</td><td class=\"nowrap\">{}</td></tr>",
+                escape(&d.device),
+                d.addresses,
+                d.release,
+                escape(&newest),
+                escape(&readable(&d.last_seen)),
+            );
+        }
+        html.push_str("</tbody></table></div>\n");
+    }
+
+    let _ = writeln!(html, "<h2>Web installer (last {} days)</h2>", usage.days);
+    if usage.installer.iter().all(|s| s.ok + s.failed == 0) {
+        html.push_str("<p class=\"empty\">No reports from the installer.</p>\n");
+    } else {
+        html.push_str(
+            "<div class=\"scroll\"><table>\n<thead><tr><th>Step</th><th>Done</th><th>Failed</th>\
+             <th>Addresses done</th></tr></thead>\n<tbody>\n",
+        );
+        for s in &usage.installer {
+            let _ = writeln!(
+                html,
+                "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                escape(&s.step),
+                s.ok,
+                s.failed,
+                s.ok_addresses,
+            );
+        }
+        html.push_str("</tbody></table></div>\n");
+    }
+    if !usage.reports.is_empty() {
+        html.push_str(
+            "<h2>Recent installer reports</h2>\n<div class=\"scroll\"><table>\n<thead><tr><th>Time (UTC)</th>\
+             <th>Step</th><th>Result</th><th>Device</th><th>Build</th><th>Address</th><th>Error</th></tr></thead>\n<tbody>\n",
+        );
+        for r in &usage.reports {
+            let build = r.build.map_or_else(|| "—".to_owned(), |b| b.to_string());
+            let address = r.ip.as_deref().map_or_else(|| "—".to_owned(), mask_ip);
+            let _ = writeln!(
+                html,
+                "<tr><td class=\"nowrap\">{}</td><td>{}</td><td>{}</td><td>{}</td><td class=\"mono\">{}</td>\
+                 <td class=\"mono\">{}</td><td>{}</td></tr>",
+                escape(&readable(&r.t)),
+                escape(&r.step),
+                if r.ok { "done" } else { "failed" },
+                escape(or_dash(r.device.as_deref())),
+                escape(&build),
+                escape(&address),
+                escape(or_dash(r.error.as_deref())),
+            );
+        }
+        html.push_str("</tbody></table></div>\n");
+    }
 }
 
 /// Escapes text for element content and quoted attribute values.
