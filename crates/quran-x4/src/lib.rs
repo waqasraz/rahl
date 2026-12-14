@@ -42,7 +42,8 @@ pub mod online;
 pub mod rotate;
 
 #[cfg(feature = "std")]
-mod host;
+#[doc(hidden)]
+pub mod host;
 
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -549,6 +550,36 @@ fn set_error(msg: &str) {
         buf[..n].copy_from_slice(&msg.as_bytes()[..n]);
         buf[n] = 0;
     }
+}
+
+/// What a reader holds, by part, in bytes (host only: `examples/mem_budget.rs`
+/// measures what the original X4's 400 KB would have to fit).
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub unsafe fn rahl_mem_report(r: *const Reader) -> Vec<(&'static str, usize)> {
+    let r = &*r;
+    let planes = |f: &Frame| match f {
+        Frame::Gray(p) => p.base.len() + p.lsb.len() + p.msb.len(),
+        Frame::Bw { bits, .. } => bits.len(),
+    };
+    let (shared, page) = r.fonts.resident_bytes();
+    let job = match &r.job {
+        Some(Job { stage: Stage::Convert { canvas, .. }, .. }) => canvas.data.len(),
+        Some(Job { stage: Stage::Draw(_), .. }) => r.width * r.height,
+        None => 0,
+    };
+    vec![
+        ("pack.idx", r.idx_bytes.len()),
+        ("shared fonts", shared),
+        ("page fonts", page),
+        ("glyph cache", r.cache.used_bytes()),
+        ("canvas", r.canvas.data.len()),
+        ("spare canvas", r.spare.as_ref().map_or(0, |c| c.data.len())),
+        ("prefetch job canvas", job),
+        ("cached frames", r.frames.iter().map(|(_, f)| planes(f)).sum()),
+        ("page record", r.record.as_ref().map_or(0, |(_, b)| b.len())),
+        ("sleep card index", r.cards.as_ref().map_or(0, |c| c.prefix.len())),
+    ]
 }
 
 impl Reader {
