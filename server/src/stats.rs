@@ -31,42 +31,46 @@ pub struct Report {
 }
 
 /// `text` with every MAC address replaced by `<mac>`: six hex pairs joined
-/// by `:` or `-`, or twelve hex digits in a row, standing alone (not part of
-/// a longer run of hex digits, such as a SHA-256).
+/// by `:` or `-`, or twelve hex digits in a row, not inside a longer run of
+/// hex digits (such as a SHA-256). Whatever comes before or after, even a
+/// separator, as in `MAC:aa:bb:…` or `-aa-bb-…`, is kept.
 pub fn redact_macs(text: &str) -> String {
-    let is_part = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '-';
-    let is_mac = |token: &str| {
-        let b = token.as_bytes();
-        let hex = |s: &[u8]| s.iter().all(u8::is_ascii_hexdigit);
-        match b.len() {
-            12 => hex(b),
-            17 => {
-                let sep = b[2];
-                (sep == b':' || sep == b'-')
-                    && (0..6).all(|i| hex(&b[i * 3..i * 3 + 2]))
-                    && (1..6).all(|i| b[i * 3 - 1] == sep)
-            }
-            _ => false,
+    let b = text.as_bytes();
+    let hex = |i: usize| b.get(i).is_some_and(u8::is_ascii_hexdigit);
+    // The length of a MAC starting at `i`, if one does.
+    let mac_at = |i: usize| -> Option<usize> {
+        if i > 0 && hex(i - 1) {
+            return None;
         }
+        let sep = b.get(i + 2).copied().filter(|&c| c == b':' || c == b'-');
+        let len = match sep {
+            Some(sep) => {
+                let ok = (0..6).all(|k| hex(i + k * 3) && hex(i + k * 3 + 1))
+                    && (1..6).all(|k| b.get(i + k * 3 - 1) == Some(&sep));
+                // Not when the pattern goes on (`AC:aa:…:ee` in
+                // `MAC:aa:…:ff`); the MAC starts further on.
+                let goes_on = b.get(i + 17) == Some(&sep) && hex(i + 18);
+                (ok && !goes_on).then_some(17)?
+            }
+            None => (0..12).all(|k| hex(i + k)).then_some(12)?,
+        };
+        (!hex(i + len)).then_some(len)
     };
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find(is_part) {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let end = rest.find(|c: char| !is_part(c)).unwrap_or(rest.len());
-        let token = &rest[..end];
-        // A trailing separator (as in "…ee:ff-") belongs to the text.
-        let trimmed = token.trim_end_matches([':', '-']);
-        if is_mac(trimmed) {
-            out.push_str("<mac>");
-            out.push_str(&token[trimmed.len()..]);
-        } else {
-            out.push_str(token);
+    let (mut i, mut copied) = (0, 0);
+    while i < b.len() {
+        // MACs are ASCII, so `i` is a char boundary whenever one matches.
+        match mac_at(i) {
+            Some(len) => {
+                out.push_str(&text[copied..i]);
+                out.push_str("<mac>");
+                i += len;
+                copied = i;
+            }
+            None => i += 1,
         }
-        rest = &rest[end..];
     }
-    out.push_str(rest);
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -215,6 +219,13 @@ mod tests {
         assert_eq!(redact_macs("x4 aa-bb-cc-dd-ee-ff."), "x4 <mac>.");
         assert_eq!(redact_macs("mac aabbccddeeff here"), "mac <mac> here");
         assert_eq!(redact_macs("aa:bb:cc:dd:ee:ff-"), "<mac>-");
+        assert_eq!(redact_macs("-aa:bb:cc:dd:ee:ff"), "-<mac>");
+        assert_eq!(redact_macs("MAC:aa:bb:cc:dd:ee:ff"), "MAC:<mac>");
+        assert_eq!(redact_macs(":aabbccddeeff:"), ":<mac>:");
+        assert_eq!(
+            redact_macs("مِداد aa-bb-cc-dd-ee-ff مِداد"),
+            "مِداد <mac> مِداد"
+        );
         // Not MACs: mixed separators, longer hex runs, short ones.
         for keep in [
             "aa:bb-cc:dd:ee:ff",
