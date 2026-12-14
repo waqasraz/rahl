@@ -1006,6 +1006,97 @@ async fn manifest_requests_are_logged_as_checkins() {
 }
 
 #[tokio::test]
+async fn installer_reports_are_logged_and_counted() {
+    let s = Server::new();
+    let post = |body: &str, ip: &str| {
+        Request::post("/v1/installer")
+            .header("content-type", "application/json")
+            .header("x-real-ip", ip)
+            .header("user-agent", "Mozilla/5.0")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+    for (body, ip) in [
+        (r#"{"step":"connect","ok":true}"#, "203.0.113.1"),
+        (
+            r#"{"step":"install","ok":false,"error":"<b>Timeout</b> on aa:bb:cc:dd:ee:ff"}"#,
+            "203.0.113.1",
+        ),
+        (
+            r#"{"step":"install","ok":true,"device":"x4pro","build":201}"#,
+            "203.0.113.1",
+        ),
+        (
+            r#"{"step":"install","ok":true,"device":"x4c","build":201}"#,
+            "203.0.113.2",
+        ),
+    ] {
+        assert_eq!(s.send(post(body, ip)).await.status, StatusCode::NO_CONTENT);
+    }
+    for bad in [
+        r#"{"step":"format","ok":true}"#,
+        r#"{"step":"install","ok":true,"device":"../x"}"#,
+        r#"{"step":"install","ok":true,"mac":"aa:bb:cc:dd:ee:ff"}"#,
+        r#"{"step":"install"}"#,
+        "not json",
+    ] {
+        let reply = s.send(post(bad, "203.0.113.3")).await;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    let text = fs::read_to_string(s.path("installer.jsonl")).unwrap();
+    let log: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(log.len(), 4);
+    assert_eq!(log[2]["device"], "x4pro");
+    assert_eq!(log[2]["build"], 201);
+    assert_eq!(log[2]["ip"], "203.0.113.1");
+    assert_eq!(
+        log[1]["error"], "<b>Timeout</b> on <mac>",
+        "MACs are redacted"
+    );
+    // Without an address, a report is logged but adds no address.
+    let no_ip = Request::post("/v1/installer")
+        .body(Body::from(r#"{"step":"card","ok":true}"#))
+        .unwrap();
+    assert_eq!(s.send(no_ip).await.status, StatusCode::NO_CONTENT);
+
+    // A device check-in, a browser's and a dev tool's; only the device counts.
+    let tool = [
+        ("user-agent", "rahl-fetch-release"),
+        ("x-real-ip", "203.0.113.5"),
+    ];
+    s.get_with("/v1/manifest/x4pro/stable?build=201", &tool)
+        .await;
+    let device = [
+        ("user-agent", "rahl-x4/0.2.201"),
+        ("x-real-ip", "203.0.113.2"),
+    ];
+    s.get_with("/v1/manifest/x4c/stable?build=201", &device)
+        .await;
+    let browser = [("user-agent", "Mozilla/5.0"), ("x-real-ip", "203.0.113.4")];
+    s.get_with("/v1/manifest/x4pro/stable", &browser).await;
+
+    let html = s.get("/").await.text().to_owned();
+    assert!(html.contains("Devices running Raḥl"), "{html}");
+    assert!(
+        html.contains("<tr><td>x4c</td><td class=\"num\">1</td><td class=\"num\">1</td>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("<tr><td>x4pro</td><td class=\"num\">"),
+        "{html}"
+    );
+    assert!(html.contains("<tr><td>install</td><td class=\"num\">2</td><td class=\"num\">1</td><td class=\"num\">2</td></tr>"), "{html}");
+    assert!(html.contains("<tr><td>card</td><td class=\"num\">1</td><td class=\"num\">0</td><td class=\"num\">0</td></tr>"), "{html}");
+    assert!(html.contains("&lt;b&gt;Timeout&lt;/b&gt; on &lt;mac&gt;") && !html.contains("<b>"));
+    assert!(!html.contains("aa:bb:cc"));
+    assert!(html.contains("203.0.113.x") && !html.contains("203.0.113.1<"));
+}
+
+#[tokio::test]
 async fn the_status_page_escapes_everything() {
     let s = Server::new();
     let data = firmware(9);
@@ -1056,19 +1147,38 @@ async fn the_web_installer_is_served() {
     // Every script and stylesheet the page names is served from /flash/.
     let html = page.text().to_string();
     for name in [
-        "app.js", "core.js", "style.css", "esptool.js", "spark-md5.js", "fflate.js", "NOTICE",
-        "LICENSE.esptool-js", "LICENSE.fflate", "LICENSE.spark-md5",
+        "app.js",
+        "core.js",
+        "style.css",
+        "esptool.js",
+        "spark-md5.js",
+        "fflate.js",
+        "NOTICE",
+        "LICENSE.esptool-js",
+        "LICENSE.fflate",
+        "LICENSE.spark-md5",
     ] {
         let reply = s.get(&format!("/flash/{name}")).await;
         assert_eq!(reply.status, StatusCode::OK, "{name}");
         assert_eq!(reply.header("x-content-type-options"), "nosniff");
         assert!(!reply.body.is_empty(), "{name}");
     }
-    for src in html.split("src=\"").skip(1).chain(html.split("href=\"/flash/").skip(1)) {
+    for src in html
+        .split("src=\"")
+        .skip(1)
+        .chain(html.split("href=\"/flash/").skip(1))
+    {
         let path = src.split('"').next().unwrap();
-        let path = if path.starts_with('/') { path.to_string() } else { format!("/flash/{path}") };
+        let path = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("/flash/{path}")
+        };
         assert_eq!(s.get(&path).await.status, StatusCode::OK, "{path}");
     }
     assert_eq!(s.get("/flash/nope.js").await.status, StatusCode::NOT_FOUND);
-    assert_eq!(s.get("/flash/..%2Fmain.rs").await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        s.get("/flash/..%2Fmain.rs").await.status,
+        StatusCode::NOT_FOUND
+    );
 }

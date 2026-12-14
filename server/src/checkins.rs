@@ -1,6 +1,7 @@
 //! Device check-ins: every manifest request counts as one. The newest few
 //! stay in memory for the status page; all of them are appended to
 //! `checkins.jsonl`, which is trimmed now and then so it stays small.
+//! [`JsonLog`] is the store; the web installer's reports use it too.
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
@@ -8,6 +9,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::write_atomic;
@@ -31,8 +33,12 @@ pub struct Checkin {
     pub ua: Option<String>,
 }
 
-pub struct Checkins {
-    recent: Mutex<VecDeque<Checkin>>,
+pub type Checkins = JsonLog<Checkin>;
+
+/// A JSON-lines log: the newest entries in memory, all of them on disk
+/// until the file is trimmed.
+pub struct JsonLog<T> {
+    recent: Mutex<VecDeque<T>>,
     log: Mutex<Log>,
 }
 
@@ -45,10 +51,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Checkins {
+impl<T: Clone + Serialize + DeserializeOwned> JsonLog<T> {
     /// Opens the log at `path`, reloading its newest entries so the status
     /// page survives a restart.
-    pub fn open(path: PathBuf) -> io::Result<Checkins> {
+    pub fn open(path: PathBuf) -> io::Result<JsonLog<T>> {
         let text = match fs::read(&path) {
             Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -56,7 +62,7 @@ impl Checkins {
         };
         let lines: Vec<&str> = text.lines().collect();
         // Lines that no longer parse (say, cut short by a crash) are skipped.
-        let mut recent: VecDeque<Checkin> = lines
+        let mut recent: VecDeque<T> = lines
             .iter()
             .rev()
             .take(RECENT)
@@ -71,30 +77,47 @@ impl Checkins {
         if log.lines > TRIM_AT {
             log.trim()?;
         }
-        Ok(Checkins {
+        Ok(JsonLog {
             recent: Mutex::new(recent),
             log: Mutex::new(log),
         })
     }
 
-    /// Records a check-in. The in-memory list is always updated; an error
+    /// Records an entry. The in-memory list is always updated; an error
     /// means only that the log file could not be written.
-    pub fn record(&self, checkin: Checkin) -> io::Result<()> {
-        let mut line = serde_json::to_string(&checkin).map_err(io::Error::other)?;
+    pub fn record(&self, entry: T) -> io::Result<()> {
+        let mut line = serde_json::to_string(&entry).map_err(io::Error::other)?;
         line.push('\n');
         {
             let mut recent = lock(&self.recent);
             if recent.len() == RECENT {
                 recent.pop_front();
             }
-            recent.push_back(checkin);
+            recent.push_back(entry);
         }
         lock(&self.log).append(&line)
     }
 
-    /// Up to `n` of the newest check-ins, newest first.
-    pub fn recent(&self, n: usize) -> Vec<Checkin> {
+    /// Up to `n` of the newest entries, newest first.
+    pub fn recent(&self, n: usize) -> Vec<T> {
         lock(&self.recent).iter().rev().take(n).cloned().collect()
+    }
+
+    /// Every entry still in the file, oldest first. Lines that do not
+    /// parse are skipped.
+    pub fn all(&self) -> io::Result<Vec<T>> {
+        // Hold the lock only for the read, so writers wait as little as
+        // possible; the parsing happens after.
+        let read = fs::read(&lock(&self.log).path);
+        let bytes = match read {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        Ok(String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect())
     }
 }
 
@@ -164,6 +187,9 @@ mod tests {
         // A restart reloads the newest entries from the file.
         let reopened = Checkins::open(path).unwrap();
         assert_eq!(reopened.recent(3), recent);
+        let all = reopened.all().unwrap();
+        assert_eq!(all.len(), KEEP);
+        assert_eq!(all[KEEP - 1].build, Some(TRIM_AT as u32 + 1));
     }
 
     #[test]

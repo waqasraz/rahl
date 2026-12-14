@@ -13,10 +13,10 @@ use axum::http::header::{self, HeaderMap, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use http_body_util::BodyExt;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
@@ -24,10 +24,11 @@ use tokio_util::io::ReaderStream;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::{info, warn, Level};
 
-use crate::checkins::{Checkin, Checkins};
+use crate::checkins::{Checkin, Checkins, JsonLog};
 use crate::config::Config;
 use crate::geo::Geo;
 use crate::manifest::Manifest;
+use crate::stats::{self, Report};
 use crate::storage::{self, PublishError, Published, Storage, Stored};
 use crate::{clock, flash, page};
 
@@ -39,6 +40,14 @@ const MAX_MANIFEST_SIZE: usize = 4 * 1024;
 const PAGE_CHECKINS: usize = 50;
 /// Longest User-Agent kept in the check-in log, in characters.
 const MAX_USER_AGENT: usize = 200;
+/// Largest installer report accepted, in bytes.
+const MAX_REPORT_SIZE: usize = 1024;
+/// Longest installer error message kept, in characters.
+const MAX_REPORT_ERROR: usize = 300;
+/// Installer reports shown on the status page.
+const PAGE_REPORTS: usize = 20;
+/// The status page's usage figures cover this many days.
+const STATS_DAYS: u64 = 30;
 
 const TEXT: &str = "text/plain; charset=utf-8";
 /// Release files never change once stored, so anything may cache them forever.
@@ -50,6 +59,7 @@ pub struct AppState {
     config: Arc<Config>,
     storage: Arc<Storage>,
     checkins: Arc<Checkins>,
+    installer: Arc<JsonLog<Report>>,
     geo: Arc<Geo>,
 }
 
@@ -58,11 +68,13 @@ impl AppState {
     pub fn new(config: Config) -> io::Result<AppState> {
         let storage = Storage::open(&config.data_dir, config.keep_builds)?;
         let checkins = Checkins::open(config.data_dir.join("checkins.jsonl"))?;
+        let installer = JsonLog::open(config.data_dir.join("installer.jsonl"))?;
         let geo = Geo::new(config.geoip_url.clone(), config.zoneinfo_dir.clone());
         Ok(AppState {
             config: Arc::new(config),
             storage: Arc::new(storage),
             checkins: Arc::new(checkins),
+            installer: Arc::new(installer),
             geo: Arc::new(geo),
         })
     }
@@ -80,6 +92,7 @@ pub fn app(state: AppState) -> Router {
         .route("/flash/{name}", get(flash::file))
         .route("/v1/time", get(time))
         .route("/v1/releases", get(releases))
+        .route("/v1/installer", post(installer_report))
         .route(
             "/v1/manifest/{device}/{channel}",
             get(get_manifest).put(put_manifest),
@@ -295,6 +308,16 @@ async fn read_body(mut body: Body, headers: &HeaderMap, max: usize) -> Result<By
     Ok(buffer.into())
 }
 
+/// The request's User-Agent, cut to `MAX_USER_AGENT` characters.
+fn user_agent(headers: &HeaderMap) -> Option<String> {
+    headers.get(header::USER_AGENT).map(|ua| {
+        String::from_utf8_lossy(ua.as_bytes())
+            .chars()
+            .take(MAX_USER_AGENT)
+            .collect()
+    })
+}
+
 // ---- handlers ----
 
 async fn healthz() -> &'static str {
@@ -345,12 +368,7 @@ async fn get_manifest(
         channel: channel.clone(),
         build: query_param(&uri, "build").and_then(storage::parse_u32),
         ip: ip.map(|ip| ip.to_string()),
-        ua: headers.get(header::USER_AGENT).map(|ua| {
-            String::from_utf8_lossy(ua.as_bytes())
-                .chars()
-                .take(MAX_USER_AGENT)
-                .collect()
-        }),
+        ua: user_agent(&headers),
     };
     let (checkins, storage) = (state.checkins.clone(), state.storage.clone());
     let (d, c) = (device.clone(), channel.clone());
@@ -685,11 +703,81 @@ async fn releases(State(state): State<AppState>) -> Result<Response, AppError> {
         .into_response())
 }
 
+/// What the web installer sends after each step.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReportBody {
+    step: String,
+    ok: bool,
+    device: Option<String>,
+    build: Option<u32>,
+    error: Option<String>,
+}
+
+/// `POST /v1/installer`: the web installer reports a step it finished or
+/// that failed. Anyone may post; it only feeds the status page's figures.
+async fn installer_report(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<StatusCode, AppError> {
+    let bytes = read_body(body, &headers, MAX_REPORT_SIZE).await?;
+    let body: ReportBody = serde_json::from_slice(&bytes)
+        .map_err(|e| AppError::bad_request(format!("invalid report: {e}")))?;
+    if !stats::STEPS.contains(&body.step.as_str()) {
+        return Err(AppError::bad_request(format!(
+            "unknown step {:?}",
+            body.step
+        )));
+    }
+    if let Some(device) = &body.device {
+        check_name("device", device)?;
+    }
+    let report = Report {
+        t: clock::now_rfc3339(),
+        step: body.step,
+        ok: body.ok,
+        device: body.device,
+        build: body.build,
+        // The page already strips MACs; a hand-made post might not.
+        error: body.error.map(|e| {
+            stats::redact_macs(&e)
+                .chars()
+                .take(MAX_REPORT_ERROR)
+                .collect()
+        }),
+        ip: ip.map(|ip| ip.to_string()),
+        ua: user_agent(&headers),
+    };
+    let installer = state.installer.clone();
+    blocking(move || installer.record(report)).await??;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn status_page(State(state): State<AppState>) -> Result<Response, AppError> {
-    let storage = state.storage.clone();
-    let manifests = blocking(move || storage.current_manifests()).await??;
+    let (storage, checkins, installer) = (
+        state.storage.clone(),
+        state.checkins.clone(),
+        state.installer.clone(),
+    );
+    let since = clock::rfc3339(
+        clock::since_epoch()
+            .as_secs()
+            .saturating_sub(STATS_DAYS * 86_400),
+    );
+    let (manifests, usage) = blocking(move || -> io::Result<_> {
+        let usage = page::Usage {
+            days: STATS_DAYS,
+            devices: stats::devices(&checkins.all()?, &since),
+            installer: stats::installer(&installer.all()?, &since),
+            reports: installer.recent(PAGE_REPORTS),
+        };
+        Ok((storage.current_manifests()?, usage))
+    })
+    .await??;
     let checkins = state.checkins.recent(PAGE_CHECKINS);
-    let html = page::render(&manifests, &checkins, &clock::now_rfc3339());
+    let html = page::render(&manifests, &usage, &checkins, &clock::now_rfc3339());
     Ok((
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
