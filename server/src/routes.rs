@@ -740,9 +740,13 @@ async fn installer_report(
         ok: body.ok,
         device: body.device,
         build: body.build,
-        error: body
-            .error
-            .map(|e| e.chars().take(MAX_REPORT_ERROR).collect()),
+        // The page already strips MACs; a hand-made post might not.
+        error: body.error.map(|e| {
+            stats::redact_macs(&e)
+                .chars()
+                .take(MAX_REPORT_ERROR)
+                .collect()
+        }),
         ip: ip.map(|ip| ip.to_string()),
         ua: user_agent(&headers),
     };

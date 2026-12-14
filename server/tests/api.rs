@@ -1019,7 +1019,7 @@ async fn installer_reports_are_logged_and_counted() {
     for (body, ip) in [
         (r#"{"step":"connect","ok":true}"#, "203.0.113.1"),
         (
-            r#"{"step":"install","ok":false,"error":"<b>Timeout</b>"}"#,
+            r#"{"step":"install","ok":false,"error":"<b>Timeout</b> on aa:bb:cc:dd:ee:ff"}"#,
             "203.0.113.1",
         ),
         (
@@ -1053,8 +1053,23 @@ async fn installer_reports_are_logged_and_counted() {
     assert_eq!(log[2]["device"], "x4pro");
     assert_eq!(log[2]["build"], 201);
     assert_eq!(log[2]["ip"], "203.0.113.1");
+    assert_eq!(
+        log[1]["error"], "<b>Timeout</b> on <mac>",
+        "MACs are redacted"
+    );
+    // Without an address, a report is logged but adds no address.
+    let no_ip = Request::post("/v1/installer")
+        .body(Body::from(r#"{"step":"card","ok":true}"#))
+        .unwrap();
+    assert_eq!(s.send(no_ip).await.status, StatusCode::NO_CONTENT);
 
-    // A device check-in and a browser's; only the device counts.
+    // A device check-in, a browser's and a dev tool's; only the device counts.
+    let tool = [
+        ("user-agent", "rahl-fetch-release"),
+        ("x-real-ip", "203.0.113.5"),
+    ];
+    s.get_with("/v1/manifest/x4pro/stable?build=201", &tool)
+        .await;
     let device = [
         ("user-agent", "rahl-x4/0.2.201"),
         ("x-real-ip", "203.0.113.2"),
@@ -1075,7 +1090,9 @@ async fn installer_reports_are_logged_and_counted() {
         "{html}"
     );
     assert!(html.contains("<tr><td>install</td><td class=\"num\">2</td><td class=\"num\">1</td><td class=\"num\">2</td></tr>"), "{html}");
-    assert!(html.contains("&lt;b&gt;Timeout&lt;/b&gt;") && !html.contains("<b>"));
+    assert!(html.contains("<tr><td>card</td><td class=\"num\">1</td><td class=\"num\">0</td><td class=\"num\">0</td></tr>"), "{html}");
+    assert!(html.contains("&lt;b&gt;Timeout&lt;/b&gt; on &lt;mac&gt;") && !html.contains("<b>"));
+    assert!(!html.contains("aa:bb:cc"));
     assert!(html.contains("203.0.113.x") && !html.contains("203.0.113.1<"));
 }
 

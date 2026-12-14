@@ -66,7 +66,11 @@ function done(stepId, yes = true) { $(stepId).classList.toggle("done", yes); }
  */
 function report(step, ok, extra = {}) {
   const body = { step, ok, ...extra };
-  if (body.error) body.error = body.error.replace(/\b([0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/gi, "<mac>");
+  if (body.error) {
+    body.error = body.error
+      .replace(/\b[0-9a-f]{2}([:-])(?:[0-9a-f]{2}\1){4}[0-9a-f]{2}\b/gi, "<mac>")
+      .replace(/\b[0-9a-f]{12}\b/gi, "<mac>");
+  }
   fetch("/v1/installer", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

@@ -106,8 +106,10 @@ impl<T: Clone + Serialize + DeserializeOwned> JsonLog<T> {
     /// Every entry still in the file, oldest first. Lines that do not
     /// parse are skipped.
     pub fn all(&self) -> io::Result<Vec<T>> {
-        let log = lock(&self.log);
-        let bytes = match fs::read(&log.path) {
+        // Hold the lock only for the read, so writers wait as little as
+        // possible; the parsing happens after.
+        let read = fs::read(&lock(&self.log).path);
+        let bytes = match read {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(e),

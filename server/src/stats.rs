@@ -30,6 +30,46 @@ pub struct Report {
     pub ua: Option<String>,
 }
 
+/// `text` with every MAC address replaced by `<mac>`: six hex pairs joined
+/// by `:` or `-`, or twelve hex digits in a row, standing alone (not part of
+/// a longer run of hex digits, such as a SHA-256).
+pub fn redact_macs(text: &str) -> String {
+    let is_part = |c: char| c.is_ascii_hexdigit() || c == ':' || c == '-';
+    let is_mac = |token: &str| {
+        let b = token.as_bytes();
+        let hex = |s: &[u8]| s.iter().all(u8::is_ascii_hexdigit);
+        match b.len() {
+            12 => hex(b),
+            17 => {
+                let sep = b[2];
+                (sep == b':' || sep == b'-')
+                    && (0..6).all(|i| hex(&b[i * 3..i * 3 + 2]))
+                    && (1..6).all(|i| b[i * 3 - 1] == sep)
+            }
+            _ => false,
+        }
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(is_part) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c: char| !is_part(c)).unwrap_or(rest.len());
+        let token = &rest[..end];
+        // A trailing separator (as in "…ee:ff-") belongs to the text.
+        let trimmed = token.trim_end_matches([':', '-']);
+        if is_mac(trimmed) {
+            out.push_str("<mac>");
+            out.push_str(&token[trimmed.len()..]);
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Devices of one kind seen running Raḥl.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeviceRow {
@@ -65,11 +105,14 @@ pub fn devices(checkins: &[Checkin], since: &str) -> Vec<DeviceRow> {
             continue;
         }
         let acc = by_device.entry(&c.device).or_default();
-        let ip = c.ip.clone().unwrap_or_default();
-        if c.build.is_some_and(|b| b > 0) {
-            acc.release.insert(ip.clone());
+        // A check-in without an address still updates the build and the
+        // time, but is not counted as an address.
+        if let Some(ip) = &c.ip {
+            if c.build.is_some_and(|b| b > 0) {
+                acc.release.insert(ip.clone());
+            }
+            acc.ips.insert(ip.clone());
         }
-        acc.ips.insert(ip);
         acc.newest = acc.newest.max(c.build);
         if c.t > acc.last {
             acc.last = c.t.clone();
@@ -98,6 +141,11 @@ pub struct StepRow {
 }
 
 /// The installer's reports since `since`, one row per step in page order.
+///
+/// Unlike [`devices`], nothing is filtered by User-Agent: the reports come
+/// from browsers, and the endpoint takes posts from anyone. So `ok` and
+/// `failed` can be inflated by hand; `ok_addresses` is the sturdier figure.
+/// The page is for a rough sense of use, nothing depends on it.
 pub fn installer(reports: &[Report], since: &str) -> Vec<StepRow> {
     STEPS
         .iter()
@@ -115,7 +163,9 @@ pub fn installer(reports: &[Report], since: &str) -> Vec<StepRow> {
             {
                 if r.ok {
                     row.ok += 1;
-                    ips.insert(r.ip.as_deref().unwrap_or_default());
+                    if let Some(ip) = r.ip.as_deref() {
+                        ips.insert(ip);
+                    }
                 } else {
                     row.failed += 1;
                 }
@@ -151,6 +201,30 @@ mod tests {
             error: None,
             ip: Some(ip.to_owned()),
             ua: None,
+        }
+    }
+
+    #[test]
+    fn redacts_macs() {
+        assert_eq!(
+            redact_macs(
+                "The backup is from another X4 (AA:bb:cc:dd:ee:0f); back this one up first."
+            ),
+            "The backup is from another X4 (<mac>); back this one up first."
+        );
+        assert_eq!(redact_macs("x4 aa-bb-cc-dd-ee-ff."), "x4 <mac>.");
+        assert_eq!(redact_macs("mac aabbccddeeff here"), "mac <mac> here");
+        assert_eq!(redact_macs("aa:bb:cc:dd:ee:ff-"), "<mac>-");
+        // Not MACs: mixed separators, longer hex runs, short ones.
+        for keep in [
+            "aa:bb-cc:dd:ee:ff",
+            "sha 0123456789abcdef0123456789abcdef",
+            "aabbccddeeff00",
+            "at 0x10000 - 0x20000",
+            "Timeout: failed to connect",
+            "مِداد",
+        ] {
+            assert_eq!(redact_macs(keep), keep);
         }
     }
 
@@ -216,6 +290,17 @@ mod tests {
                 "198.51.100.6",
                 "rahl-kobo/0.2.201",
             ),
+            // No address: counts toward the time and build, not the addresses.
+            Checkin {
+                ip: None,
+                ..checkin(
+                    "2026-12-07T00:00:00Z",
+                    "kobo",
+                    Some(202),
+                    "",
+                    "rahl-kobo/0.2.202",
+                )
+            },
         ];
         assert_eq!(
             devices(&log, since),
@@ -224,8 +309,8 @@ mod tests {
                     device: "kobo".to_owned(),
                     addresses: 1,
                     release: 1,
-                    newest_build: Some(201),
-                    last_seen: "2026-12-06T00:00:00Z".to_owned(),
+                    newest_build: Some(202),
+                    last_seen: "2026-12-07T00:00:00Z".to_owned(),
                 },
                 DeviceRow {
                     device: "x4pro".to_owned(),
@@ -248,6 +333,10 @@ mod tests {
             report("2026-12-02T00:02:00Z", "install", true, "198.51.100.1"),
             report("2026-12-03T00:00:00Z", "install", true, "198.51.100.1"),
             report("2026-12-03T00:00:00Z", "install", true, "198.51.100.2"),
+            Report {
+                ip: None,
+                ..report("2026-12-04T00:00:00Z", "card", true, "")
+            },
         ];
         let rows = installer(&log, since);
         assert_eq!(rows.len(), STEPS.len());
@@ -257,6 +346,6 @@ mod tests {
             (3, 1, 2)
         );
         let card = rows.iter().find(|r| r.step == "card").unwrap();
-        assert_eq!((card.ok, card.failed, card.ok_addresses), (0, 0, 0));
+        assert_eq!((card.ok, card.failed, card.ok_addresses), (1, 0, 0));
     }
 }
