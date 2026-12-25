@@ -193,6 +193,13 @@ impl App {
     }
 
     fn busy(&mut self, req: Request) -> Action {
+        if self.caps.usb_update && matches!(req, Request::CheckUpdate | Request::Install) {
+            return self.notice(
+                "Updates come by cable",
+                alloc::vec![String::from("Connect this reader to a computer over USB and install the new version from there.")],
+                Screen::Network { cursor: 0 },
+            );
+        }
         if matches!(req, Request::SyncTime | Request::CheckUpdate | Request::Install) && !self.wifi.is_set() {
             return self.notice(
                 "Connect to Wi-Fi",
@@ -1359,6 +1366,18 @@ mod tests {
             assert_eq!(a.screen, Screen::Network { cursor: 0 });
             press(&mut a, Event::Select);
             assert_eq!(a.take_request(), Some(Request::Scan));
+        }
+    }
+
+    #[test]
+    fn usb_only_reader_says_so_with_wifi_or_without() {
+        for ssid in ["", "Home"] {
+            let mut a = app();
+            a.caps.usb_update = true;
+            a.wifi.ssid = String::from(ssid);
+            a.net_activate(NetRow::Check);
+            assert_eq!(a.take_request(), None);
+            assert!(matches!(&a.screen, Screen::Notice { title, .. } if title == "Updates come by cable"));
         }
     }
 

@@ -8,7 +8,8 @@
 import { ESPLoader, Transport } from "/flash/esptool.js";
 import {
   FLASH_SIZE, OTADATA_OFF, OTADATA_LEN, TABLE_OFF, TABLE_LEN, DEVICES, MODEL_NAMES,
-  deviceOfTable, otadataImage, slotKinds, modelOf, installPlan, parseManifest, macFromName, safePackPath, writePack,
+  deviceOfTable, otadataImage, slotKinds, modelOf, imageError, installPlan, parseManifest, macFromName, safePackPath,
+  writePack,
 } from "/flash/core.js";
 
 const SparkMD5 = window.SparkMD5;
@@ -511,14 +512,28 @@ async function writeFiles(files, progressId, statusId, what) {
 
 // ---- restore ----
 
+/** Whether restoring `b` gives a reader that starts. The X4 keeps its stock
+ * slot; the Picco's one app must be whole, which a backup taken after an
+ * interrupted write is not. */
+async function restorable(b) {
+  if (D.selector) return true;
+  const [off, len] = D.slots[0];
+  const why = await imageError(b.data.subarray(off, off + len));
+  if (why) log(`backup from ${b.taken} not used for restoring: its app is ${why}`);
+  return !why;
+}
+
 async function restore() {
-  let b = S.backup && S.backup.pristine ? S.backup : null;
+  let b = S.backup && S.backup.pristine && (await restorable(S.backup)) ? S.backup : null;
   if (!b) {
-    const stored = (await storedBackups(S.mac)).filter((r) => r.pristine);
-    b = stored.length ? { ...stored[0], source: "Backup in this browser" } : null;
+    for (const r of await storedBackups(S.mac)) {
+      if (!r.pristine || !(await restorable(r))) continue;
+      b = { ...r, source: "Backup in this browser" };
+      break;
+    }
   }
   if (!b) {
-    throw new Error("There's no backup of this reader from before Raḥl was installed. Choose that file in step 2 (Use a backup file).");
+    throw new Error("There's no intact backup of this reader from before Raḥl was installed. Choose that file in step 2 (Use a backup file).");
   }
   if (b.mac !== S.mac) throw new Error(`That backup is from another ${D.name} (${b.mac}); this one is ${S.mac}. Nothing was written.`);
   if (slotKinds(b.data, D).includes("rahl")) throw new Error("That backup already holds Raḥl; restoring it would not bring stock back.");

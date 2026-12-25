@@ -1897,7 +1897,7 @@ fn main() {
     app.cfg = layout;
     // A front light (brightness only) on the Glo HD; Mode B is not rendered
     // by this build. Both have Wi-Fi and an RTC: the clock and updates.
-    app.caps = Caps { frontlight: model.frontlight(), warmth: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, buttons_only: false, gray_test: false };
+    app.caps = Caps { frontlight: model.frontlight(), warmth: false, reflow: false, sideways: false, wifi: true, clock: true, stock_slot: false, usb_update: false, buttons_only: false, gray_test: false };
     app.firmware = (rahl_ota::VERSION, rahl_ota::BUILD);
     let wifi_path = base.join("wifi.txt");
     app.wifi = fs::read_to_string(&wifi_path).map(|t| WifiConfig::from_text(&t)).unwrap_or_default();

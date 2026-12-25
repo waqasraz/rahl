@@ -142,10 +142,21 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def used_port(out):
+    """The serial port esptool says it connected on, or None."""
+    found = re.findall(r"^Connected to .* on (\S+):\s*$", out, re.M) or re.findall(r"^Serial port (\S+?):?\s*$", out, re.M)
+    return found[-1] if found else None
+
+
 def connect(port, baud):
-    """MAC and partition table of the connected unit; exits unless it is an
-    unlocked Picco."""
+    """(MAC, port) of the connected unit; exits unless it is an unlocked
+    Picco. Without --port, esptool picks a port at each call: everything after
+    the first call stays on the port that one used, so the unit that is
+    checked and backed up is the unit written."""
     out = esptool(["get-security-info"], port, capture=True)
+    port = port or used_port(out)
+    if not port:
+        sys.exit("esptool did not say which port the Picco is on: name it with --port")
     why = locked(out)
     if why:
         sys.exit("REFUSING: " + why)
@@ -161,11 +172,20 @@ def connect(port, baud):
         print("  %-10s 0x%06X  0x%06X" % (name, off, size))
     if not is_picco_table(parts):
         sys.exit("REFUSING: this is not the BOOX Picco's partition table; nothing was written")
-    return m.group(1).lower()
+    return m.group(1).lower(), port
 
 
-def find_backup(mac, named=None):
-    """The newest backup of this unit from before Raḥl, checked."""
+def app_error(path):
+    """Why the app in a backup would not start, or None."""
+    with open(path, "rb") as f:
+        f.seek(APP_OFF)
+        app = f.read(APP_LEN)
+    return image_error(app) if app[0] == 0xE9 else "empty"
+
+
+def find_backup(mac, named=None, starts=False):
+    """The newest backup of this unit from before Raḥl, checked. `starts`:
+    only one whose app is whole (one taken after an interrupted write is not)."""
     for path in [named] if named else sorted(glob.glob(os.path.join(BACKUP_DIR, "picco-*.bin")), reverse=True):
         try:
             with open(os.path.splitext(path)[0] + ".json") as f:
@@ -173,7 +193,7 @@ def find_backup(mac, named=None):
         except (OSError, ValueError):
             meta = {}
         if meta.get("mac") == mac and not meta.get("rahl") and os.path.getsize(path) == FLASH_SIZE \
-                and sha(path) == meta.get("sha256"):
+                and sha(path) == meta.get("sha256") and not (starts and app_error(path)):
             return path
         if named:
             sys.exit("REFUSING: %s is not an intact backup of this unit from before Rahl" % path)
@@ -200,10 +220,16 @@ def backup(mac, port, baud):
     print("backup: %s (keep the .json beside it: restore needs both)" % out)
 
 
-def write_app(path, port, baud):
-    # `keep`: the image goes in byte for byte.
-    esptool(["write-flash", "--flash-mode", "keep", "--flash-size", "keep", hex(APP_OFF), path], port, baud,
-            last=True)
+def write_app(data, port, baud):
+    """Write these bytes, the ones that were checked: a build may have
+    replaced the file they came from since."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "app.bin")
+        with open(path, "wb") as f:
+            f.write(data)
+        # `keep`: the image goes in byte for byte.
+        esptool(["write-flash", "--flash-mode", "keep", "--flash-size", "keep", hex(APP_OFF), path], port, baud,
+                last=True)
 
 
 def main():
@@ -218,37 +244,34 @@ def main():
         if not os.path.exists(a.firmware):
             sys.exit("%s missing: run `pio run -e picco` in firmware/, or pass --firmware" % a.firmware)
         with open(a.firmware, "rb") as f:
-            why = check_firmware(f.read())
+            firmware = f.read()
+        why = check_firmware(firmware)
         if why:
             sys.exit("REFUSING: %s is %s" % (a.firmware, why))
-    mac = connect(a.port, a.baud)
+    mac, port = connect(a.port, a.baud)
     print("BOOX Picco, unlocked")
     if a.cmd == "info":
         print("backup of this unit:", find_backup(mac) or "none yet")
         print(STILL)
     elif a.cmd == "backup":
-        backup(mac, a.port, a.baud)
+        backup(mac, port, a.baud)
         print(STILL)
     elif a.cmd == "install":
         if not find_backup(mac, a.backup):
-            backup(mac, a.port, a.baud)
+            backup(mac, port, a.baud)
             if not find_backup(mac):
                 sys.exit("REFUSING: this Picco already runs Rahl and there is no backup of it from before; "
                          "find that backup and name it with --backup")
-        write_app(a.firmware, a.port, a.baud)
+        write_app(firmware, port, a.baud)
         print("done. Unplug, then press Power.")
     else:
-        path = find_backup(mac, a.backup)
+        path = find_backup(mac, a.backup, starts=True)
         if not path:
-            sys.exit("no backup of this unit from before Rahl in " + BACKUP_DIR)
+            sys.exit("no intact backup of this unit from before Rahl in " + BACKUP_DIR)
         with open(path, "rb") as f:
             f.seek(APP_OFF)
             app = f.read(APP_LEN)
-        with tempfile.TemporaryDirectory() as d:
-            tmp = os.path.join(d, "app.bin")
-            with open(tmp, "wb") as f:
-                f.write(app)
-            write_app(tmp, a.port, a.baud)
+        write_app(app, port, a.baud)
         print("the previous software is back.")
 
 

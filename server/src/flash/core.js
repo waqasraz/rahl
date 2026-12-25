@@ -134,6 +134,30 @@ export function slotKinds(data, device = DEVICES.x4) {
   return device.slots.map((_, i) => slotKind(data, i, device));
 }
 
+/**
+ * Why an ESP32 app image is incomplete or damaged, or null: its segments,
+ * its checksum and, when it carries one, its SHA-256. As in flash.py.
+ */
+export async function imageError(data) {
+  if (data.length < 24 || data[0] !== 0xe9) return "empty";
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let pos = 24, check = 0xef;
+  for (let n = 0; n < data[1]; n++) {
+    if (pos + 8 > data.length) return "cut short";
+    const end = pos + 8 + dv.getUint32(pos + 4, true);
+    if (end > data.length) return "cut short";
+    for (pos += 8; pos < end; pos++) check ^= data[pos];
+  }
+  const end = pos + 16 - (pos % 16);  // the checksum is the last byte of its 16
+  if (end > data.length) return "cut short";
+  if (data[end - 1] !== check) return "damaged (checksum)";
+  if (data[23] === 1) {
+    const want = new Uint8Array(await crypto.subtle.digest("SHA-256", data.slice(0, end)));
+    if (end + 32 > data.length || want.some((v, i) => v !== data[end + i])) return "damaged (SHA-256)";
+  }
+  return null;
+}
+
 /** The model a build of Raḥl in `data` was made for, or null (none, or both). */
 export function modelOf(data) {
   const s = latin1.decode(data);

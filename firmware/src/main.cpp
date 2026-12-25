@@ -893,8 +893,8 @@ static int doRequest(int req, bool background) {
     Locked lock;
     return rahl_reply_networks(reader, buf);
   }
-  // One app slot (BOOX Picco): the running build cannot replace itself, with
-  // Wi-Fi or without.
+  // One app slot (BOOX Picco): the running build cannot replace itself. The
+  // reader says so itself; this ends its background check.
   if ((req == RAHL_REQ_CHECK || req == RAHL_REQ_INSTALL) && !ota::canInstall()) {
     return fail("This reader is updated over its USB cable, from a computer.");
   }
@@ -1757,6 +1757,7 @@ void setup() {
   caps |= RAHL_CAP_WIFI;
   if (rtcclock::present()) caps |= RAHL_CAP_CLOCK;
   if (ota::otherSlot() == ota::Other::Foreign) caps |= RAHL_CAP_STOCK_SLOT;
+  if (!ota::canInstall()) caps |= RAHL_CAP_USB_UPDATE;
   const uint32_t t = millis();
   reader = rahl_open(caps);
   if (!reader) {

@@ -571,6 +571,8 @@ pub struct Caps {
     /// Installing an update replaces the stock firmware kept in the other
     /// app slot (X4): the confirmation says so.
     pub stock_slot: bool,
+    /// Updates come over the USB cable only (BOOX Picco: one app slot).
+    pub usb_update: bool,
     /// No touch screen: show the keyboard's cursor.
     pub buttons_only: bool,
     /// Offer the gray test screen in Settings (a calibration aid, off for
@@ -582,7 +584,7 @@ impl Default for Caps {
     /// The X4 Pro's: a front light with warmth, nothing else.
     fn default() -> Self {
         // The X4 has a front light; reflow rendering is not wired up yet.
-        Caps { frontlight: true, warmth: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, buttons_only: false, gray_test: false }
+        Caps { frontlight: true, warmth: true, reflow: false, sideways: false, wifi: false, clock: false, stock_slot: false, usb_update: false, buttons_only: false, gray_test: false }
     }
 }
 

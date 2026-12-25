@@ -461,6 +461,7 @@ pub const CAP_GRAY: u32 = 4;
 pub const CAP_TOUCH: u32 = 8;
 /// The other app slot holds the stock firmware: an update replaces it.
 pub const CAP_STOCK_SLOT: u32 = 16;
+pub const CAP_USB_UPDATE: u32 = 128;
 /// Wi-Fi for the clock and updates.
 pub const CAP_WIFI: u32 = 32;
 /// An RTC keeps time through deep sleep (the sleep clock).
@@ -601,6 +602,7 @@ impl Reader {
             wifi: caps & CAP_WIFI != 0,
             clock: caps & CAP_CLOCK != 0,
             stock_slot: caps & CAP_STOCK_SLOT != 0,
+            usb_update: caps & CAP_USB_UPDATE != 0,
             buttons_only: caps & CAP_TOUCH == 0,
             // Only where the panel can show the grays it measures.
             gray_test: cfg.get_u32("gray_test", 0) == 1 && caps & CAP_GRAY != 0,

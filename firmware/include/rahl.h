@@ -23,6 +23,7 @@ typedef struct rahl_reader rahl_reader;
 #define RAHL_CAP_STOCK_SLOT 16u  // the other app slot holds the stock firmware
 #define RAHL_CAP_WIFI 32u
 #define RAHL_CAP_CLOCK 64u       // an RTC keeps time through deep sleep
+#define RAHL_CAP_USB_UPDATE 128u // no second app slot: updates come over USB only
 
 // Events for rahl_event(). `a`/`b` carry the argument where noted.
 #define RAHL_EV_NEXT 1

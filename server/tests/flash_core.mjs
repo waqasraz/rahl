@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import {
   FLASH_SIZE, OTADATA_OFF, SLOTS, otadataImage, activeSlot, slotKinds, modelOf, installPlan,
   parseManifest, macFromName, safePackPath,
-  DEVICES, TABLE_OFF, deviceOfTable,
+  DEVICES, TABLE_OFF, deviceOfTable, imageError,
 } from "../src/flash/core.js";
 
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -128,4 +128,25 @@ test("the Picco's one slot is replaced, only on a Picco", () => {
   assert.equal(modelOf(piccoDump("Rahl_Picco")), "picco");
   assert.throws(() => installPlan(piccoDump("BOOX", X4_TABLE), 2e6, P), /not from a BOOX Picco/);
   assert.throws(() => installPlan(piccoDump("BOOX"), 0xe70001, P), /larger/);
+});
+
+test("imageError: a whole app passes; empty, cut or changed ones do not", async () => {
+  const body = new Uint8Array(100).map((_, i) => i * 7);
+  const img = new Uint8Array(144 + 32);  // 24 + 8 + 100, checksum at 143, SHA-256
+  img.set([0xe9, 1]);
+  img[23] = 1;
+  img[28] = body.length;
+  img.set(body, 32);
+  img[143] = body.reduce((x, b) => x ^ b, 0xef);
+  img.set(new Uint8Array(await crypto.subtle.digest("SHA-256", img.slice(0, 144))), 144);
+  assert.equal(await imageError(img), null);
+  const slot = new Uint8Array(4096).fill(0xff);
+  assert.equal(await imageError(slot), "empty");
+  slot.set(img);
+  assert.equal(await imageError(slot), null);
+  assert.equal(await imageError(img.slice(0, 90)), "cut short");
+  assert.match(await imageError(img.slice(0, 150)), /SHA-256/);
+  const flipped = img.slice();
+  flipped[60] ^= 1;
+  assert.match(await imageError(flipped), /checksum/);
 });
