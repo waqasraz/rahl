@@ -155,7 +155,6 @@ jobs:
           pio run -e x4pro
           # The same Rust library serves both models.
           RAHL_RUST=skip pio run -e x4c
-          # Compiled so it keeps building; not published (docs/picco.md).
           RAHL_RUST=skip pio run -e picco
           mkdir -p ../out/fw/x4pro ../out/fw/x4c ../out/fw/picco
           cp .pio/build/x4pro/firmware.bin ../out/fw/x4pro/
@@ -258,7 +257,7 @@ jobs:
       - name: Arrange the builds
         run: |
           mkdir -p release/kobo
-          cp -r artifacts/firmware/x4pro artifacts/firmware/x4c release/
+          cp -r artifacts/firmware/x4pro artifacts/firmware/x4c artifacts/firmware/picco release/
           # The update carries no rcS, so the Mini and the Glo HD share it.
           cp artifacts/kobo/update-KoboRoot.tgz release/kobo/KoboRoot.tgz
           # The X4 pack, for the web installer (/flash) on the server.

@@ -28,7 +28,7 @@ device ─ GET /v1/manifest/{device}/{channel}?build=N ──▶ │            
 | PUT | `/v1/files/{device}/{build}/{name}` | token | Upload a release file |
 | GET | `/v1/releases` | — | Every current manifest, as JSON |
 | GET | `/` | — | Status page: releases and recent check-ins |
-| GET | `/flash`, `/flash/{file}` | — | The web installer for the Xteink X4 (see below) |
+| GET | `/flash`, `/flash/picco`, `/flash/{file}` | — | The web installers for the Xteink X4 and BOOX Picco (see below) |
 
 "token" means `Authorization: Bearer <RELEASE_TOKEN>`; without it the answer
 is `401`. When the server has no `RELEASE_TOKEN` at all, uploads answer `503`.
@@ -340,6 +340,14 @@ manifest's size and SHA-256. CI publishes `pack-x4` (the zip of the
 `quran/` folder) only when it changed. The page and its scripts are
 compiled into the binary (`src/flash/`; third-party files and their
 versions in `src/flash/NOTICE`) and served under a CSP that allows
-nothing but this origin. The slot and selector logic (`src/flash/core.js`)
+nothing but this origin.
+
+`/flash/picco` is the same installer for the BOOX Picco (`picco` manifest).
+It follows `deploy/picco/flash.py`: the Picco has one app slot, so Raḥl
+replaces the BOOX software there and nothing else is written; restore puts
+that slot back. Each page reads the partition table on connecting and
+refuses the other page's reader.
+
+The slot and selector logic (`src/flash/core.js`)
 is tested under Node: `node --test tests/flash_core.mjs`.
 

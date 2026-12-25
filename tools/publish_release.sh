@@ -5,7 +5,7 @@
 #   tools/publish_release.sh DIR
 #
 # DIR holds the build outputs: x4pro/firmware.bin, x4c/firmware.bin,
-# kobo/KoboRoot.tgz, and optionally pack/rahl-pack-x4.zip (the Quran pack the
+# picco/firmware.bin, kobo/KoboRoot.tgz, and optionally pack/rahl-pack-x4.zip (the Quran pack the
 # web installer at /flash copies to the card; published as device pack-x4
 # only when it differs from the one already there). Environment:
 #   RAHL_BUILD, RAHL_VERSION, RAHL_COMMIT   the build identity the binaries were compiled with
@@ -70,6 +70,8 @@ publish() {
 echo "publishing build $RAHL_BUILD ($RAHL_VERSION, $RAHL_COMMIT) to $server ($channel)"
 publish x4pro "$dir/x4pro/firmware.bin" firmware.bin
 publish x4c "$dir/x4c/firmware.bin" firmware.bin
+# For the web installer's Picco page; the Picco itself never fetches it.
+publish picco "$dir/picco/firmware.bin" firmware.bin
 publish kobo "$dir/kobo/KoboRoot.tgz" KoboRoot.tgz
 pack="$dir/pack/rahl-pack-x4.zip"
 if [ -f "$pack" ]; then

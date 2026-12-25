@@ -15,8 +15,48 @@ const ESP_OTA_IMG_VALID = 2;
 const ESP_OTA_IMG_INVALID = 3;
 const ESP_OTA_IMG_ABORTED = 4;
 // The USB product name each build carries (firmware/platformio.ini).
-export const MODEL_TAGS = { x4pro: "Rahl_X4_Pro", x4c: "Rahl_X4_Classic" };
-export const MODEL_NAMES = { x4pro: "X4 Pro", x4c: "X4 Classic" };
+export const MODEL_TAGS = { x4pro: "Rahl_X4_Pro", x4c: "Rahl_X4_Classic", picco: "Rahl_Picco" };
+export const MODEL_NAMES = { x4pro: "X4 Pro", x4c: "X4 Classic", picco: "BOOX Picco" };
+
+export const TABLE_OFF = 0x8000;
+export const TABLE_LEN = 0xc00;
+
+/**
+ * What the installer needs to know about a device; each page names its own
+ * in <body data-device>. `selector`: the stock firmware stays in the other
+ * slot and otadata picks one. The Picco has a single slot (as in
+ * deploy/picco/flash.py): Raḥl replaces what is there, nothing else is written.
+ */
+export const DEVICES = {
+  x4: { id: "x4", name: "X4", long: "Xteink X4 Pro or X4 Classic", slots: SLOTS, selector: true, models: ["x4pro", "x4c"] },
+  picco: { id: "picco", name: "Picco", long: "BOOX Picco", slots: [[0xe0000, 0xe70000]], selector: false, models: ["picco"] },
+};
+
+/** The app partitions of a binary partition table: [{name, subtype, off, size}]. */
+export function appPartitions(raw) {
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out = [];
+  for (let i = 0; i + 32 <= raw.length && dv.getUint16(i, true) === 0x50aa; i += 32) {
+    if (raw[i + 2] !== 0) continue;
+    out.push({
+      name: latin1.decode(raw.subarray(i + 12, i + 28)).split("\0")[0],
+      subtype: raw[i + 3], off: dv.getUint32(i + 4, true), size: dv.getUint32(i + 8, true),
+    });
+  }
+  return out;
+}
+
+/** The device ("x4", "picco") a partition table belongs to, or null. */
+export function deviceOfTable(raw) {
+  const apps = appPartitions(raw);
+  const ota = apps.filter((a) => a.subtype >= 0x10 && a.subtype < 0x20);
+  for (const d of Object.values(DEVICES)) {
+    const same = ota.length === d.slots.length &&
+      d.slots.every(([off, size], i) => ota[i].subtype === 0x10 + i && ota[i].off === off && ota[i].size === size);
+    if (same && (d.selector || apps.some((a) => a.name === "safeboot"))) return d.id;
+  }
+  return null;
+}
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -75,21 +115,22 @@ export function activeSlot(data) {
 const latin1 = new TextDecoder("latin1");
 
 /**
- * What a slot of a dump holds: 'empty', 'stock', 'rahl' or 'unknown'. By
- * contents, never by the boot selector: a dump taken after an install has
- * the selector on Raḥl's slot.
+ * What a slot of a dump holds: 'empty', 'stock', 'rahl' or 'unknown'
+ * (Picco: 'empty', 'rahl' or 'other'). By contents, never by the boot
+ * selector: a dump taken after an install has the selector on Raḥl's slot.
  */
-export function slotKind(data, slot) {
-  const [off, len] = SLOTS[slot];
+export function slotKind(data, slot, device = DEVICES.x4) {
+  const [off, len] = device.slots[slot];
   if (data[off] === 0xff) return "empty";
   const s = latin1.decode(data.subarray(off, off + len));
+  if (!device.selector) return s.includes(MODEL_TAGS.picco) ? "rahl" : "other";
   if (s.includes("Rahl_X4") || s.includes("Midad_X4")) return "rahl";
   if (s.includes("ESP32S3_X4") || s.toLowerCase().includes("xteink")) return "stock";
   return "unknown";
 }
 
-export function slotKinds(data) {
-  return SLOTS.map((_, i) => slotKind(data, i));
+export function slotKinds(data, device = DEVICES.x4) {
+  return device.slots.map((_, i) => slotKind(data, i, device));
 }
 
 /** The model a build of Raḥl in `data` was made for, or null (none, or both). */
@@ -100,11 +141,19 @@ export function modelOf(data) {
 }
 
 /**
- * Where to install: the slot stock does not occupy. Throws with a message
- * for the user when the dump doesn't allow a safe choice.
+ * Where to install: the slot stock does not occupy, or the Picco's only
+ * one. Throws with a message for the user when the dump doesn't allow a
+ * safe choice.
  */
-export function installPlan(backup, fwSize) {
-  const kinds = slotKinds(backup);
+export function installPlan(backup, fwSize, device = DEVICES.x4) {
+  const kinds = slotKinds(backup, device);
+  if (!device.selector) {
+    if (deviceOfTable(backup.subarray(TABLE_OFF, TABLE_OFF + TABLE_LEN)) !== device.id) {
+      throw new Error(`The backup is not from a ${device.long}. Nothing was written.`);
+    }
+    if (fwSize > device.slots[0][1]) throw new Error("The firmware is larger than the app slot.");
+    return { slot: 0, stock: null, kinds, replaces: kinds[0] === "rahl" };
+  }
   const stock = kinds.flatMap((k, i) => (k === "stock" ? [i] : []));
   if (stock.length !== 1) {
     throw new Error(

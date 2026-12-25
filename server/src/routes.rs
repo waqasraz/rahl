@@ -89,6 +89,7 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(status_page))
         .route("/healthz", get(healthz))
         .route("/flash", get(flash::index))
+        .route("/flash/picco", get(flash::picco))
         .route("/flash/{name}", get(flash::file))
         .route("/v1/time", get(time))
         .route("/v1/releases", get(releases))

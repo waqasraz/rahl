@@ -1,7 +1,12 @@
 # BOOX Picco
 
-**Experimental: it compiles, but it has not run on a real Picco yet.** Not
-in the releases until it has.
+**Experimental: it compiles, but it has not run on a real Picco yet.**
+
+**To install it**, open
+[the Picco web installer](https://rahl-ota-production.up.railway.app/flash/picco)
+in Chrome or Edge on a computer and follow its steps: connect, back up,
+install, copy the Quran to the card. Updates are the same page again.
+The rest of this page is for developers.
 
 The Picco is an ESP32-S3 with 16 MB flash, 8 MB PSRAM and an 800x480 panel,
 like the X4 Pro, so it runs the same reader (`crates/quran-x4`) and reads the
@@ -10,7 +15,7 @@ same card (`quran/`, the X4 pack). What differs:
 | | X4 Pro | Picco |
 |---|---|---|
 | App slots | two; stock stays in the other | one (0xE0000): Raḥl replaces the BOOX reader |
-| Updates | over the air | over the USB cable |
+| Updates | over the air | over the USB cable (the web installer) |
 | Next / previous page | left / right side key | rocker down / up |
 | Menu | Home pad, or tap the middle | tap the middle |
 | USB drive at boot | hold the right side key | hold the rocker down |

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raḥl Installer</title>
+<meta name="description" content="Install the Raḥl Quran reader on a BOOX Picco from the browser.">
+<link rel="stylesheet" href="/flash/style.css">
+<script src="/flash/spark-md5.js"></script>
+<script src="/flash/fflate.js"></script>
+<script type="module" src="/flash/app.js"></script>
+</head>
+<body data-device="picco">
+<main>
+  <nav class="devices" aria-label="Your reader">
+    <a href="/flash">Xteink X4 Pro / Classic</a>
+    <a href="/flash/picco" aria-current="page">BOOX Picco</a>
+  </nav>
+  <header>
+    <h1>Install Raḥl on a BOOX Picco</h1>
+    <p class="lede">The Quran reader for the Picco, installed from this page over a USB cable. It <b>replaces</b>
+      the BOOX software. A full backup is saved to your computer first, so you can go back.</p>
+    <p class="meta" id="latest">Checking the newest build…</p>
+  </header>
+
+  <div class="notice warn" id="unsupported" hidden>
+    This page needs <b>Chrome</b> or <b>Edge</b> on a computer (Windows, macOS, Linux or ChromeOS).
+    Other browsers can't talk to USB devices. Phones and tablets don't work either.
+  </div>
+
+  <section class="notice risk" aria-labelledby="risk-title">
+    <h2 id="risk-title">Install at your own risk</h2>
+    <p>Raḥl is an independent, unofficial project. It isn't made, endorsed or supported by BOOX (Onyx),
+      and installing it may affect your warranty.</p>
+    <p><b>The Picco version is experimental: it has not been tested on a real Picco yet.</b>
+      Some things may not work.</p>
+    <p>The installer is careful: it backs up the whole device first, and writes only the app itself,
+      never the bootloader or BOOX's recovery software. Things can still go wrong, though: a cable that
+      drops out, the battery dying mid-write, or a unit that behaves differently. Keep the
+      battery charged and keep your backup file.</p>
+    <p>The software and this page are provided as is, without warranty of any kind. You're
+      responsible for what you install on your device.</p>
+    <label class="agree"><input type="checkbox" id="agree"> I understand and want to continue</label>
+  </section>
+
+  <ol class="steps">
+    <li class="step" id="step-connect">
+      <h2><span class="num">1</span> Connect the reader</h2>
+      <p>The BOOX software hides the USB connection, so start the Picco like this:</p>
+      <ol class="small">
+        <li>Unplug the cable and switch the Picco fully <b>off</b> (not just asleep).</li>
+        <li>Hold <b>Power</b> and <b>Up</b> together, and plug in a USB <em>data</em> cable while holding them.</li>
+        <li>Keep holding for about ten seconds, then let go. The screen doesn't change. That's normal.</li>
+      </ol>
+      <p class="small">Already running Raḥl? Just plug it in, and if it asks about USB, tap the bottom
+        half to keep reading.</p>
+      <div class="actions">
+        <button id="connect" class="primary">Connect</button>
+        <button id="disconnect" hidden>Disconnect</button>
+      </div>
+      <dl class="facts" id="device" hidden></dl>
+      <p class="status" role="status" id="connect-status"></p>
+    </li>
+
+    <li class="step" id="step-backup">
+      <h2><span class="num">2</span> Back up the device</h2>
+      <p>Reads all 16 MB of the Picco's memory (about 3 minutes), checks it against the device, and saves
+        it to your Downloads. <b>Keep that file.</b> It's the only copy of your
+        Picco's own software, and how you get it back.
+        This browser keeps a copy as well.</p>
+      <div class="actions">
+        <button id="backup" disabled>Back up</button>
+        <label class="filebtn" id="backup-file-label">
+          <input type="file" id="backup-file" accept=".bin" disabled> Use a backup file
+        </label>
+        <button id="backup-save" hidden>Save the backup again</button>
+      </div>
+      <div class="progress" id="backup-progress" hidden><div></div></div>
+      <p class="status" role="status" id="backup-status"></p>
+    </li>
+
+    <li class="step" id="step-install">
+      <h2><span class="num">3</span> Install Raḥl</h2>
+      <p>Puts Raḥl in place of the BOOX software. To update later, come back to this page and install
+        again: the backup kept in this browser is used, so it takes a minute.</p>
+      <div class="actions">
+        <button id="install" class="primary" disabled>Install</button>
+      </div>
+      <div class="progress" id="install-progress" hidden><div></div></div>
+      <p class="status" role="status" id="install-status"></p>
+    </li>
+
+    <li class="step" id="step-card">
+      <h2><span class="num">4</span> Copy the Quran to the card</h2>
+      <p>The pages, fonts and sleep screens, about 70 MB. The card has to show up on this
+        computer. Either way works:</p>
+      <ul class="small">
+        <li><b>Through the Picco</b> (after step 3): with the cable in, hold the rocker <b>down</b> while
+          switching it on, until it says “USB drive”. If it asks about USB, tap the top half.</li>
+        <li><b>With a card reader:</b> take the microSD card out and put it in this computer.</li>
+      </ul>
+      <p>Then choose the card itself (often called “NO NAME”), not a folder on it. Only the
+        <code>quran</code> folder is changed; files that are already up to date are skipped.</p>
+      <div class="actions">
+        <button id="card" class="primary">Choose the card</button>
+      </div>
+      <div class="progress" id="card-progress" hidden><div></div></div>
+      <p class="status" role="status" id="card-status"></p>
+    </li>
+  </ol>
+
+  <details class="extra" id="restore-box">
+    <summary>Back to the BOOX software</summary>
+    <p>Writes the BOOX software back from a backup taken <em>before</em> Raḥl was
+      installed. Connect first (step 1). The backup saved in this browser is used, or choose your
+      backup file in step 2.</p>
+    <div class="actions">
+      <button id="restore" disabled>Restore the BOOX software</button>
+    </div>
+    <div class="progress" id="restore-progress" hidden><div></div></div>
+    <p class="status" role="status" id="restore-status"></p>
+  </details>
+
+  <details class="extra">
+    <summary>If something goes wrong</summary>
+    <ul>
+      <li><b>No device in the list, or it disappears:</b> do the three steps in step 1 again; the Picco
+        has to be fully off first. Try another cable (many only charge) or another USB port.</li>
+      <li><b>“Failed to connect” or a timeout:</b> the same. Close other programs that might be using
+        the port, and other tabs with an installer open.</li>
+      <li><b>“NO SD CARD” or a message about the pack:</b> the card is missing, or doesn't have the Quran
+        yet (step 4).</li>
+      <li><b>Nothing on the screen after installing:</b> unplug it and press Power. If it stays blank,
+        connect as in step 1 and restore the BOOX software below step 4.</li>
+      <li>The bootloader is never written, so the Picco can always be connected again as in step 1.</li>
+    </ul>
+  </details>
+
+  <details class="extra">
+    <summary>Log</summary>
+    <pre id="log"></pre>
+  </details>
+
+  <footer class="small">
+    Firmware and pack come from this server, checked against their published SHA-256.
+    The page tells the server which steps finished or failed, with the model and build
+    (never the Picco's MAC address or anything on it), for the counts on its status page.
+    <a href="/">Update server status</a> · <a href="/flash/NOTICE">third-party notices</a>
+  </footer>
+</main>
+</body>
+</html>
