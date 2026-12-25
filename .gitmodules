@@ -2,3 +2,6 @@
 	path = firmware/freeink-sdk
 	url = https://github.com/waqasraz/freeink-sdk.git
 	branch = midad-uc8179-window
+[submodule "firmware/freeink-sdk-picco"]
+	path = firmware/freeink-sdk-picco
+	url = https://github.com/Free-Ink/freeink-sdk.git

@@ -88,6 +88,11 @@ void onProgress(void* ctx, size_t done, size_t total) {
 
 }  // namespace
 
+bool canInstall() {
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  return next && next != esp_ota_get_running_partition();
+}
+
 Other otherSlot() {
   const esp_partition_t* run = esp_ota_get_running_partition();
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);

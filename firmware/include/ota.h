@@ -15,6 +15,10 @@ namespace ota {
 enum class Other { Empty, Rahl, Foreign };
 Other otherSlot();
 
+// Is there a second app slot to update into? The BOOX Picco's table has one
+// slot only, so its updates come over the USB cable.
+bool canInstall();
+
 // Early in setup, with the card mounted. A build installed over the air
 // counts its boots in /rahl/ota_trial.txt; three that never reach a
 // screen switch back to the build before it. `sleepAfter` is set when the
