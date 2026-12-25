@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {
   FLASH_SIZE, OTADATA_OFF, SLOTS, otadataImage, activeSlot, slotKinds, modelOf, installPlan,
   parseManifest, macFromName, safePackPath,
+  DEVICES, TABLE_OFF, deviceOfTable, imageError,
 } from "../src/flash/core.js";
 
 const hex = (b) => Buffer.from(b).toString("hex");
@@ -72,4 +73,80 @@ test("backup names and pack paths", () => {
   for (const bad of ["quran/", "rahl/rahl.cfg", "quran/../x", "quran//a", "/quran/a", "quran\\a"]) {
     assert.equal(safePackPath(bad), null, bad);
   }
+});
+
+// (type, subtype, offset, size, name) rows as a binary partition table.
+function table(rows) {
+  const raw = new Uint8Array(0xc00).fill(0xff);
+  const dv = new DataView(raw.buffer);
+  rows.forEach(([type, sub, off, size, name], i) => {
+    const o = i * 32;
+    raw.fill(0, o, o + 32);
+    dv.setUint16(o, 0x50aa, true);
+    raw[o + 2] = type;
+    raw[o + 3] = sub;
+    dv.setUint32(o + 4, off, true);
+    dv.setUint32(o + 8, size, true);
+    raw.set(ascii(name), o + 12);
+  });
+  return raw;
+}
+const PICCO_TABLE = table([
+  [1, 2, 0x9000, 0xc000, "nvs"], [1, 0, 0x15000, 0x2000, "otadata"], [0, 0, 0x20000, 0xc0000, "safeboot"],
+  [0, 0x10, 0xe0000, 0xe70000, "app"], [1, 0x82, 0xf50000, 0x80000, "spiffs"],
+  [1, 3, 0xfd0000, 0x10000, "coredump"],
+]);
+const X4_TABLE = table([
+  [1, 2, 0x9000, 0x5000, "nvs"], [1, 0, 0xe000, 0x2000, "otadata"],
+  [0, 0x10, 0x10000, 0x7e0000, "app0"], [0, 0x11, 0x7f0000, 0x7e0000, "app1"],
+]);
+
+function piccoDump(tag, tbl = PICCO_TABLE) {
+  const d = new Uint8Array(FLASH_SIZE).fill(0xff);
+  d[0] = 0xe9;
+  d.set(tbl, TABLE_OFF);
+  d[0xe0000] = 0xe9;
+  d.set(ascii(tag), 0xe0000 + 4096);
+  return d;
+}
+
+test("the partition table tells the readers apart", () => {
+  assert.equal(deviceOfTable(PICCO_TABLE), "picco");
+  assert.equal(deviceOfTable(X4_TABLE), "x4");
+  assert.equal(deviceOfTable(new Uint8Array(0xc00).fill(0xff)), null);
+  // Any entry moved or resized (here safeboot, into the app slot): refused.
+  const grown = PICCO_TABLE.slice();
+  new DataView(grown.buffer).setUint32(2 * 32 + 8, 0xd0000, true);
+  assert.equal(deviceOfTable(grown), null);
+  assert.equal(deviceOfTable(table([[0, 0x10, 0xe0000, 0xe70000, "app"]])), null);
+});
+
+test("the Picco's one slot is replaced, only on a Picco", () => {
+  const P = DEVICES.picco;
+  assert.deepEqual(installPlan(piccoDump("BOOX"), 2e6, P), { slot: 0, stock: null, kinds: ["other"], replaces: false });
+  assert.equal(installPlan(piccoDump("Rahl_Picco"), 2e6, P).replaces, true);
+  assert.equal(modelOf(piccoDump("Rahl_Picco")), "picco");
+  assert.throws(() => installPlan(piccoDump("BOOX", X4_TABLE), 2e6, P), /not from a BOOX Picco/);
+  assert.throws(() => installPlan(piccoDump("BOOX"), 0xe70001, P), /larger/);
+});
+
+test("imageError: a whole app passes; empty, cut or changed ones do not", async () => {
+  const body = new Uint8Array(100).map((_, i) => i * 7);
+  const img = new Uint8Array(144 + 32);  // 24 + 8 + 100, checksum at 143, SHA-256
+  img.set([0xe9, 1]);
+  img[23] = 1;
+  img[28] = body.length;
+  img.set(body, 32);
+  img[143] = body.reduce((x, b) => x ^ b, 0xef);
+  img.set(new Uint8Array(await crypto.subtle.digest("SHA-256", img.slice(0, 144))), 144);
+  assert.equal(await imageError(img), null);
+  const slot = new Uint8Array(4096).fill(0xff);
+  assert.equal(await imageError(slot), "empty");
+  slot.set(img);
+  assert.equal(await imageError(slot), null);
+  assert.equal(await imageError(img.slice(0, 90)), "cut short");
+  assert.match(await imageError(img.slice(0, 150)), /SHA-256/);
+  const flipped = img.slice();
+  flipped[60] ^= 1;
+  assert.match(await imageError(flipped), /checksum/);
 });

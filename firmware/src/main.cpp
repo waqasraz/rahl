@@ -18,10 +18,13 @@
 //                 double tap = magnify that line: then the keys and taps
 //                 (upper half back, lower half on) move it a line at a
 //                 time, and a double tap or Back ends it
+//   rocker        (BOOX Picco) down = next page, up = previous page; no Home
+//                 pad: a tap on the middle of the page opens the menu
 //   power         release = sleep; asleep, a press wakes it, also while the
 //                 sleep screen is up and the upkeep still runs behind it
 //                 (the press that woke it is never a sleep)
-//   Right side key held at boot = USB drive without touching the card
+//   Right side key (Picco: rocker down) held at boot = USB drive without
+//                 touching the card
 //
 // Wi-Fi is on only while the reader serves a request (joining a network,
 // setting the clock, checking for and installing an update; net.cpp) and
@@ -98,6 +101,8 @@ extern "C" bool verifyRollbackLater() { return true; }
 // The id updates are fetched for (rahl-ota device ids).
 #if FREEINK_DEVICE_X4CLASSIC
 static constexpr const char* kDeviceId = "x4c";
+#elif FREEINK_DEVICE_PICCO
+static constexpr const char* kDeviceId = "picco";
 #else
 static constexpr const char* kDeviceId = "x4pro";
 #endif
@@ -728,8 +733,14 @@ static bool collect(const InputFrame& f, Pending& out, uint32_t* at) {
 
   // Side keys: Left (BTN_UP) turns forward, Right (BTN_DOWN) back; the
   // reader applies the direction setting and moves list cursors itself.
+#if FREEINK_DEVICE_PICCO
+  // One rocker on the right edge: down goes on, up goes back.
+  if (pressed(InputManager::BTN_DOWN)) out.push(RAHL_EV_NEXT);
+  if (pressed(InputManager::BTN_UP)) out.push(RAHL_EV_PREV);
+#else
   if (pressed(InputManager::BTN_UP)) out.push(RAHL_EV_NEXT);
   if (pressed(InputManager::BTN_DOWN)) out.push(RAHL_EV_PREV);
+#endif
   // Bottom cluster (X4 Classic, X4 and X3): Left/Right page too so a
   // one-handed grip works either way; Confirm selects / opens the menu.
   if (pressed(InputManager::BTN_LEFT)) out.push(RAHL_EV_NEXT);
@@ -881,6 +892,11 @@ static int doRequest(int req, bool background) {
     if (net::scan(buf, sizeof buf) < 0) return fail("Wi-Fi could not look for networks.");
     Locked lock;
     return rahl_reply_networks(reader, buf);
+  }
+  // One app slot (BOOX Picco): the running build cannot replace itself. The
+  // reader says so itself; this ends its background check.
+  if ((req == RAHL_REQ_CHECK || req == RAHL_REQ_INSTALL) && !ota::canInstall()) {
+    return fail("This reader is updated over its USB cable, from a computer.");
   }
   if (!has) return fail("No Wi-Fi network is set up.");
   if (!net::join(ssid, pass, why, sizeof why)) return fail(why);
@@ -1670,6 +1686,11 @@ void setup() {
   input.begin();
   input.update();
   frontlight.begin();
+#if FREEINK_DEVICE_PICCO
+  // The charger's voltage and current limits; without this some units do
+  // not charge at all (the AW32001 starts disabled).
+  logf("charger: %s", BatteryMonitor::configureCharger() ? "configured" : "not found");
+#endif
   bootMarks.mark("input");
   logf("input: touch %s, frontlight %s", input.hasTouch() ? "yes" : "no", frontlight.present() ? "yes" : "no");
   // Wall-clock time from the RTC (UTC), when it has been set.
@@ -1725,7 +1746,7 @@ void setup() {
   // The recovery path that needs no working touch or reader: the right side
   // key held at boot hands the card to the host before anything reads it.
   if (!upkeepWake && input.isPressed(InputManager::BTN_DOWN)) {
-    logf("right side key held at boot: usb drive");
+    logf("%s held at boot: usb drive", FREEINK_DEVICE_PICCO ? "rocker down" : "right side key");
     usbDrive();
   }
 #endif
@@ -1736,6 +1757,7 @@ void setup() {
   caps |= RAHL_CAP_WIFI;
   if (rtcclock::present()) caps |= RAHL_CAP_CLOCK;
   if (ota::otherSlot() == ota::Other::Foreign) caps |= RAHL_CAP_STOCK_SLOT;
+  if (!ota::canInstall()) caps |= RAHL_CAP_USB_UPDATE;
   const uint32_t t = millis();
   reader = rahl_open(caps);
   if (!reader) {

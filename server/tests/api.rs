@@ -1163,6 +1163,14 @@ async fn the_web_installer_is_served() {
         assert_eq!(reply.header("x-content-type-options"), "nosniff");
         assert!(!reply.body.is_empty(), "{name}");
     }
+    // The Picco's page: the same files, for another device.
+    let picco = s.get("/flash/picco").await;
+    assert_eq!(picco.status, StatusCode::OK);
+    assert_eq!(picco.header("content-security-policy"), csp);
+    let picco = picco.text().to_string();
+    assert!(html.contains("<body data-device=\"x4\">"));
+    assert!(picco.contains("<body data-device=\"picco\">"));
+    let html = html + &picco;
     for src in html
         .split("src=\"")
         .skip(1)

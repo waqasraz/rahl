@@ -148,16 +148,18 @@ jobs:
             ./espup install --targets esp32s3 --toolchain-version 1.97.0.0
           fi
           rustup run esp rustc --version
-      - name: Build X4 Pro and X4 Classic
+      - name: Build X4 Pro, X4 Classic and BOOX Picco
         working-directory: firmware
         run: |
           . ~/export-esp.sh
           pio run -e x4pro
           # The same Rust library serves both models.
           RAHL_RUST=skip pio run -e x4c
-          mkdir -p ../out/fw/x4pro ../out/fw/x4c
+          RAHL_RUST=skip pio run -e picco
+          mkdir -p ../out/fw/x4pro ../out/fw/x4c ../out/fw/picco
           cp .pio/build/x4pro/firmware.bin ../out/fw/x4pro/
           cp .pio/build/x4c/firmware.bin ../out/fw/x4c/
+          cp .pio/build/picco/firmware.bin ../out/fw/picco/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: firmware
@@ -255,7 +257,7 @@ jobs:
       - name: Arrange the builds
         run: |
           mkdir -p release/kobo
-          cp -r artifacts/firmware/x4pro artifacts/firmware/x4c release/
+          cp -r artifacts/firmware/x4pro artifacts/firmware/x4c artifacts/firmware/picco release/
           # The update carries no rcS, so the Mini and the Glo HD share it.
           cp artifacts/kobo/update-KoboRoot.tgz release/kobo/KoboRoot.tgz
           # The X4 pack, for the web installer (/flash) on the server.

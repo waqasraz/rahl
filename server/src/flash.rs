@@ -1,5 +1,6 @@
-//! The web installer at `/flash`: one page and its scripts, compiled into
-//! the binary. The page talks to an Xteink X4 over Web Serial (Chrome,
+//! The web installer: a page per reader (`/flash` for the Xteink X4,
+//! `/flash/picco` for the BOOX Picco) and the scripts they share, compiled
+//! into the binary. The page talks to the reader over Web Serial (Chrome,
 //! Edge), backs up its flash, installs the newest stable build into the free
 //! app slot, and copies the Quran pack to the card. Firmware and pack come
 //! from this server's own `/v1/manifest` and `/v1/files`, so the page needs
@@ -29,9 +30,19 @@ const FILES: &[(&str, &str, &[u8])] = &[
 ];
 
 const INDEX: &str = include_str!("flash/index.html");
+const PICCO: &str = include_str!("flash/picco.html");
 
-/// `GET /flash`: the installer page.
+/// `GET /flash`: the installer page for the Xteink X4.
 pub async fn index() -> Response {
+    page(INDEX)
+}
+
+/// `GET /flash/picco`: the installer page for the BOOX Picco.
+pub async fn picco() -> Response {
+    page(PICCO)
+}
+
+fn page(html: &'static str) -> Response {
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -39,7 +50,7 @@ pub async fn index() -> Response {
             (header::CONTENT_SECURITY_POLICY, CSP),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
-        INDEX,
+        html,
     )
         .into_response()
 }

@@ -1,7 +1,7 @@
 # Raḥl
 
 An offline Quran reader for e-ink: the Xteink X4 Pro and Classic, and the
-Kobo Mini and Glo HD. It shows the Madinah Mushaf (the 1441H print), all
+Kobo Mini and Glo HD, with experimental support for the BOOX Picco. It shows the Madinah Mushaf (the 1441H print), all
 604 pages, crisp and fast; it keeps count of your daily reading; and it
 helps you memorize, with reviews it schedules for you and a parent or
 teacher listening. No account, and no internet needed to read.
@@ -14,6 +14,10 @@ teacher listening. No account, and no internet needed to read.
 
 **Install it yourself:** on an Xteink X4 Pro / Classic, open the
 [web installer](https://rahl-ota-production.up.railway.app/flash) in Chrome or Edge.
+On a BOOX Picco, use the
+[Picco web installer](https://rahl-ota-production.up.railway.app/flash/picco)
+(experimental: not yet tested on a real Picco, and it replaces the BOOX
+software, after a full backup; see [docs/picco.md](docs/picco.md)).
 Or download a build from the [Releases page](https://github.com/waqasraz/rahl/releases)
 and follow [docs/flashing.md](docs/flashing.md) (X4, Kobo Mini / Glo HD).
 
@@ -222,6 +226,7 @@ server/              the update server (Rust, on Railway); see server/README.md
 .github/workflows    CI: tests and builds on every pull request; on main, signs and publishes the builds
                      to the update server and makes a GitHub release (tools/release_notes.sh)
 deploy/kobo          launcher, boot-script patch and KoboRoot.tgz builder
+deploy/picco         flash.py for the BOOX Picco (backup / install / restore over USB)
 deploy/x4            flash.py (backup / install / restore over USB), make_sd.py (card layout)
 tools/verify_hb.py   cross-check rustybuzz against real HarfBuzz (uharfbuzz)
 tools/check_text.py  cross-check our text, letters and harakat, against Tanzil
@@ -229,6 +234,7 @@ docs/pack-format.md  pack format reference
 docs/eink-antialiasing.md  how gray text works on the X4 panel (from CrossPoint) and what to change
 docs/kobo.md         building, installing and restoring the Kobo kiosk
 docs/x4.md           building, installing (without bricking) and restoring on the Xteink X4 family
+docs/picco.md        the BOOX Picco: installing, what differs, what is still to check
 docs/flashing.md     installing a release by cable, for people who do not build the firmware
 docs/porting.md      lessons from the Kobo port as a checklist for the X4 Pro and other devices
 docs/ota.md          Wi-Fi, the clock and over-the-air updates: releases, keys, server, devices

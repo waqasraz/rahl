@@ -25,7 +25,7 @@ and Raḥl's agree.
 
 | Component | Where | Licence |
 |---|---|---|
-| FreeInk SDK (X4 drivers), with code derived from the OpenX4 community SDK | `firmware/freeink-sdk` (submodule) | MIT (its `LICENSE` and `NOTICE`) |
+| FreeInk SDK (X4 drivers), with code derived from the OpenX4 community SDK | `firmware/freeink-sdk`, `firmware/freeink-sdk-picco` (submodules) | MIT (its `LICENSE` and `NOTICE`) |
 | ESP-IDF / Arduino-ESP32 (via PlatformIO) | linked into the X4 firmware | Apache-2.0 and the licences of their components |
 | Rust crates | `Cargo.lock`, `server/Cargo.lock` | Permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0, MPL-2.0). Run `cargo metadata` to list them. |
 | esptool-js 0.7.0, fflate 0.8.2, spark-md5 3.0.2 (web installer) | `server/src/flash/` | Apache-2.0, MIT, WTFPL (see `server/src/flash/NOTICE`) |

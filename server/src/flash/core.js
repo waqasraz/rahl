@@ -15,8 +15,49 @@ const ESP_OTA_IMG_VALID = 2;
 const ESP_OTA_IMG_INVALID = 3;
 const ESP_OTA_IMG_ABORTED = 4;
 // The USB product name each build carries (firmware/platformio.ini).
-export const MODEL_TAGS = { x4pro: "Rahl_X4_Pro", x4c: "Rahl_X4_Classic" };
-export const MODEL_NAMES = { x4pro: "X4 Pro", x4c: "X4 Classic" };
+export const MODEL_TAGS = { x4pro: "Rahl_X4_Pro", x4c: "Rahl_X4_Classic", picco: "Rahl_Picco" };
+export const MODEL_NAMES = { x4pro: "X4 Pro", x4c: "X4 Classic", picco: "BOOX Picco" };
+
+export const TABLE_OFF = 0x8000;
+export const TABLE_LEN = 0xc00;
+
+/**
+ * What the installer needs to know about a device; each page names its own
+ * in <body data-device>. `selector`: the stock firmware stays in the other
+ * slot and otadata picks one. The Picco has a single slot (as in
+ * deploy/picco/flash.py): Raḥl replaces what is there, nothing else is written.
+ */
+export const DEVICES = {
+  x4: { id: "x4", name: "X4", long: "Xteink X4 Pro or X4 Classic", slots: SLOTS, selector: true, models: ["x4pro", "x4c"] },
+  picco: { id: "picco", name: "Picco", long: "BOOX Picco", slots: [[0xe0000, 0xe70000]], selector: false, models: ["picco"],
+    // The vendor's whole table (type, subtype, offset, size), as in flash.py.
+    table: [
+      [1, 0x02, 0x9000, 0xc000], [1, 0x00, 0x15000, 0x2000], [0, 0x00, 0x20000, 0xc0000],
+      [0, 0x10, 0xe0000, 0xe70000], [1, 0x82, 0xf50000, 0x80000], [1, 0x03, 0xfd0000, 0x10000],
+    ] },
+};
+
+/** The entries of a binary partition table: [[type, subtype, offset, size]]. */
+export function partitions(raw) {
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const out = [];
+  for (let i = 0; i + 32 <= raw.length && dv.getUint16(i, true) === 0x50aa; i += 32) {
+    out.push([raw[i + 2], raw[i + 3], dv.getUint32(i + 4, true), dv.getUint32(i + 8, true)]);
+  }
+  return out;
+}
+
+/**
+ * The device ("x4", "picco") a partition table belongs to, or null. The
+ * Picco's must be the vendor's in every entry; the X4 goes by its app slots.
+ */
+export function deviceOfTable(raw) {
+  const parts = partitions(raw);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (same(parts, DEVICES.picco.table)) return "picco";
+  const ota = parts.filter(([type, sub]) => type === 0 && sub >= 0x10 && sub < 0x20);
+  return same(ota, SLOTS.map(([off, size], i) => [0, 0x10 + i, off, size])) ? "x4" : null;
+}
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -75,21 +116,46 @@ export function activeSlot(data) {
 const latin1 = new TextDecoder("latin1");
 
 /**
- * What a slot of a dump holds: 'empty', 'stock', 'rahl' or 'unknown'. By
- * contents, never by the boot selector: a dump taken after an install has
- * the selector on Raḥl's slot.
+ * What a slot of a dump holds: 'empty', 'stock', 'rahl' or 'unknown'
+ * (Picco: 'empty', 'rahl' or 'other'). By contents, never by the boot
+ * selector: a dump taken after an install has the selector on Raḥl's slot.
  */
-export function slotKind(data, slot) {
-  const [off, len] = SLOTS[slot];
+export function slotKind(data, slot, device = DEVICES.x4) {
+  const [off, len] = device.slots[slot];
   if (data[off] === 0xff) return "empty";
   const s = latin1.decode(data.subarray(off, off + len));
+  if (!device.selector) return s.includes(MODEL_TAGS.picco) ? "rahl" : "other";
   if (s.includes("Rahl_X4") || s.includes("Midad_X4")) return "rahl";
   if (s.includes("ESP32S3_X4") || s.toLowerCase().includes("xteink")) return "stock";
   return "unknown";
 }
 
-export function slotKinds(data) {
-  return SLOTS.map((_, i) => slotKind(data, i));
+export function slotKinds(data, device = DEVICES.x4) {
+  return device.slots.map((_, i) => slotKind(data, i, device));
+}
+
+/**
+ * Why an ESP32 app image is incomplete or damaged, or null: its segments,
+ * its checksum and, when it carries one, its SHA-256. As in flash.py.
+ */
+export async function imageError(data) {
+  if (data.length < 24 || data[0] !== 0xe9) return "empty";
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let pos = 24, check = 0xef;
+  for (let n = 0; n < data[1]; n++) {
+    if (pos + 8 > data.length) return "cut short";
+    const end = pos + 8 + dv.getUint32(pos + 4, true);
+    if (end > data.length) return "cut short";
+    for (pos += 8; pos < end; pos++) check ^= data[pos];
+  }
+  const end = pos + 16 - (pos % 16);  // the checksum is the last byte of its 16
+  if (end > data.length) return "cut short";
+  if (data[end - 1] !== check) return "damaged (checksum)";
+  if (data[23] === 1) {
+    const want = new Uint8Array(await crypto.subtle.digest("SHA-256", data.slice(0, end)));
+    if (end + 32 > data.length || want.some((v, i) => v !== data[end + i])) return "damaged (SHA-256)";
+  }
+  return null;
 }
 
 /** The model a build of Raḥl in `data` was made for, or null (none, or both). */
@@ -100,11 +166,19 @@ export function modelOf(data) {
 }
 
 /**
- * Where to install: the slot stock does not occupy. Throws with a message
- * for the user when the dump doesn't allow a safe choice.
+ * Where to install: the slot stock does not occupy, or the Picco's only
+ * one. Throws with a message for the user when the dump doesn't allow a
+ * safe choice.
  */
-export function installPlan(backup, fwSize) {
-  const kinds = slotKinds(backup);
+export function installPlan(backup, fwSize, device = DEVICES.x4) {
+  const kinds = slotKinds(backup, device);
+  if (!device.selector) {
+    if (deviceOfTable(backup.subarray(TABLE_OFF, TABLE_OFF + TABLE_LEN)) !== device.id) {
+      throw new Error(`The backup is not from a ${device.long}. Nothing was written.`);
+    }
+    if (fwSize > device.slots[0][1]) throw new Error("The firmware is larger than the app slot.");
+    return { slot: 0, stock: null, kinds, replaces: kinds[0] === "rahl" };
+  }
   const stock = kinds.flatMap((k, i) => (k === "stock" ? [i] : []));
   if (stock.length !== 1) {
     throw new Error(

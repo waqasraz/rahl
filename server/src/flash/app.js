@@ -1,11 +1,15 @@
-// The web installer: Web Serial (esptool-js) for the X4's flash, the File
-// System Access API for its card. Same rules as deploy/x4/flash.py: a full
-// backup before the first write, Raḥl only into the slot stock does not
-// occupy, nothing erased, the bootloader and partition table never written.
+// The web installer: Web Serial (esptool-js) for the reader's flash, the
+// File System Access API for its card. Two pages share it, /flash (Xteink X4)
+// and /flash/picco (BOOX Picco); <body data-device> says which. Same rules as
+// deploy/x4/flash.py and deploy/picco/flash.py: a full backup before the
+// first write, on the X4 only into the slot stock does not occupy, on the
+// Picco only into its one app slot, the bootloader and partition table never
+// written.
 import { ESPLoader, Transport } from "/flash/esptool.js";
 import {
-  FLASH_SIZE, OTADATA_OFF, OTADATA_LEN, SLOTS, MODEL_TAGS, MODEL_NAMES,
-  otadataImage, slotKinds, modelOf, installPlan, parseManifest, macFromName, safePackPath, writePack,
+  FLASH_SIZE, OTADATA_OFF, OTADATA_LEN, TABLE_OFF, TABLE_LEN, DEVICES, MODEL_NAMES,
+  deviceOfTable, otadataImage, slotKinds, modelOf, imageError, installPlan, parseManifest, macFromName, safePackPath,
+  writePack,
 } from "/flash/core.js";
 
 const SparkMD5 = window.SparkMD5;
@@ -16,7 +20,11 @@ const BAUD = 921600;
 const READ_CHUNK = 256 * 1024;
 const CHANNEL = "stable";
 
+const D = DEVICES[document.body.dataset.device];
 const $ = (id) => document.getElementById(id);
+/** The chosen build: the radio button, or the page's only model. */
+const chosenModel = () =>
+  D.models.length === 1 ? D.models[0] : document.querySelector('input[name="model"]:checked')?.value;
 const S = { port: null, transport: null, loader: null, mac: null, locked: [], backup: null, busy: false, manifests: {} };
 
 // ---- small UI helpers ----
@@ -62,7 +70,7 @@ function done(stepId, yes = true) { $(stepId).classList.toggle("done", yes); }
 /**
  * Tells the server a step finished or failed, for the counts on its status
  * page. Sends the step, the model or pack, its build and the error shown;
- * never the X4's MAC address or anything from its flash or card.
+ * never the reader's MAC address or anything from its flash or card.
  */
 function report(step, ok, extra = {}) {
   const body = { step, ok, ...extra };
@@ -100,14 +108,18 @@ async function run(statusId, fn, step) {
   }
 }
 
+const RECONNECT = D.id === "picco"
+  ? "Unplug the Picco and switch it off, hold Power and Up while plugging it back in (about ten seconds), and connect again."
+  : "Unplug and replug the X4 (press its power key so it's awake), eject the card if it's mounted, and connect again.";
+
 function explain(e) {
   const msg = (e && e.message) || String(e);
   if (/No port selected|NotFoundError/i.test(msg)) return "No device chosen.";
   if (/Failed to open|NetworkError|device has been lost|disconnected|Failed to execute 'open'/i.test(msg)) {
-    return msg + ". Unplug and replug the X4 (press its power key so it's awake), eject the card if it's mounted, and connect again.";
+    return msg + ". " + RECONNECT;
   }
   if (/Timeout|timed out|Failed to connect/i.test(msg)) {
-    return msg + ". Press the X4's power key, or unplug it and plug it back in, then connect again.";
+    return msg + ". " + RECONNECT;
   }
   return msg;
 }
@@ -126,10 +138,9 @@ function refresh() {
   $("backup-file-label").classList.toggle("disabled", !(free && ok));
   $("backup-save").hidden = !S.backup;
   $("backup-save").disabled = !free;
-  $("model").disabled = !(free && ok && S.backup);
-  const model = document.querySelector('input[name="model"]:checked');
-  $("install").disabled = !(free && ok && S.backup && model && S.manifests[model.value]);
-  const m = model && S.manifests[model.value];
+  if ($("model")) $("model").disabled = !(free && ok && S.backup);
+  const m = S.manifests[chosenModel()];
+  $("install").disabled = !(free && ok && S.backup && m);
   $("install").textContent = m ? `Install Raḥl ${m.version}` : "Install";
   $("restore").disabled = !(free && ok);
   $("card").disabled = !free || !window.showDirectoryPicker || !agreed;
@@ -192,7 +203,8 @@ async function storedBackups(mac) {
 }
 
 function describeBackup(b) {
-  return `${b.source} from ${new Date(b.taken).toLocaleString()}: app0 ${b.slots[0]}, app1 ${b.slots[1]}` +
+  const slots = D.selector ? `: app0 ${b.slots[0]}, app1 ${b.slots[1]}` : "";
+  return `${b.source} from ${new Date(b.taken).toLocaleString()}${slots}` +
     (b.pristine ? " (taken before Raḥl)" : "");
 }
 
@@ -243,9 +255,10 @@ async function download(device, m, progressId, statusId, what) {
 
 async function loadManifests() {
   try {
-    const [pro, classic, pack] = await Promise.all(["x4pro", "x4c", "pack-x4"].map(fetchManifest));
-    S.manifests = { x4pro: pro, x4c: classic, pack };
-    const m = pro || classic;
+    const [pack, ...builds] = await Promise.all(["pack-x4", ...D.models].map(fetchManifest));
+    S.manifests = { pack };
+    D.models.forEach((id, i) => { S.manifests[id] = builds[i]; });
+    const m = builds.find(Boolean);
     $("latest").textContent = m
       ? `Newest build: ${m.version}${m.date ? ", " + m.date.slice(0, 10) : ""}`
       : "No build has been published yet.";
@@ -263,7 +276,7 @@ async function connect() {
   S.backup = null;
   S.locked = [];
   showBackup();
-  status("connect-status", "Choose the X4 in the list (it may be called “USB JTAG/serial debug unit”)…");
+  status("connect-status", `Choose the ${D.name} in the list (it may be called “USB JTAG/serial debug unit”)…`);
   const port = await navigator.serial.requestPort({ filters: [{ usbVendorId: ESPRESSIF_VID }] });
   status("connect-status", "Connecting…");
   const transport = new Transport(port, false);
@@ -296,11 +309,11 @@ async function inspect(loader) {
   const chip = loader.chip.CHIP_NAME;
   if (chip !== "ESP32-S3") {
     throw new Error(chip === "ESP32-C3"
-      ? "This is an X4 or X3 (ESP32-C3). This page installs on the X4 Pro and X4 Classic only."
-      : `Unexpected chip ${chip}. This page installs on the Xteink X4 Pro and X4 Classic only.`);
+      ? `This is an X4 or X3 (ESP32-C3). This page is for the ${D.long} only.`
+      : `Unexpected chip ${chip}. This page is for the ${D.long} only.`);
   }
   const mac = await loader.chip.readMac(loader);
-  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac)) throw new Error(`Could not read the X4's MAC address (${mac}).`);
+  if (!/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/.test(mac)) throw new Error(`Could not read the ${D.name}'s MAC address (${mac}).`);
 
   // Same refusals as flash.py's security_ok, and it fails closed.
   const locked = [];
@@ -316,7 +329,18 @@ async function inspect(loader) {
     locked.push("its security state could not be read (" + e.message + ")");
   }
   const size = await loader.detectFlashSize().catch(() => undefined);
-  if (size && size !== "16MB") locked.push(`its flash is ${size}, not the X4's 16 MB`);
+  if (size && size !== "16MB") locked.push(`its flash is ${size}, not the ${D.name}'s 16 MB`);
+  // The partition table tells the two readers apart (both are ESP32-S3).
+  // The Picco page needs the vendor's exact table; the X4 page refuses a
+  // Picco and leaves other tables to installPlan, as before.
+  if (!locked.length) {
+    const found = deviceOfTable((await loader.readFlash(TABLE_OFF, TABLE_LEN)).slice(0, TABLE_LEN));
+    if (found !== D.id && (found || D.id === "picco")) {
+      throw new Error(found
+        ? `This is a ${DEVICES[found].long}, and this page is for the ${D.long}. Use the link at the top of the page. Nothing was written.`
+        : "This doesn't have the BOOX Picco's partition table. Nothing was written.");
+    }
+  }
   const stored = await storedBackups(mac);
   const backup = stored.length ? { ...stored[0], source: "Backup in this browser" } : null;
   return { mac, locked, backup };
@@ -334,7 +358,7 @@ async function disconnect() {
 
 function showDevice() {
   const rows = [
-    ["Chip", "ESP32-S3 (X4 Pro or X4 Classic)"],
+    ["Chip", `ESP32-S3 (${D.long})`],
     ["MAC", S.mac],
     ["Lock", S.locked.length ? "locked: " + S.locked.join("; ") : "unlocked"],
   ];
@@ -349,7 +373,7 @@ function showDevice() {
 
 function showBackup() {
   if (!S.backup) {
-    status("backup-status", S.loader ? "No backup of this X4 yet." : "");
+    status("backup-status", S.loader ? `No backup of this ${D.name} yet.` : "");
     done("step-backup", false);
   } else {
     status("backup-status", describeBackup(S.backup) + ".", "ok");
@@ -386,7 +410,7 @@ async function backup() {
   if (local !== device) {
     throw new Error("The backup doesn't match the device (bad cable or port?). It was not kept. Try again.");
   }
-  const slots = slotKinds(buf);
+  const slots = slotKinds(buf, D);
   const rec = {
     mac: S.mac, taken: new Date().toISOString(), sha256: await sha256(buf), slots,
     pristine: !slots.includes("rahl"), data: buf,
@@ -403,16 +427,19 @@ async function backup() {
 
 async function useBackupFile(file) {
   const data = new Uint8Array(await file.arrayBuffer());
-  if (data.length !== FLASH_SIZE) throw new Error(`${file.name} is ${data.length} bytes, not a 16 MB X4 backup.`);
-  if (data[0] !== 0xe9) throw new Error(`${file.name} doesn't start with a bootloader: not an X4 flash backup.`);
+  if (data.length !== FLASH_SIZE) throw new Error(`${file.name} is ${data.length} bytes, not a 16 MB ${D.name} backup.`);
+  if (data[0] !== 0xe9) throw new Error(`${file.name} doesn't start with a bootloader: not a flash backup.`);
   const mac = macFromName(file.name);
   if (mac && mac !== S.mac) {
-    throw new Error(`${file.name} is from another X4 (${mac}); this one is ${S.mac}. A backup only belongs on its own device.`);
+    throw new Error(`${file.name} is from another ${D.name} (${mac}); this one is ${S.mac}. A backup only belongs on its own device.`);
   }
-  if (!mac && !confirm(`${file.name} doesn't say which X4 it came from. Use it only if it's a backup of this one (${S.mac}). Use it?`)) {
+  if (!mac && !confirm(`${file.name} doesn't say which ${D.name} it came from. Use it only if it's a backup of this one (${S.mac}). Use it?`)) {
     return;
   }
-  const slots = slotKinds(data);
+  if (D.id === "picco" && deviceOfTable(data.subarray(TABLE_OFF, TABLE_OFF + TABLE_LEN)) !== D.id) {
+    throw new Error(`${file.name} is not a backup of a BOOX Picco.`);
+  }
+  const slots = slotKinds(data, D);
   S.backup = {
     mac: S.mac, taken: new Date(file.lastModified).toISOString(), sha256: await sha256(data), slots,
     pristine: !slots.includes("rahl"), data, source: file.name,
@@ -424,12 +451,12 @@ async function useBackupFile(file) {
 // ---- 3. install ----
 
 async function install() {
-  const model = document.querySelector('input[name="model"]:checked').value;
+  const model = chosenModel();
   const b = S.backup;
-  if (b.mac !== S.mac) throw new Error(`The backup is from another X4 (${b.mac}); back this one up first. Nothing was written.`);
+  if (b.mac !== S.mac) throw new Error(`The backup is from another ${D.name} (${b.mac}); back this one up first. Nothing was written.`);
   const installed = modelOf(b.data);
   if (installed && installed !== model &&
-      !confirm(`The backup shows this X4 running the ${MODEL_NAMES[installed]} build of Raḥl, but you picked ${MODEL_NAMES[model]}. Install the ${MODEL_NAMES[model]} build anyway?`)) {
+      !confirm(`The backup shows this ${D.name} running the ${MODEL_NAMES[installed]} build of Raḥl, but you picked ${MODEL_NAMES[model]}. Install the ${MODEL_NAMES[model]} build anyway?`)) {
     return;
   }
   const m = (await fetchManifest(model)) || S.manifests[model];
@@ -442,22 +469,23 @@ async function install() {
       ? `The download is the ${MODEL_NAMES[builtFor]} build, not ${MODEL_NAMES[model]}. Nothing was written.`
       : `The download doesn't say which model it's for. Nothing was written.`);
   }
-  const plan = installPlan(b.data, fw.length);
-  const [off] = SLOTS[plan.slot];
-  const files = [
-    { data: otadataImage(plan.slot), address: OTADATA_OFF },
-    { data: fw, address: off },
-  ];
-  log(`install ${model} ${m.version} (${fw.length} B) into app${plan.slot} at 0x${off.toString(16)}; ` +
-      `stock stays in app${plan.stock}; selector -> app${plan.slot}`);
+  const plan = installPlan(b.data, fw.length, D);
+  const [off] = D.slots[plan.slot];
+  const files = [{ data: fw, address: off }];
+  if (D.selector) files.unshift({ data: otadataImage(plan.slot), address: OTADATA_OFF });
+  log(`install ${model} ${m.version} (${fw.length} B) into app${plan.slot} at 0x${off.toString(16)}` +
+      (D.selector ? `; stock stays in app${plan.stock}; selector -> app${plan.slot}` : ""));
   await writeFiles(files, "install-progress", "install-status",
-    plan.replaces ? `Replacing the earlier Raḥl in app${plan.slot}` : `Writing Raḥl into app${plan.slot}`);
-  status("install-status", "Restarting the X4…");
+    plan.replaces ? "Replacing the earlier Raḥl" : "Writing Raḥl");
+  status("install-status", `Restarting the ${D.name}…`);
   await S.loader.after("hard_reset");
   await disconnect();
   progress("install-progress", null);
-  status("install-status", `Raḥl ${m.version} is installed (app${plan.slot}; the stock firmware stays in app${plan.stock}). ` +
-    "The X4 restarts into it. If the card has no Quran yet, do step 4.", "ok");
+  status("install-status", D.selector
+    ? `Raḥl ${m.version} is installed (app${plan.slot}; the stock firmware stays in app${plan.stock}). ` +
+      "The X4 restarts into it. If the card has no Quran yet, do step 4."
+    : `Raḥl ${m.version} is installed. If the Picco doesn't start by itself, unplug it and press Power. ` +
+      "If the card has no Quran yet, do step 4.", "ok");
   done("step-install");
   report("install", true, { device: model, build: m.build });
 }
@@ -484,25 +512,42 @@ async function writeFiles(files, progressId, statusId, what) {
 
 // ---- restore ----
 
+/** Whether restoring `b` gives a reader that starts. The X4 keeps its stock
+ * slot; the Picco's one app must be whole, which a backup taken after an
+ * interrupted write is not. */
+async function restorable(b) {
+  if (D.selector) return true;
+  const [off, len] = D.slots[0];
+  const why = await imageError(b.data.subarray(off, off + len));
+  if (why) log(`backup from ${b.taken} not used for restoring: its app is ${why}`);
+  return !why;
+}
+
 async function restore() {
-  let b = S.backup && S.backup.pristine ? S.backup : null;
+  let b = S.backup && S.backup.pristine && (await restorable(S.backup)) ? S.backup : null;
   if (!b) {
-    const stored = (await storedBackups(S.mac)).filter((r) => r.pristine);
-    b = stored.length ? { ...stored[0], source: "Backup in this browser" } : null;
+    for (const r of await storedBackups(S.mac)) {
+      if (!r.pristine || !(await restorable(r))) continue;
+      b = { ...r, source: "Backup in this browser" };
+      break;
+    }
   }
   if (!b) {
-    throw new Error("There's no backup of this X4 from before Raḥl was installed. Choose that file in step 2 (Use a backup file).");
+    throw new Error("There's no intact backup of this reader from before Raḥl was installed. Choose that file in step 2 (Use a backup file).");
   }
-  if (b.mac !== S.mac) throw new Error(`That backup is from another X4 (${b.mac}); this one is ${S.mac}. Nothing was written.`);
-  if (slotKinds(b.data).includes("rahl")) throw new Error("That backup already holds Raḥl; restoring it would not bring stock back.");
+  if (b.mac !== S.mac) throw new Error(`That backup is from another ${D.name} (${b.mac}); this one is ${S.mac}. Nothing was written.`);
+  if (slotKinds(b.data, D).includes("rahl")) throw new Error("That backup already holds Raḥl; restoring it would not bring stock back.");
   if (!confirm(`Restore the stock firmware from the ${describeBackup(b)}?`)) return;
-  const files = [{ data: b.data.slice(OTADATA_OFF, OTADATA_OFF + OTADATA_LEN), address: OTADATA_OFF }];
-  for (const [off, len] of SLOTS) files.push({ data: b.data.slice(off, off + len), address: off });
+  if (!D.selector) installPlan(b.data, 0, D);  // throws unless it is this kind of reader's
+  const files = D.selector ? [{ data: b.data.slice(OTADATA_OFF, OTADATA_OFF + OTADATA_LEN), address: OTADATA_OFF }] : [];
+  for (const [off, len] of D.slots) files.push({ data: b.data.slice(off, off + len), address: off });
   await writeFiles(files, "restore-progress", "restore-status", "Writing the stock firmware back");
   await S.loader.after("hard_reset");
   await disconnect();
   progress("restore-progress", null);
-  status("restore-status", "The stock boot selector and app slots are back. The X4 restarts into the stock firmware.", "ok");
+  status("restore-status", D.selector
+    ? "The stock boot selector and app slots are back. The X4 restarts into the stock firmware."
+    : "The software from your backup is back. If the Picco doesn't start by itself, unplug it and press Power.", "ok");
   report("restore", true);
 }
 
@@ -516,7 +561,7 @@ async function card() {
   const names = [];
   for await (const [name] of root.entries()) names.push(name);
   const cardLike = names.some((n) => ["quran", "rahl", "midad", "System Volume Information"].includes(n)) || names.length <= 40;
-  if (!cardLike && !confirm(`“${root.name}” doesn't look like the X4's card (${names.length} items, no quran or rahl folder). Copy the Quran into it anyway?`)) {
+  if (!cardLike && !confirm(`“${root.name}” doesn't look like the reader's card (${names.length} items, no quran or rahl folder). Copy the Quran into it anyway?`)) {
     return;
   }
   let m = S.manifests.pack || (await fetchManifest("pack-x4"));
@@ -534,7 +579,7 @@ async function card() {
   });
   progress("card-progress", null);
   status("card-status", `The Quran is on the card (pack of build ${m.build}): ${written} files written, ${same} already up to date` +
-    (removed ? `, ${removed} old ones removed` : "") + ". Eject the card before unplugging the X4.", "ok");
+    (removed ? `, ${removed} old ones removed` : "") + ". Eject the card before unplugging the reader.", "ok");
   done("step-card");
   report("card", true, { device: "pack-x4", build: m.build });
 }
@@ -561,7 +606,7 @@ function init() {
     navigator.serial.addEventListener("disconnect", (ev) => {
       if (S.port && ev.target === S.port && !S.busy) {
         disconnect();
-        status("connect-status", "The X4 was unplugged or restarted. Connect again to go on.");
+        status("connect-status", "The reader was unplugged or restarted. Connect again to go on.");
       }
     });
   }
