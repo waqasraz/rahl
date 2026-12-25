@@ -182,7 +182,9 @@ def find_backup(mac, named=None):
 
 def backup(mac, port, baud):
     os.makedirs(BACKUP_DIR, exist_ok=True)
-    out = os.path.join(BACKUP_DIR, time.strftime("picco-%Y%m%d-%H%M%S.bin"))
+    # Named by unit, so two backed up at once never share a file; the web
+    # installer reads the MAC from the name too.
+    out = os.path.join(BACKUP_DIR, "picco-%s-%s.bin" % (mac.replace(":", ""), time.strftime("%Y%m%d-%H%M%S")))
     part, again = out + ".part", out + ".verify"
     print("reading the whole flash twice (a few minutes)...")
     for path in (part, again):

@@ -52,7 +52,7 @@ upload, and it writes the X4's bootloader and partition table.
 ### Back to the BOOX software
 
 `python deploy/picco/flash.py restore`. It needs both files of the backup in
-`out/picco/`, `picco-<date>.bin` and the `.json` beside it: keep both.
+`out/picco/`, `picco-<mac>-<date>.bin` and the `.json` beside it: keep both.
 
 ## To check on the first device
 
