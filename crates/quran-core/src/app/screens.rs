@@ -970,6 +970,7 @@ impl App {
                         }
                         NetRow::Install => String::from(self.known_update().map(|u| u.1).unwrap_or("")),
                         NetRow::Auto => String::from(if self.state.settings.auto_update { "automatic" } else { "ask first" }),
+                        NetRow::Check if self.caps.usb_update => String::from("By USB cable"),
                         NetRow::Check | NetRow::SyncTime if !self.wifi.is_set() => String::from("Wi-Fi required"),
                         NetRow::Check => String::from("Look for a newer version"),
                         NetRow::SyncTime => String::from("Use internet time"),
