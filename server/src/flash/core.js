@@ -29,33 +29,34 @@ export const TABLE_LEN = 0xc00;
  */
 export const DEVICES = {
   x4: { id: "x4", name: "X4", long: "Xteink X4 Pro or X4 Classic", slots: SLOTS, selector: true, models: ["x4pro", "x4c"] },
-  picco: { id: "picco", name: "Picco", long: "BOOX Picco", slots: [[0xe0000, 0xe70000]], selector: false, models: ["picco"] },
+  picco: { id: "picco", name: "Picco", long: "BOOX Picco", slots: [[0xe0000, 0xe70000]], selector: false, models: ["picco"],
+    // The vendor's whole table (type, subtype, offset, size), as in flash.py.
+    table: [
+      [1, 0x02, 0x9000, 0xc000], [1, 0x00, 0x15000, 0x2000], [0, 0x00, 0x20000, 0xc0000],
+      [0, 0x10, 0xe0000, 0xe70000], [1, 0x82, 0xf50000, 0x80000], [1, 0x03, 0xfd0000, 0x10000],
+    ] },
 };
 
-/** The app partitions of a binary partition table: [{name, subtype, off, size}]. */
-export function appPartitions(raw) {
+/** The entries of a binary partition table: [[type, subtype, offset, size]]. */
+export function partitions(raw) {
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   const out = [];
   for (let i = 0; i + 32 <= raw.length && dv.getUint16(i, true) === 0x50aa; i += 32) {
-    if (raw[i + 2] !== 0) continue;
-    out.push({
-      name: latin1.decode(raw.subarray(i + 12, i + 28)).split("\0")[0],
-      subtype: raw[i + 3], off: dv.getUint32(i + 4, true), size: dv.getUint32(i + 8, true),
-    });
+    out.push([raw[i + 2], raw[i + 3], dv.getUint32(i + 4, true), dv.getUint32(i + 8, true)]);
   }
   return out;
 }
 
-/** The device ("x4", "picco") a partition table belongs to, or null. */
+/**
+ * The device ("x4", "picco") a partition table belongs to, or null. The
+ * Picco's must be the vendor's in every entry; the X4 goes by its app slots.
+ */
 export function deviceOfTable(raw) {
-  const apps = appPartitions(raw);
-  const ota = apps.filter((a) => a.subtype >= 0x10 && a.subtype < 0x20);
-  for (const d of Object.values(DEVICES)) {
-    const same = ota.length === d.slots.length &&
-      d.slots.every(([off, size], i) => ota[i].subtype === 0x10 + i && ota[i].off === off && ota[i].size === size);
-    if (same && (d.selector || apps.some((a) => a.name === "safeboot"))) return d.id;
-  }
-  return null;
+  const parts = partitions(raw);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  if (same(parts, DEVICES.picco.table)) return "picco";
+  const ota = parts.filter(([type, sub]) => type === 0 && sub >= 0x10 && sub < 0x20);
+  return same(ota, SLOTS.map(([off, size], i) => [0, 0x10 + i, off, size])) ? "x4" : null;
 }
 
 const CRC_TABLE = (() => {

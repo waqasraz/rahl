@@ -14,13 +14,15 @@ is the way back to the BOOX software.
 The BOOX software hides the USB port. To connect: switch the Picco off, hold
 Power and Up together while plugging the cable in, for about ten seconds.
 
-Needs esptool 5 (`uv tool install esptool`). Keep the backup: it is the only
-copy of this unit's own software.
+Needs esptool 5 (`uv tool install esptool`). Keep the backup, both the .bin
+and the .json beside it: it is the only copy of this unit's own software.
 """
 import argparse
+import functools
 import glob
 import hashlib
 import json
+import operator
 import os
 import re
 import struct
@@ -35,9 +37,15 @@ FIRMWARE = os.path.join(REPO, "firmware", ".pio", "build", "picco", "firmware.bi
 FLASH_SIZE = 16 * 1024 * 1024
 TABLE_OFF, TABLE_LEN = 0x8000, 0xC00
 APP_OFF, APP_LEN = 0xE0000, 0xE70000
-APP_SUBTYPE_OTA_0 = 0x10
+# The vendor's whole table: (type, subtype, offset, size). firmware/partitions_picco.csv.
+VENDOR_TABLE = [
+    (1, 0x02, 0x9000, 0xC000), (1, 0x00, 0x15000, 0x2000),  # nvs, otadata
+    (0, 0x00, 0x20000, 0xC0000), (0, 0x10, APP_OFF, APP_LEN),  # safeboot, app
+    (1, 0x82, 0xF50000, 0x80000), (1, 0x03, 0xFD0000, 0x10000),  # spiffs, coredump
+]
 TAG = b"Rahl_Picco"  # the USB product name in our build
 ESP32S3 = 9  # chip id in the image header
+STILL = "The Picco is still in download mode: go on with the next command, or unplug it and press Power."
 
 
 def partitions(raw):
@@ -52,12 +60,31 @@ def partitions(raw):
 
 
 def is_picco_table(parts):
-    """Exactly the vendor's layout: one OTA slot, where we expect it, and the
-    recovery app. An Xteink's table (two slots) or a rewritten one is not."""
-    ota = [(o, s) for _, t, sub, o, s in parts if t == 0 and 0x10 <= sub < 0x20]
-    safeboot = any(n == "safeboot" and t == 0 for n, t, _, _, _ in parts)
-    return ota == [(APP_OFF, APP_LEN)] and safeboot and \
-        any(t == 0 and sub == APP_SUBTYPE_OTA_0 and o == APP_OFF for _, t, sub, o, _ in parts)
+    """Exactly the vendor's layout, every entry where and as big as it was."""
+    return [p[1:] for p in parts] == VENDOR_TABLE
+
+
+def image_error(data):
+    """Why an ESP32 app image is incomplete or damaged, or None: its segments,
+    its checksum and, when it carries one, its SHA-256."""
+    pos, check = 24, 0xEF
+    for _ in range(data[1]):
+        if pos + 8 > len(data):
+            return "cut short"
+        size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        pos += 8
+        if pos + size > len(data):
+            return "cut short"
+        check = functools.reduce(operator.xor, data[pos:pos + size], check)
+        pos += size
+    end = pos + 16 - pos % 16  # the checksum is the last byte of its 16
+    if end > len(data):
+        return "cut short"
+    if data[end - 1] != check:
+        return "damaged (checksum)"
+    if data[23] == 1 and data[end:end + 32] != hashlib.sha256(data[:end]).digest():
+        return "cut short or damaged (SHA-256)"
+    return None
 
 
 def check_firmware(data):
@@ -70,7 +97,7 @@ def check_firmware(data):
         return "not the Picco build of Rahl"
     if len(data) > APP_LEN:
         return "larger than the app slot"
-    return None
+    return image_error(data)
 
 
 def locked(sec):
@@ -86,7 +113,9 @@ def locked(sec):
     return None
 
 
-def esptool(args, port, baud=None, capture=False):
+def esptool(args, port, baud=None, capture=False, last=False):
+    """Run esptool. Only the `last` call restarts the device: any other reset
+    would start the BOOX software, which hides the USB port."""
     cmd = [sys.executable, "-m", "esptool"]
     for d in os.environ.get("PATH", "").split(os.pathsep):
         for name in ("esptool", "esptool.exe"):
@@ -96,7 +125,8 @@ def esptool(args, port, baud=None, capture=False):
         else:
             continue
         break
-    cmd += ["--chip", "esp32s3"] + (["--port", port] if port else []) + (["--baud", str(baud)] if baud else []) + args
+    cmd += ["--chip", "esp32s3"] + (["--port", port] if port else []) + (["--baud", str(baud)] if baud else [])
+    cmd += ["--after", "hard-reset" if last else "no-reset"] + args
     print("+", " ".join(cmd))
     r = subprocess.run(cmd, capture_output=capture, text=True)
     if r.returncode != 0:
@@ -165,12 +195,13 @@ def backup(mac, port, baud):
     os.replace(part, out)
     with open(os.path.splitext(out)[0] + ".json", "w") as f:
         json.dump({"mac": mac, "sha256": sha(out), "rahl": TAG in data[APP_OFF:APP_OFF + APP_LEN]}, f, indent=1)
-    print("backup:", out)
+    print("backup: %s (keep the .json beside it: restore needs both)" % out)
 
 
 def write_app(path, port, baud):
     # `keep`: the image goes in byte for byte.
-    esptool(["write-flash", "--flash-mode", "keep", "--flash-size", "keep", hex(APP_OFF), path], port, baud)
+    esptool(["write-flash", "--flash-mode", "keep", "--flash-size", "keep", hex(APP_OFF), path], port, baud,
+            last=True)
 
 
 def main():
@@ -192,8 +223,10 @@ def main():
     print("BOOX Picco, unlocked")
     if a.cmd == "info":
         print("backup of this unit:", find_backup(mac) or "none yet")
+        print(STILL)
     elif a.cmd == "backup":
         backup(mac, a.port, a.baud)
+        print(STILL)
     elif a.cmd == "install":
         if not find_backup(mac, a.backup):
             backup(mac, a.port, a.baud)

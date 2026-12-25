@@ -32,11 +32,12 @@ FT6336U, and some have an AW32001 charger that is off until it is set up.
 ```sh
 git submodule update --init
 (cd firmware && pio run -e picco)
-python deploy/x4/make_sd.py E: --pack out/pack_all   # the card, as for the X4
 python deploy/picco/flash.py info                    # reads only
 python deploy/picco/flash.py install                 # full backup, then the app slot
-python deploy/picco/flash.py restore                 # the BOOX software again
 ```
+
+The card is the X4's: build the pack as in [x4.md](x4.md#build), then
+`python deploy/x4/make_sd.py E: --pack out/pack_all`.
 
 The BOOX software hides the USB port. Switch the Picco off, then hold Power
 and Up together while plugging the cable in, for about ten seconds.
@@ -44,7 +45,14 @@ and Up together while plugging the cable in, for about ten seconds.
 `flash.py` writes 0xE0000 and nothing else, and refuses a device whose
 partition table is not the Picco's. **Never write a merged ("factory")
 image at 0x0**: it would erase BOOX's bootloader. The build deletes that
-image and refuses `pio run -t upload`. `restore` needs the backup, so keep it.
+image, and `pio run -e picco -t upload` is refused. Never run `pio run -t
+upload` without `-e picco` while a Picco is plugged in: that is the X4 Pro's
+upload, and it writes the X4's bootloader and partition table.
+
+### Back to the BOOX software
+
+`python deploy/picco/flash.py restore`. It needs both files of the backup in
+`out/picco/`, `picco-<date>.bin` and the `.json` beside it: keep both.
 
 ## To check on the first device
 

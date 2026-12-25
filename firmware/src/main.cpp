@@ -893,6 +893,11 @@ static int doRequest(int req, bool background) {
     Locked lock;
     return rahl_reply_networks(reader, buf);
   }
+  // One app slot (BOOX Picco): the running build cannot replace itself, with
+  // Wi-Fi or without.
+  if ((req == RAHL_REQ_CHECK || req == RAHL_REQ_INSTALL) && !ota::canInstall()) {
+    return fail("This reader is updated over its USB cable, from a computer.");
+  }
   if (!has) return fail("No Wi-Fi network is set up.");
   if (!net::join(ssid, pass, why, sizeof why)) return fail(why);
   switch (req) {
@@ -940,8 +945,6 @@ static int doRequest(int req, bool background) {
       return res;
     }
     case RAHL_REQ_CHECK: {
-      // One app slot (BOOX Picco): the running build cannot replace itself.
-      if (!ota::canInstall()) return fail("This reader is updated over its USB cable, from a computer.");
       size_t len = 0;
       const int code = fetchManifest(buf, sizeof buf, &len, why, sizeof why);
       if (code == 404) return fail("The update server has no release for this reader yet.");

@@ -94,6 +94,7 @@ function table(rows) {
 const PICCO_TABLE = table([
   [1, 2, 0x9000, 0xc000, "nvs"], [1, 0, 0x15000, 0x2000, "otadata"], [0, 0, 0x20000, 0xc0000, "safeboot"],
   [0, 0x10, 0xe0000, 0xe70000, "app"], [1, 0x82, 0xf50000, 0x80000, "spiffs"],
+  [1, 3, 0xfd0000, 0x10000, "coredump"],
 ]);
 const X4_TABLE = table([
   [1, 2, 0x9000, 0x5000, "nvs"], [1, 0, 0xe000, 0x2000, "otadata"],
@@ -113,8 +114,10 @@ test("the partition table tells the readers apart", () => {
   assert.equal(deviceOfTable(PICCO_TABLE), "picco");
   assert.equal(deviceOfTable(X4_TABLE), "x4");
   assert.equal(deviceOfTable(new Uint8Array(0xc00).fill(0xff)), null);
-  // One OTA slot of another size, or no recovery app: not the vendor's table.
-  assert.equal(deviceOfTable(table([[0, 0, 0x20000, 0xc0000, "safeboot"], [0, 0x10, 0xe0000, 0x700000, "app"]])), null);
+  // Any entry moved or resized (here safeboot, into the app slot): refused.
+  const grown = PICCO_TABLE.slice();
+  new DataView(grown.buffer).setUint32(2 * 32 + 8, 0xd0000, true);
+  assert.equal(deviceOfTable(grown), null);
   assert.equal(deviceOfTable(table([[0, 0x10, 0xe0000, 0xe70000, "app"]])), null);
 });
 
